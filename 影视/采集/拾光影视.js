@@ -1,7 +1,7 @@
 /**
  * @name 拾光影视
- * @version 1.0.0
- * @description OmniBox Spider for tv.time1080.xyz（拾光影视）；站内数据走 JSON API（proxy.php / quark_hot.php），播放经 jx.lxyy.club public.php 解析：内置实测可用的 json 线路直链（SD-4K/ZX-1080/LX2-1080），失败动态拉 interfaces 兜底，最后回落网页解析页
+ * @version 1.0.1
+ * @description OmniBox Spider for tv.time1080.xyz（拾光影视）；站内数据走 JSON API（proxy.php / quark_hot.php），播放经 jx.lxyy.club public.php 解析：内置实测可用的 json 线路直链（SD-4K/ZX-1080/LX2-1080），失败动态拉 interfaces 兜底，最后回落网页解析页。v1.0.1 修复首页热榜封面不显示：热榜 pic 是豆瓣图床直链（img3.doubanio.com 防盗链，无 Referer 418 / 带 Referer 403），改用站点同源代理 poster_proxy（api/quark_poster.php?index=N，无防盗链），详情页用采集站图床不受影响
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/拾光影视.js
 
@@ -71,8 +71,12 @@ function hotToCards(data, cat){
     const name = String(it.name || "").trim();
     if (!name || seen.has(name)) continue;
     seen.add(name);
-    let pic = it.pic || "";
-    if (!/^https?:/i.test(pic) && it.poster_proxy) pic = SITE + "/" + String(it.poster_proxy).replace(/^\//,"");
+    // 热榜 pic 多为豆瓣图床直链（img3.doubanio.com 有防盗链：无 Referer 418 / 带 Referer 403），
+    // 宿主端加载封面必失败。站点自带同源代理 poster_proxy（api/quark_poster.php?...&index=N）
+    // 按 index 一一对应且无防盗链，优先用它；仅无代理时退回 pic。
+    let pic = "";
+    if (it.poster_proxy) pic = SITE + "/" + String(it.poster_proxy).replace(/^\//,"");
+    else pic = it.pic || "";
     list.push({
       vod_id: "hot|" + b64(name),
       vod_name: name,
