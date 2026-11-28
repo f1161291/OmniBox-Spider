@@ -1,4 +1,5 @@
 // @name 🎬最大资源
+// @version 1.0.1
 /**
  * OmniBox 采集站直接爬虫脚本
  *
@@ -36,6 +37,12 @@
 
 const OmniBox = require("omnibox_sdk");
 
+// 顶层安全转整数（配置区常量初始化时 toInt 尚未定义，故单独提供）
+function toIntSafe(value, fallback) {
+  const n = parseInt(value, 10);
+  return isNaN(n) ? fallback : n;
+}
+
 // ==================== 配置区域 ====================
 // 采集站 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://example.com/api.php/provide/vod/
@@ -45,6 +52,16 @@ const SITE_API = process.env.SITE_API || "https://api.zuidapi.com/api.php/provid
 // 例如：https://danmu.example.com
 // 如果为空，则不启用弹幕功能
 const DANMU_API = process.env.DANMU_API || "";
+
+// ------------------------------------------------------------
+// 搜索降级配置：部分采集站（如默认 zuidapi）禁用了服务端 wd 搜索，
+// 传任何 wd 都只返回最新列表。此时自动降级为「客户端本地过滤」：
+// 并发拉取多页 ac=videolist（字段完整），按片名/拼音/演员匹配关键词。
+// 可通过环境变量调节，0 命中时宁可返回空也不返回无关结果。
+// ------------------------------------------------------------
+const LOCAL_SEARCH_PAGES = toIntSafe(process.env.LOCAL_SEARCH_PAGES, 60);      // 最多扫描页数（每页20条）
+const LOCAL_SEARCH_CONCURRENCY = toIntSafe(process.env.LOCAL_SEARCH_CONCURRENCY, 12); // 并发请求数
+const LOCAL_SEARCH_TARGET = toIntSafe(process.env.LOCAL_SEARCH_TARGET, 20);    // 命中目标数（够用提前停止）
 
 // ==================== 配置区域结束 ====================
 
@@ -58,15 +75,20 @@ async function requestSiteAPI(params = {}) {
     throw new Error("请配置采集站 API 地址（SITE_API 环境变量）");
   }
 
+  // _silent：内部控制参数，不拼进 URL、不刷屏日志（本地过滤并发拉多页时用）
+  const silent = params._silent === "1" || params._silent === true;
+  const query = Object.assign({}, params);
+  delete query._silent;
+
   // 构建 URL
   const url = new URL(SITE_API);
-  Object.keys(params).forEach((key) => {
-    if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
-      url.searchParams.append(key, params[key]);
+  Object.keys(query).forEach((key) => {
+    if (query[key] !== undefined && query[key] !== null && query[key] !== "") {
+      url.searchParams.append(key, query[key]);
     }
   });
 
-  OmniBox.log("info", `请求采集站: ${url.toString()}`);
+  if (!silent) OmniBox.log("info", `请求采集站: ${url.toString()}`);
 
   try {
     const response = await OmniBox.request(url.toString(), {
@@ -583,7 +605,82 @@ async function detail(params) {
 }
 
 /**
+ * 判断一条视频是否匹配搜索关键词（用于检测服务端 wd 是否被忽略 + 客户端本地过滤）
+ * 只检查与片名强相关的字段，避免 type_name/remarks 之类造成误命中。
+ */
+function videoMatchesKeyword(video, keyword) {
+  const kw = String(keyword || "").trim().toLowerCase();
+  if (!kw) return false;
+  const fields = [
+    video.vod_name, video.VodName,
+    video.vod_sub, video.VodSub,
+    video.vod_actor, video.VodActor,
+    video.vod_director, video.VodDirector,
+    video.vod_class, video.VodClass,
+  ];
+  for (const f of fields) {
+    if (f && String(f).toLowerCase().includes(kw)) return true;
+  }
+  // vod_en 是拼音字段：中文关键词永远匹配不到，英文短词又易误命中
+  // （如 "nba" 命中 "yulebaifenbai" 中的 fen-bai），故仅对≥4位纯英文词做词边界匹配。
+  const isPureLatin = /^[a-z]+$/.test(kw);
+  if (isPureLatin && kw.length >= 4) {
+    const en = String(video.vod_en || video.VodEn || "").toLowerCase();
+    if (en && new RegExp(`(^|[^a-z])${kw}([^a-z]|$)`).test(en)) return true;
+  }
+  return false;
+}
+
+/**
+ * 客户端本地过滤搜索：并发拉取多页 ac=videolist（字段完整），按关键词匹配并按 vod_id 去重。
+ * 采集站禁用服务端 wd 时的兜底方案 —— 保证返回结果真正包含关键词，
+ * 宁可返回空列表，也不返回与主题无关的最新列表。
+ */
+async function localFilterSearch(keyword) {
+  const kw = String(keyword || "").trim();
+  const maxPages = Math.max(1, LOCAL_SEARCH_PAGES);
+  const concurrency = Math.max(1, LOCAL_SEARCH_CONCURRENCY);
+  const target = Math.max(1, LOCAL_SEARCH_TARGET);
+
+  let cursor = 1;
+  const hits = [];
+  const seen = new Set();
+  let failCount = 0;
+
+  async function worker() {
+    while (cursor <= maxPages) {
+      const pg = cursor++;
+      let data;
+      try {
+        data = await requestSiteAPI({ ac: "videolist", pg: String(pg), _silent: "1" });
+      } catch (error) {
+        failCount++;
+        continue;
+      }
+      const list = data && data.list;
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!videoMatchesKeyword(item, kw)) continue;
+        const id = String(item.vod_id || item.VodID || "");
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        hits.push(item);
+      }
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < Math.min(concurrency, maxPages); i++) workers.push(worker());
+  await Promise.all(workers);
+
+  OmniBox.log("info", `本地过滤搜索完成: keyword=${kw}, 扫描${Math.min(cursor - 1, maxPages)}页, 命中${hits.length}, 失败${failCount}`);
+  return hits;
+}
+
+/**
  * 搜索视频
+ * 优先用采集站服务端 wd 搜索；检测到 wd 被忽略（返回结果不含关键词）时，
+ * 自动降级为客户端本地过滤，保证结果与主题相关。
  * @param {Object} params - 参数对象
  *   - keyword: 搜索关键词（必填）
  *   - page: 页码（可选，默认1）
@@ -592,35 +689,60 @@ async function detail(params) {
 async function search(params) {
   try {
     const keyword = params.keyword || params.wd || "";
-    const page = params.page || 1;
+    const page = toInt(params.page, 1) || 1;
 
     if (!keyword) {
-      return {
-        page: 1,
-        pagecount: 0,
-        total: 0,
-        list: [],
-      };
+      return { page: 1, pagecount: 0, total: 0, list: [] };
     }
 
     OmniBox.log("info", `搜索视频: keyword=${keyword}, page=${page}`);
 
-    const response = await requestSiteAPI({
-      ac: "list",
-      wd: keyword,
-      pg: String(page),
-    });
+    // 第一步：尝试服务端搜索
+    let response = null;
+    try {
+      response = await requestSiteAPI({
+        ac: "list",
+        wd: keyword,
+        pg: String(page),
+        _silent: "1",
+      });
+    } catch (error) {
+      OmniBox.log("warn", `服务端搜索请求失败，转本地过滤: ${error.message}`);
+    }
 
-    // 格式化搜索结果列表
-    let videos = formatVideos(response.list || []);
+    let rawList = (response && response.list) || [];
+    // 用命中比例判断服务端 wd 是否真的生效：真正的搜索结果应大部分含关键词；
+    // 若只是"最新列表恰好有1~2条含词"（如每天更新的赛事），则视为 wd 被忽略。
+    const matchCount = rawList.filter((item) => videoMatchesKeyword(item, keyword)).length;
+    const serverSearchValid =
+      rawList.length > 0 && matchCount / rawList.length >= 0.5;
 
-    // 如果列表有数据但没有图片，尝试获取详情
+    // 第二步：服务端 wd 被忽略（结果基本不含关键词）→ 客户端本地过滤
+    if (!serverSearchValid) {
+      OmniBox.log("info", `服务端搜索未返回相关内容（wd 可能被忽略），启用客户端本地过滤: ${keyword}`);
+      const localHits = await localFilterSearch(keyword);
+      // 本地过滤是单次全量扫描，把命中结果按请求页做简单分页
+      const pageSize = 20;
+      const startIdx = (page - 1) * pageSize;
+      const pageItems = localHits.slice(startIdx, startIdx + pageSize);
+      const videos = formatVideos(pageItems);
+      return {
+        page: page,
+        pagecount: Math.max(1, Math.ceil(localHits.length / pageSize)),
+        total: localHits.length,
+        list: videos,
+      };
+    }
+
+    // 第三步：服务端搜索有效，正常返回
+    let videos = formatVideos(rawList);
     if (videos.length > 0 && (!videos[0].vod_pic || videos[0].vod_pic === "")) {
       try {
         const videoIDs = videos.map((v) => v.vod_id);
         const detailResponse = await requestSiteAPI({
           ac: "detail",
           ids: videoIDs.join(","),
+          _silent: "1",
         });
         videos = formatVideos(detailResponse.list || []);
       } catch (error) {
@@ -636,12 +758,7 @@ async function search(params) {
     };
   } catch (error) {
     OmniBox.log("error", `搜索视频失败: ${error.message}`);
-    return {
-      page: 1,
-      pagecount: 0,
-      total: 0,
-      list: [],
-    };
+    return { page: 1, pagecount: 0, total: 0, list: [] };
   }
 }
 
