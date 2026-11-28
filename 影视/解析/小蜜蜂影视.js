@@ -1,8 +1,7 @@
 /**
  * @name 小蜜蜂影院
- * @version 1.1.4
- * @description OmniBox Spider for xmfyy.com
-
+ * @version 1.1.5
+ * @description OmniBox Spider for xmfyy.com；修复搜索：站点参数为 keyword+field（旧 wd 无效导致永远返回热门页），按 search-item 解析并按 vod_id 去重，分页用真实 data-totalpages
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/小蜜蜂影视.js
 
@@ -21,15 +20,51 @@ async function fetchHtml(url){
 
 function parseCards(html){
   const cards=[];
+  const seen=new Set();
   const re=/<a[^>]+href="\/detail\/(\d+)\.html"[^>]*>[\s\S]*?<img[^>]+src="([^"]+)"[^>]*alt="([^"]*)"/g;
   let m;
   while((m=re.exec(html))){
+    if(seen.has(m[1])) continue;
+    seen.add(m[1]);
     cards.push({vod_id:m[1],vod_name:(m[3]||"未知").replace(/封面图片/g,"").trim(),vod_pic:m[2],vod_remarks:""});
   }
   if(cards.length===0){
     const re2=/<a[^>]+href="\/detail\/(\d+)\.html"[^>]*>\s*<img[^>]+src="([^"]+)"[^>]*>\s*([^<]+)/g;
-    while((m=re2.exec(html))) cards.push({vod_id:m[1],vod_name:m[3].trim().replace(/封面图片/g,"").trim(),vod_pic:m[2],vod_remarks:""});
+    while((m=re2.exec(html))){
+      if(seen.has(m[1])) continue;
+      seen.add(m[1]);
+      cards.push({vod_id:m[1],vod_name:m[3].trim().replace(/封面图片/g,"").trim(),vod_pic:m[2],vod_remarks:""});
+    }
   }
+  return cards;
+}
+
+// 搜索结果页按 .search-item 卡片解析，每个影片只取一次（海报/标题/详情按钮 3 个同链接会重复）
+function parseSearchCards(html){
+  const cards=[];
+  const seen=new Set();
+  const re=/<div class="search-item">([\s\S]*?)(?=<div class="search-item">|<\/div>\s*<\/div>\s*<\/div>)/g;
+  let m;
+  while((m=re.exec(html))){
+    const block=m[1];
+    const idM=block.match(/href="\/detail\/(\d+)\.html"/);
+    if(!idM || seen.has(idM[1])) continue;
+    const imgM=block.match(/<img[^>]+src="([^"]+)"/);
+    const titleM=block.match(/class="search-item-title[^"]*"[^>]*>([^<]+)</);
+    const typeM=block.match(/class="search-item-type"[^>]*>([^<]+)</);
+    const actorM=block.match(/主演：<\/span>\s*<span[^>]*>([^<]+)</);
+    const id=idM[1];
+    seen.add(id);
+    cards.push({
+      vod_id:id,
+      vod_name:(titleM?titleM[1]:"未知").replace(/封面图片/g,"").trim(),
+      vod_pic:imgM?imgM[1]:"",
+      vod_remarks:(typeM?typeM[1]:"").trim(),
+      vod_actor:actorM?actorM[1].trim():""
+    });
+  }
+  // 兜底：结构不匹配时退回通用解析（也会按 vod_id 去重）
+  if(cards.length===0) return parseCards(html);
   return cards;
 }
 
@@ -118,14 +153,22 @@ async function detail(params,context){
 }
 
 async function search(params,context){
-  const wd=params.keyword||params.wd||"";
-  const pg=params.page||1;
-  let url=SITE+"/search?wd="+encodeURIComponent(wd);
-  if(pg>1) url=SITE+"/search/page/"+pg+"/wd/"+encodeURIComponent(wd)+".html";
+  const wd=params.keyword||params.wd||params.searchKey||"";
+  const pg=Number(params.page)||1;
+  // 站点搜索参数是 keyword + field（all/name/actor），旧的 wd 参数站点不认，会返回固定热门页
+  const field=params.field||"all";
+  let url=SITE+"/search?keyword="+encodeURIComponent(wd)+"&field="+encodeURIComponent(field);
+  if(pg>1) url+="&page="+pg+"&sort=hits";
+  log("info","search wd="+wd+" field="+field+" page="+pg+" url="+url);
   const html=await fetchHtml(url);
-  const cards=parseCards(html);
-  log("info","search cards="+cards.length);
-  return {list:cards,page:pg,pagecount:9999,total:cards.length*9999};
+  const cards=parseSearchCards(html);
+  // 真实总页数来自 #pageData 的 data-totalpages
+  const tpM=html.match(/id="pageData"[\s\S]{0,300}?data-totalpages="(\d+)"/);
+  const totalPages=tpM?parseInt(tpM[1],10):1;
+  const totalM=html.match(/共\s*<em>(\d+)<\/em>\s*个结果/);
+  const total=totalM?parseInt(totalM[1],10):cards.length;
+  log("info","search cards="+cards.length+" total="+total+" totalPages="+totalPages);
+  return {list:cards,page:pg,pagecount:totalPages,total};
 }
 
 async function play(params,context){
