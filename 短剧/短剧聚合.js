@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转；play 加 playSafe 兜底；详情分集名统一转字符串；首页补推荐列表
+// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽源(其余8平台实测已挂)
 // @dependencies: axios, crypto-js
-// @version 1.1.4
+// @version 1.1.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -120,10 +120,18 @@ const aggConfig = {
     },
     platformList: [
          { name: '七猫短剧', id: '七猫' },
-         { name: '西饭短剧', id: '西饭' }
-         // 软鸭(api.xingzhige.com 403)、甜圈(mov.cenguigui.cn DNS 失效) 域名已挂，
-         // 配置与新域名已保留在 platform 中，待其恢复后可加回 platformList：
-         // { name: '软鸭短剧', id: '软鸭' }, { name: '甜圈短剧', id: '甜圈' }
+         { name: '西饭短剧', id: '西饭' },
+         { name: '星芽短剧', id: '星芽' }
+         // 2026-11-30 逐平台实测 category→detail→play 全链路，其余 8 个平台已挂：
+         //   百度   api.jkyai.top                 → 404
+         //   甜圈   api-v2.cenguigui.cn           → DNS ENOTFOUND（mov. 旧域名同样解析失败）
+         //   锦鲤   api.jinlidj.com               → SSL 握手 internal error
+         //   番茄   reading.snssdk.com            → 空响应
+         //   软鸭   soibyy.xingzhige.com          → 403（新旧域名均 403）
+         //   牛牛   new.tianjinzhitongdaohe.com   → episodeList 空（需穿山甲 AES+HMAC 签名才能取播放地址）
+         //   围观   api.drama.9ddm.com            → 接口无数据字段
+         //   碎片   free-api.bighotwind.cc        → oauth2/uuid ECONNRESET
+         // 星芽实测：分类 17 条、详情正常、play 返回 qcapp mp4 直链（206 video/mp4），故加回。
     ],
     search: { limit: 30, timeout: 6000 }
 };
