@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链+CSJ补封面+双通道回退，其余7平台实测已挂)
+// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链+CSJ补封面+双通道回退+play返回无Referer header防盗链403，其余7平台实测已挂)
 // @dependencies: axios, crypto-js
-// @version 1.1.7
+// @version 1.1.8
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -2260,7 +2260,15 @@ async function play(params) {
                     const url = csjVideoUrl(item);
                     if (url) {
                         logInfo('牛牛 CSJ 直链: index=' + index + ' url=' + url.slice(0, 90));
-                        return { urls: [{ name: '播放', url: url }], parse: 0 };
+                        // 字节签名直链带 dy_q 鉴权，多带 Referer 反而被判盗链 403（实测任意 Referer 均 403，
+                        // 裸请求/仅 UA/Range 全 200）。play 必须显式返回不含 Referer 的 header，
+                        // 否则宿主播放器会注入默认 Referer 导致加载失败（同 mgtv 教训 #41）。
+                        return {
+                            urls: [{ name: '播放', url: url }],
+                            parse: 0,
+                            flag: '牛牛短剧',
+                            header: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36' }
+                        };
                     }
                     logError('牛牛 CSJ 无视频地址: index=' + index, new Error(item && item.lock_type || 'no video_model'));
                 } catch (e) {
