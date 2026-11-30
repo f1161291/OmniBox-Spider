@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description
+// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转
 // @dependencies: axios, crypto-js
-// @version 1.1.0
+// @version 1.1.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -1143,7 +1143,6 @@ async function search(params) {
     logInfo("🔍 聚合搜索: " + keyword + ", 页码: " + pg);
     
     const cfg = aggConfig;
-    const d = [];
     const searchLimit = cfg.search.limit || 30;
     const searchTimeout = cfg.search.timeout || 6000;
 
@@ -1287,49 +1286,34 @@ async function search(params) {
                     break;
                 }
                 case '七猫': {
-                    // 官方搜索接口 operation=2 已返回空(list:null)；先试一次，空则走分类接口兜底
+                    // 修复(2026-11-30)：官方搜索接口换了签名算法。
+                    // 旧写法 operation=2&search_word= 已返回 list:null（永远是空），
+                    // 导致走题材兜底拉一堆无关短剧，既搜不到关键词又挤占其它平台名额。
+                    // 新写法与 hongguo-web 一致：wd/page/read_preference/track_id 参与签名。
                     let qmList = [];
+                    const TRACK_ID = 'ec1280db127955061754851657967';
                     try {
-                        let signStr = 'operation=2playlet_privacy=1search_word=' + keyword + cfg.keys;
-                        const sign = md5(signStr);
-                        const url = plat.host + plat.search + '?search_word=' + encodeURIComponent(keyword) + '&playlet_privacy=1&operation=2&sign=' + sign;
+                        const word = keyword.slice(0, 60);
+                        const sign = md5('extend=page=' + pg + 'read_preference=0track_id=' + TRACK_ID + 'wd=' + word + cfg.keys);
+                        const url = plat.host + plat.search + '?extend=&page=' + pg +
+                            '&wd=' + encodeURIComponent(word) + '&read_preference=0&track_id=' + TRACK_ID + '&sign=' + sign;
                         const headers = Object.assign({}, await getHeaderX(), cfg.headers.default);
                         const res = JSON.parse(await request(url, { method: 'GET', headers: headers, timeout: searchTimeout }));
                         if (res && res.data && Array.isArray(res.data.list)) qmList = res.data.list;
-                    } catch (_) {}
-                    // 兜底：关键词映射到题材 tag，拉该题材列表（搜索接口已废）
-                    if (!qmList.length) {
-                        const tagMap = { '都市':'1','言情':'2','战神':'3','逆袭':'4','重生':'5','穿越':'6','古装':'7' };
-                        let tag = tagMap[keyword] || '';
-                        if (!tag) {
-                            for (const k of Object.keys(tagMap)) {
-                                if (keyword.indexOf(k) !== -1 || k.indexOf(keyword) !== -1) { tag = tagMap[k]; break; }
-                            }
-                        }
-                        const tags = tag ? [tag, '0'] : ['0', '1', '2', '3', '4', '5', '6', '7'];
-                        for (const tg of tags) {
-                            if (qmList.length >= searchLimit) break;
-                            try {
-                                const sg = md5('operation=1playlet_privacy=1tag_id=' + tg + cfg.keys);
-                                const ug = plat.host + plat.url1 + '?tag_id=' + tg + '&playlet_privacy=1&operation=1&sign=' + sg;
-                                const headers = Object.assign({}, await getHeaderX(), cfg.headers.default);
-                                const rr = JSON.parse(await request(ug, { method: 'GET', headers: headers, timeout: searchTimeout }));
-                                const lst = (rr && rr.data && rr.data.list) || [];
-                                for (const it of lst) {
-                                    if (qmList.length >= searchLimit) break;
-                                    qmList.push(it);
-                                }
-                            } catch (_) {}
-                        }
-                    }
+                    } catch (e) { logError('七猫搜索接口失败', e); }
                     results = qmList.map(function(item) {
+                        const title = String(item.title || '未知标题').replace(/<[^>]+>/g, '');
+                        // 新搜索接口的剧集 ID 字段是 id（旧接口叫 playlet_id），
+                        // 用错字段会生成 '七猫@undefined'，detail 拿 undefined 请求必失败。
+                        const pid = item.id || item.playlet_id;
+                        if (!pid) return null;
                         return {
-                            vod_id: '七猫@' + encodeURIComponent(item.playlet_id),
-                            vod_name: item.title || '未知标题',
+                            vod_id: '七猫@' + encodeURIComponent(pid),
+                            vod_name: title,
                             vod_pic: item.image_link || '',
-                            vod_remarks: '七猫短剧 | ' + (item.total_episode_num || 0) + '集'
+                            vod_remarks: '七猫短剧 | ' + (item.total_num || item.total_episode_num || 0)
                         };
-                    });
+                    }).filter(Boolean);
                     break;
                 }
                 case '牛牛': {
@@ -1398,23 +1382,33 @@ async function search(params) {
     });
 
     const searchResults = await Promise.allSettled(searchPromises);
-    
+
+    // 修复(2026-11-30)：按平台轮转交错合并，避免先完成的平台（如七猫一次返回20条）
+    // 把 searchLimit 名额占满、把后完成的平台（西饭）全挤掉。
+    // 轮转后每个平台在第1页都有曝光，去重仍按 vod_id。
+    const perPlatform = [];
     for (let i = 0; i < searchResults.length; i++) {
         const result = searchResults[i];
         if (result.status === 'fulfilled' && result.value.results && result.value.results.length > 0) {
-            d.push.apply(d, result.value.results);
+            perPlatform.push(result.value.results);
         }
     }
 
     // 修复：各平台已按关键词检索，不再强制标题包含关键词
     // （西饭等平台返回的相关短剧标题未必含关键词，原过滤会把结果全清掉）
     const seenIds = new Set();
-    let finalResults = d.filter(function(item) {
-        const id = item.vod_id || (item.vod_name + '|' + item.vod_pic);
-        if (seenIds.has(id)) return false;
-        seenIds.add(id);
-        return true;
-    });
+    const finalResults = [];
+    const maxLen = perPlatform.reduce((m, arr) => Math.max(m, arr.length), 0);
+    for (let round = 0; round < maxLen; round++) {
+        for (let p = 0; p < perPlatform.length; p++) {
+            const item = perPlatform[p][round];
+            if (!item) continue;
+            const id = item.vod_id || (item.vod_name + '|' + item.vod_pic);
+            if (seenIds.has(id)) continue;
+            seenIds.add(id);
+            finalResults.push(item);
+        }
+    }
     
     const totalResults = finalResults.length;
     const offset = (pg - 1) * searchLimit;
@@ -1668,12 +1662,19 @@ async function detail(params) {
                 const headers = Object.assign({}, await getHeaderX(), aggConfig.headers.default);
                 
                 const res = JSON.parse(await request(url, { method: 'GET', headers: headers }));
-                const data = res.data;
+                // 上游返回 {"errors":{...},"code":"44010102"} 时 data 为空，
+                // 直接读 data.play_list 会抛 "Cannot read properties of undefined"。
+                const data = (res && res.data) || {};
                 const episodes = [];
-                for (let i = 0; i < data.play_list.length; i++) {
-                    const it = data.play_list[i];
+                const playList = (data.play_list || []).slice().sort(function(a, b) {
+                    return Number(a.sort) - Number(b.sort);
+                });
+                for (let i = 0; i < playList.length; i++) {
+                    const it = playList[i];
+                    if (!/^https?:\/\//i.test(it.video_url || '')) continue;
+                    const sort = Number(it.sort) || (i + 1);
                     episodes.push({
-                        name: it.sort,
+                        name: '第' + sort + '集',
                         playId: it.video_url
                     });
                 }
@@ -1682,11 +1683,11 @@ async function detail(params) {
                     vod_id: videoId,
                     vod_name: data.title || '未知标题',
                     vod_pic: data.image_link || '未知图片',
-                    vod_remarks: data.tags + ' ' + data.total_episode_num + '集',
+                    vod_remarks: (data.tags || '') + ' ' + (data.total_episode_num || episodes.length) + '集',
                     vod_content: data.intro || '未知剧情',
                     vod_play_sources: [{
                         name: '七猫短剧',
-                        episodes: episodes
+                        episodes: episodes.length > 0 ? episodes : [{ name: '暂无播放地址', playId: '0' }]
                     }]
                 };
                 break;
