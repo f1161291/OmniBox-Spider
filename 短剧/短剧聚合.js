@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转；play 加 playSafe 兜底防止播放响应被异常字符串污染
+// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转；play 加 playSafe 兜底；详情分集名统一转字符串；首页补推荐列表
 // @dependencies: axios, crypto-js
-// @version 1.1.2
+// @version 1.1.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -628,14 +628,46 @@ async function home(params) {
                 type_name: item.name
             };
         });
-        
+
+        // 首页推荐：并发取各启用平台第一页，按平台轮转交错合并。
+        // 之前 home() 只返回 class+filters、没有 list，宿主推荐页因此一直空。
+        let recommend = [];
+        try {
+            const platformIds = aggConfig.platformList.map(function(x) { return x.id; });
+            const settled = await Promise.allSettled(platformIds.map(function(id) {
+                return category({ categoryId: id, page: 1 });
+            }));
+            const perPlatform = settled.map(function(r) {
+                return (r.status === 'fulfilled' && r.value && Array.isArray(r.value.list)) ? r.value.list : [];
+            });
+            const seen = new Set();
+            let maxLen = 0;
+            for (const arr of perPlatform) if (arr.length > maxLen) maxLen = arr.length;
+            for (let i = 0; i < maxLen && recommend.length < 30; i++) {
+                for (const arr of perPlatform) {
+                    if (i >= arr.length) continue;
+                    const it = arr[i];
+                    const key = it && it.vod_id;
+                    if (key && !seen.has(key)) {
+                        seen.add(key);
+                        recommend.push(it);
+                    }
+                    if (recommend.length >= 30) break;
+                }
+            }
+            logInfo('首页推荐聚合完成', { platforms: platformIds, count: recommend.length });
+        } catch (e) {
+            logError('首页推荐获取失败', e);
+        }
+
         return {
             class: classes,
+            list: recommend,
             filters: customFilters
         };
     } catch (e) {
         logError("首页获取失败", e);
-        return { class: [], filters: {} };
+        return { class: [], list: [], filters: {} };
     }
 }
 
@@ -1816,6 +1848,34 @@ async function detail(params) {
         };
     }
     
+    // 宿主 SpiderEpisode.name 要求 string；部分平台分集号是 number（西饭 ep.index、
+    // 星芽 it.num 等），直接返回会被 Go 端 json.Unmarshal 报
+    // "cannot unmarshal number into ... episodes.name of type string" 导致整个详情失败。
+    // 这里在返回前统一把所有分集名、来源名、playId 强制转字符串，一次性覆盖所有平台。
+    try {
+        const sources = VOD && Array.isArray(VOD.vod_play_sources) ? VOD.vod_play_sources : [];
+        for (const src of sources) {
+            if (src && src.name !== undefined && src.name !== null) src.name = String(src.name);
+            const eps = Array.isArray(src.episodes) ? src.episodes : [];
+            for (const ep of eps) {
+                if (ep && typeof ep === 'object') {
+                    if (ep.name === undefined || ep.name === null || ep.name === '') ep.name = '未知剧集';
+                    else ep.name = String(ep.name);
+                    if (ep.playId === undefined || ep.playId === null) ep.playId = '';
+                    else ep.playId = String(ep.playId);
+                }
+            }
+        }
+        // 其它可能被宿主当字符串的顶层字段也一并兜底
+        if (VOD) {
+            for (const k of ['vod_name', 'vod_pic', 'vod_remarks', 'vod_content', 'type_name', 'vod_tag']) {
+                if (VOD[k] !== undefined && VOD[k] !== null) VOD[k] = String(VOD[k]);
+            }
+        }
+    } catch (e) {
+        logError('详情分集名归一化失败', e);
+    }
+
     return { list: [VOD] };
 }
 
