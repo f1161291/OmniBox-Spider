@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽源(其余8平台实测已挂)
+// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链，其余7平台实测已挂)
 // @dependencies: axios, crypto-js
-// @version 1.1.5
+// @version 1.1.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -121,17 +121,19 @@ const aggConfig = {
     platformList: [
          { name: '七猫短剧', id: '七猫' },
          { name: '西饭短剧', id: '西饭' },
-         { name: '星芽短剧', id: '星芽' }
-         // 2026-11-30 逐平台实测 category→detail→play 全链路，其余 8 个平台已挂：
+         { name: '星芽短剧', id: '星芽' },
+         { name: '牛牛短剧', id: '牛牛' }
+         // 2026-11-30 逐平台实测 category→detail→play 全链路，其余 7 个平台已挂：
          //   百度   api.jkyai.top                 → 404
          //   甜圈   api-v2.cenguigui.cn           → DNS ENOTFOUND（mov. 旧域名同样解析失败）
          //   锦鲤   api.jinlidj.com               → SSL 握手 internal error
          //   番茄   reading.snssdk.com            → 空响应
          //   软鸭   soibyy.xingzhige.com          → 403（新旧域名均 403）
-         //   牛牛   new.tianjinzhitongdaohe.com   → episodeList 空（需穿山甲 AES+HMAC 签名才能取播放地址）
          //   围观   api.drama.9ddm.com            → 接口无数据字段
          //   碎片   free-api.bighotwind.cc        → oauth2/uuid ECONNRESET
          // 星芽实测：分类 17 条、详情正常、play 返回 qcapp mp4 直链（206 video/mp4），故加回。
+         // 牛牛实测：movieDetails.episodeList 空，但 thirdPlayId 走穿山甲 CSJ(AES+HMAC+SNI绑定IPv4)
+         //          逐集可取 mp4 直链（206 video/mp4），已实现 csjEpisode，故加回。
     ],
     search: { limit: 30, timeout: 6000 }
 };
@@ -413,6 +415,125 @@ const encHex = function(txt) {
         }
     );
     return e.ciphertext.toString(CryptoJS.enc.Hex);
+};
+
+// ========== 牛牛穿山甲(CSJ)签名客户端 ==========
+// 牛牛 movieDetails 的 episodeList 常为空，播放地址要走穿山甲 CSJ 接口：
+// AES-128-ECB 加密 body + HMAC-SHA256 签名。CSJ 主域名只返回 IPv6，
+// 但 CNAME 别名有 IPv4 记录；用 host=IPv4 + servername=原域名(SNI) 直连可达。
+const CSJ = {
+    host: 'csj-sp.csjdeveloper.com',
+    ip: '183.36.18.51', // CNAME 别名 A 记录之一，脚本侧直连用；失效时切换下面 ips 轮换
+    ips: ['183.36.18.51', '183.36.18.49', '183.36.18.52', '183.36.18.55',
+          '113.96.150.33', '119.147.158.152', '14.215.172.34', '14.29.48.31'],
+    keys: { login: 'dafdb3d2a5c343d6', detail: 'ce49b18dd4e0a4d8', sign: 'aceaa47f96b4875d446b2e1d97e03bbb' },
+    salt: { login: '786774955F', detail: 'FD8188A8D5' },
+    nonce: { login: 'VX1KKGtoBDCi1fB1', detail: 'X9UknYKtLa3DmtjC' },
+    accessToken: '', accessAt: 0, ttl: 50 * 60 * 1000, ipIndex: 0
+};
+
+const csjEnc = function(plain, key) {
+    const k = CryptoJS.enc.Utf8.parse(key);
+    return CryptoJS.AES.encrypt(CryptoJS.enc.Utf8.parse(plain), k,
+        { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }).ciphertext.toString(CryptoJS.enc.Base64);
+};
+const csjDec = function(cipher, key) {
+    const k = CryptoJS.enc.Utf8.parse(key);
+    return CryptoJS.AES.decrypt(cipher, k,
+        { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+};
+const csjSign = function(msg, key) {
+    return CryptoJS.HmacSHA256(msg, CryptoJS.enc.Utf8.parse(key)).toString(CryptoJS.enc.Hex);
+};
+
+// 用 https 原生绑定到 IPv4 + SNI=CSJ.host，避免宿主沙箱 IPv6-only 解析失败。
+const csjPost = function(path, bodyStr, headers) {
+    return new Promise(function(resolve) {
+        let idx = CSJ.ipIndex, lastErr = null;
+        const tryIp = function(attempt) {
+            if (attempt >= CSJ.ips.length) return resolve({ status: 0, data: '', error: lastErr && lastErr.message });
+            const ip = CSJ.ips[idx % CSJ.ips.length];
+            const opts = {
+                host: ip, port: 443, servername: CSJ.host, path: path, method: 'POST',
+                headers: Object.assign({ 'Host': CSJ.host, 'Content-Length': Buffer.byteLength(bodyStr) }, headers || {})
+            };
+            let settled = false;
+            const req = https.request(opts, function(res) {
+                let d = '';
+                res.on('data', function(c) { d += c; });
+                res.on('end', function() { settled = true; resolve({ status: res.statusCode, data: d }); });
+            });
+            req.setTimeout(12000, function() { req.destroy(new Error('CSJ timeout')); });
+            req.on('error', function(e) {
+                lastErr = e;
+                if (!settled) { idx++; tryIp(attempt + 1); }
+            });
+            req.write(bodyStr); req.end();
+        };
+        tryIp(0);
+    });
+};
+
+const csjLogin = async function(force) {
+    if (!force && CSJ.accessToken && Date.now() - CSJ.accessAt < CSJ.ttl) return CSJ.accessToken;
+    const t = String(Math.floor(Date.now() / 1000)), n = CSJ.nonce.login;
+    const body = 'ac=wifi&os=Android&vod_version=1.10.21.6-tob&os_version=9&type=1&clientVersion=v5.2.5' +
+        '&uuid=Y4WNZ3SAWK7MAJMH7CXCDHJ4VMPVFRZQTBSIA4XTYO4AWEUHIK6Q01&resolution=1280*2618' +
+        '&openudid=889edced38f1069b&dt=Pixel%204&sha1=46121F77CE2FCAD3DBC3B9EC8A24908C1A8AD6D9' +
+        '&os_api=28&install_id=1549688030634536&device_brand=google&sdk_version=1.1.3.0' +
+        '&package_name=com.niuniu.ztdh.app&siteid=5627189&dev_log_aid=667431&oaid=&timestamp=' + t;
+    const res = await csjPost('/csj_sp/api/v1/user/login?siteid=5627189', csjEnc(body, CSJ.keys.login), {
+        'X-Salt': CSJ.salt.login, 'X-Nonce': n, 'X-Timestamp': t,
+        'X-Signature': csjSign(t + n + body, CSJ.keys.sign), 'Content-Type': 'application/x-www-form-urlencoded'
+    });
+    if (res.status !== 200 || !res.data) throw new Error('CSJ 登录失败 HTTP ' + res.status);
+    const data = JSON.parse(csjDec(res.data, CSJ.keys.login));
+    const token = data && data.data && data.data.access_token;
+    if (!token) throw new Error('CSJ 登录无 access_token: ' + (data && data.msg));
+    CSJ.accessToken = token; CSJ.accessAt = Date.now();
+    return token;
+};
+
+// 取第 index 集详情：返回 item（含 video_model / play_url / lock_type）
+const csjEpisode = async function(shortPlayId, index, retried) {
+    const access = await csjLogin(false);
+    const t = String(Math.floor(Date.now() / 1000)), n = CSJ.nonce.detail;
+    const body = 'not_include=0&lock_free=1&type=1&clientVersion=v5.2.5' +
+        '&uuid=6IDYUSASPQY5BBVACWQW3LLTPV4V7DE26UOCX5TZTVUGX4VUJNXQ01&resolution=1080*2320' +
+        '&openudid=82f4175d577a2939&dt=22021211RC&os_api=31&install_id=1496879012031075' +
+        '&sdk_version=1.1.3.0&siteid=5627189&dev_log_aid=667431&oaid=abec0dfff623201b' +
+        '&timestamp=' + t + '&direction=0&ac=mobile&os=Android&vod_version=1.10.21.6-tob' +
+        '&os_version=12&count=1&index=' + index + '&shortplay_id=' + shortPlayId +
+        '&sha1=46121F77CE2FCAD3DBC3B9EC8A24908C1A8AD6D9&device_brand=Redmi&package_name=com.niuniu.ztdh.app';
+    const res = await csjPost('/csj_sp/api/v1/shortplay/detail?siteid=5627189', csjEnc(body, CSJ.keys.detail), {
+        'X-Salt': CSJ.salt.detail, 'X-Nonce': n, 'X-Timestamp': t,
+        'X-Signature': csjSign(t + n + body, CSJ.keys.sign), 'X-Access-Token': access,
+        'Content-Type': 'application/x-www-form-urlencoded'
+    });
+    if (res.status !== 200 || !res.data) throw new Error('CSJ 详情失败 HTTP ' + res.status);
+    const data = JSON.parse(csjDec(res.data, CSJ.keys.detail));
+    if (data && data.ret !== undefined && Number(data.ret) !== 0) {
+        if (!retried) { await csjLogin(true); return csjEpisode(shortPlayId, index, true); }
+        throw new Error('CSJ 详情拒绝: ' + (data.msg || data.ret));
+    }
+    return data && data.data && data.data.list && data.data.list[0];
+};
+
+// 从 CSJ item 提取直链：play_url 优先，其次 video_model.video_list.video_N.main_url(base64)
+const csjVideoUrl = function(item) {
+    if (!item) return '';
+    if (/^https?:/i.test(item.play_url || '')) return item.play_url;
+    try {
+        const vl = item.video_model && item.video_model.video_list || {};
+        for (const key of ['video_1', 'video_2', 'video_3']) {
+            const node = vl[key];
+            if (node && node.main_url) {
+                const decoded = Buffer.from(node.main_url, 'base64').toString('utf8');
+                if (/^https?:/i.test(decoded)) return decoded;
+            }
+        }
+    } catch (e) {}
+    return '';
 };
 
 /**
@@ -1369,7 +1490,7 @@ async function search(params) {
                 }
                 case '牛牛': {
                     const body = JSON.stringify({
-                        condition: { name: keyword, typeId: 'S1' },
+                        condition: { value: keyword, typeId: 'S1' },
                         pageNum: pg,
                         pageSize: searchLimit
                     });
@@ -1748,20 +1869,30 @@ async function detail(params) {
                 const res = JSON.parse(await request(plat.host + plat.url2, { method: 'POST', headers: aggConfig.headers.niuniu, body: body }));
                 const data = res.data || {};
                 const episodes = [];
+                // 牛牛 movieDetails 的 episodeList 常为空，播放地址藏在穿山甲(CSJ)。
+                // 用 thirdPlayId + totalEpisode 生成整剧集，playId 内嵌 CSJ 参数：牛#<index>#<thirdPlayId>
+                const sid = data.thirdPlayId || '';
+                const total = Number(data.totalEpisode || 0);
                 const episodeList = data.episodeList || [];
-                for (let i = 0; i < episodeList.length; i++) {
-                    const ep = episodeList[i];
-                    episodes.push({
-                        name: ep.episode,
-                        playId: detailId + '@' + ep.id
-                    });
+                if (episodeList.length > 0) {
+                    for (let i = 0; i < episodeList.length; i++) {
+                        const ep = episodeList[i];
+                        const idx = Number(ep.episode || ep.index || (i + 1));
+                        episodes.push({ name: String(ep.episode || (i + 1)), playId: '牛#' + idx + '#' + sid });
+                    }
+                } else if (sid && total > 0) {
+                    for (let i = 1; i <= total; i++) {
+                        episodes.push({ name: String(i), playId: '牛#' + i + '#' + sid });
+                    }
                 }
+                logInfo('牛牛详情: thirdPlayId=' + sid + ' totalEpisode=' + total + ' episodes=' + episodes.length);
                 
                 VOD = {
                     vod_id: videoId,
                     vod_name: data.name || '未知名称',
                     vod_pic: data.cover || '',
                     vod_content: data.introduce || '暂无剧情',
+                    vod_remarks: total > 0 ? ('共' + total + '集') : '',
                     vod_play_sources: [{
                         name: '牛牛短剧',
                         episodes: episodes.length > 0 ? episodes : [{ name: '暂无播放地址', playId: '0' }]
@@ -2000,6 +2131,25 @@ async function play(params) {
             return { urls: [{ name: '播放', url: playId }], parse: 0 };
         }
         else if (flag.indexOf('牛牛短剧') !== -1) {
+            // 新 playId: 牛#<index>#<thirdPlayId>，通过穿山甲 CSJ 逐集取直链
+            if (/^牛#\d+#\d+$/.test(playId)) {
+                const parts = playId.split('#');
+                const index = Number(parts[1]);
+                const sid = parts[2];
+                try {
+                    const item = await csjEpisode(sid, index, false);
+                    const url = csjVideoUrl(item);
+                    if (url) {
+                        logInfo('牛牛 CSJ 直链: index=' + index + ' url=' + url.slice(0, 90));
+                        return { urls: [{ name: '播放', url: url }], parse: 0 };
+                    }
+                    logError('牛牛 CSJ 无视频地址: index=' + index, new Error(item && item.lock_type || 'no video_model'));
+                } catch (e) {
+                    logError('牛牛 CSJ 取址失败: index=' + index, e);
+                }
+                return { urls: [], flag: '', header: {}, parse: 0 };
+            }
+            // 旧 playId 兜底（少见于历史缓存）：videoId@episodeId
             const parts = playId.split('@');
             const videoId = parts[0];
             const episodeId = parts[1];
