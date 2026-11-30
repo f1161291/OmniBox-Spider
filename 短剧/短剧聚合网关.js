@@ -1,6 +1,6 @@
 // @name 短剧聚合网关
 // @author OmniBox
-// @version 1.0.0
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合网关.js
 // @description 基于 kid941005/hongguo-web 服务端的五源短剧聚合（红果/牛牛/七猫/西饭/星芽）。脚本代理 hongguo-web 的 HTTP API，服务端承担红果 CENC 解密/VVC-HEVC 转码、牛牛穿山甲签名等重活；home/category 五源下拉切换，search 走 /api/search?source=__all 五源并发聚合，detail/play 复用服务端取址。需先自建 hongguo-web 服务并配 HG_BASE 指向它。
 // @dependencies
@@ -48,6 +48,8 @@ const LOCAL_BASE = 'http://127.0.0.1:8787';
 function cfgBase() {
   let v = String(process.env.HG_BASE || '').trim();
   if (!v) v = LOCAL_BASE;
+  // 自动补协议：用户常填成 192.168.0.103:666 而漏写 http://，new URL() 会报 Invalid URL
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'http://' + v;
   return v.replace(/\/+$/, '');
 }
 function cfgToken() { return String(process.env.HG_TOKEN || '').trim(); }
