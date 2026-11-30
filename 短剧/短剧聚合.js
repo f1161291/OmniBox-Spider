@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链，其余7平台实测已挂)
+// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链+CSJ补封面+双通道回退，其余7平台实测已挂)
 // @dependencies: axios, crypto-js
-// @version 1.1.6
+// @version 1.1.7
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -446,8 +446,8 @@ const csjSign = function(msg, key) {
     return CryptoJS.HmacSHA256(msg, CryptoJS.enc.Utf8.parse(key)).toString(CryptoJS.enc.Hex);
 };
 
-// 用 https 原生绑定到 IPv4 + SNI=CSJ.host，避免宿主沙箱 IPv6-only 解析失败。
-const csjPost = function(path, bodyStr, headers) {
+// 通道1：用 https 原生绑定到 IPv4 + SNI=CSJ.host，避免宿主沙箱 IPv6-only 解析失败。
+const csjPostNative = function(path, bodyStr, headers) {
     return new Promise(function(resolve) {
         let idx = CSJ.ipIndex, lastErr = null;
         const tryIp = function(attempt) {
@@ -461,7 +461,7 @@ const csjPost = function(path, bodyStr, headers) {
             const req = https.request(opts, function(res) {
                 let d = '';
                 res.on('data', function(c) { d += c; });
-                res.on('end', function() { settled = true; resolve({ status: res.statusCode, data: d }); });
+                res.on('end', function() { settled = true; CSJ.ipIndex = idx % CSJ.ips.length; resolve({ status: res.statusCode, data: d }); });
             });
             req.setTimeout(12000, function() { req.destroy(new Error('CSJ timeout')); });
             req.on('error', function(e) {
@@ -472,6 +472,35 @@ const csjPost = function(path, bodyStr, headers) {
         };
         tryIp(0);
     });
+};
+
+// 通道2：OmniBox.request 走宿主网络栈（HTTP 代理 / IPv6 出口），本地 socket 直连不通时兜底。
+const csjPostSdk = async function(path, bodyStr, headers) {
+    const url = 'https://' + CSJ.host + path;
+    const res = await OmniBox.request(url, { method: 'POST', headers: headers || {}, body: bodyStr });
+    return { status: (res && res.statusCode) || 0, data: (res && res.body) || '' };
+};
+
+// 双通道：原生 socket 直连优先（本地实测可用），失败/异常时回退宿主 OmniBox.request。
+// 教训 #42：宿主沙箱的原生 https 与本地网络策略不同，关键网络路径必须双通道。
+const csjPost = async function(path, bodyStr, headers) {
+    let res = null;
+    try {
+        res = await csjPostNative(path, bodyStr, headers);
+    } catch (e) {
+        logError('CSJ 原生直连异常，回退 OmniBox.request', e);
+        res = null;
+    }
+    if (res && res.status === 200 && res.data) return res;
+    logInfo('CSJ 原生直连未成功(status=' + (res && res.status) + ')，回退 OmniBox.request');
+    try {
+        const sdkRes = await csjPostSdk(path, bodyStr, headers);
+        if (sdkRes && sdkRes.status === 200 && sdkRes.data) return sdkRes;
+        return sdkRes || { status: 0, data: '' };
+    } catch (e) {
+        logError('CSJ OmniBox.request 回退也失败', e);
+        return { status: 0, data: '', error: e && e.message };
+    }
 };
 
 const csjLogin = async function(force) {
@@ -534,6 +563,83 @@ const csjVideoUrl = function(item) {
         }
     } catch (e) {}
     return '';
+};
+
+// 从 CSJ item 提取封面：cover_image_v2s 优先（倒序取最后一个有效 URL），其次 cover_image
+const csjCoverUrl = function(item) {
+    if (!item) return '';
+    try {
+        const v2 = item.cover_image_v2s;
+        if (Array.isArray(v2) && v2.length) {
+            for (let i = v2.length - 1; i >= 0; i--) {
+                const node = v2[i] || {};
+                const url = node.main_url || node.backup_url || '';
+                if (/^https?:\/\//i.test(url)) return url;
+            }
+        }
+    } catch (e) {}
+    if (/^https?:\/\//i.test(item.cover_image || '')) return item.cover_image;
+    return '';
+};
+
+// 按 thirdPlayId 取 CSJ 封面，带内存缓存（封面 7 天有效，缓存 1 小时足够）。
+// 牛牛所有官方 API 的 cover 恒为空，必须从 CSJ 取，否则首页/详情无封面。
+const CSJ_COVER_CACHE_KEY = 'niuniu:csj:cover:';
+const csjCoverCache = new Map();
+const getCsjCoverCached = async function(thirdPlayId) {
+    if (!thirdPlayId) return '';
+    const hit = csjCoverCache.get(thirdPlayId);
+    if (hit && Date.now() - hit.at < 3600 * 1000) return hit.url;
+    try {
+        const item = await csjEpisode(thirdPlayId, 1, false);
+        const url = csjCoverUrl(item);
+        if (url) {
+            csjCoverCache.set(thirdPlayId, { url: url, at: Date.now() });
+            return url;
+        }
+    } catch (e) {
+        logError('CSJ 封面获取失败: thirdPlayId=' + thirdPlayId, e);
+    }
+    return '';
+};
+
+// 按牛牛剧集 id 补封面：movieDetails 拿 thirdPlayId → CSJ 取封面。
+// 列表页封面限流补齐（默认前 6 个缺图项，4 并发），避免每项 2 请求拖慢首屏。
+const getNiuniuCoverById = async function(id) {
+    if (!id) return '';
+    try {
+        const body = JSON.stringify({ id: id, source: 0, typeId: 'S1', userId: '223664' });
+        const res = JSON.parse(await request(aggConfig.platform.牛牛.host + aggConfig.platform.牛牛.url2, {
+            method: 'POST', headers: aggConfig.headers.niuniu, body: body, timeout: 8000
+        }));
+        const sid = res && res.data && res.data.thirdPlayId;
+        if (sid) return await getCsjCoverCached(sid);
+    } catch (e) {
+        logError('牛牛补封面失败: id=' + id, e);
+    }
+    return '';
+};
+const enrichNiuniuCovers = async function(list, limit) {
+    if (!Array.isArray(list) || !list.length) return list;
+    const targets = list.filter(function(it) {
+        return it && typeof it.vod_id === 'string' && it.vod_id.indexOf('牛牛@') === 0 &&
+            (!it.vod_pic || !/^https?:\/\//i.test(it.vod_pic));
+    }).slice(0, limit || 6);
+    if (!targets.length) return list;
+    let cursor = 0;
+    const worker = async function() {
+        while (cursor < targets.length) {
+            const it = targets[cursor++];
+            const id = it.vod_id.slice(3);
+            const cover = await getNiuniuCoverById(id);
+            if (cover) it.vod_pic = cover;
+        }
+    };
+    const jobs = [];
+    for (let i = 0; i < Math.min(4, targets.length); i++) jobs.push(worker());
+    await Promise.all(jobs);
+    logInfo('牛牛列表补封面完成', { targets: targets.length });
+    return list;
 };
 
 /**
@@ -1294,6 +1400,11 @@ async function category(params) {
         pagecount = MY_PAGE;
     }
 
+    // 牛牛官方 API 封面恒空，从 CSJ 限流补封面（只补前6个缺图项）
+    if (MY_CATE === '牛牛') {
+        try { await enrichNiuniuCovers(d, 6); } catch (e) { logError('牛牛分类补封面异常', e); }
+    }
+
     return {
         list: d,
         page: MY_PAGE,
@@ -1586,6 +1697,9 @@ async function search(params) {
     const offset = (pg - 1) * searchLimit;
     const slicedResults = finalResults.slice(offset, offset + searchLimit);
     const totalPages = Math.ceil(totalResults / searchLimit);
+
+    // 牛牛官方 API 封面恒空，从 CSJ 限流补封面（只补前6个缺图项）
+    try { await enrichNiuniuCovers(slicedResults, 6); } catch (e) { logError('牛牛搜索补封面异常', e); }
 
     return {
         list: slicedResults,
@@ -1885,12 +1999,17 @@ async function detail(params) {
                         episodes.push({ name: String(i), playId: '牛#' + i + '#' + sid });
                     }
                 }
-                logInfo('牛牛详情: thirdPlayId=' + sid + ' totalEpisode=' + total + ' episodes=' + episodes.length);
+                // 封面：牛牛官方 API 的 cover 恒为空，从 CSJ 取（带缓存）
+                let cover = data.cover || '';
+                if (!/^https?:\/\//i.test(cover) && sid) {
+                    cover = await getCsjCoverCached(sid) || cover;
+                }
+                logInfo('牛牛详情: thirdPlayId=' + sid + ' totalEpisode=' + total + ' episodes=' + episodes.length + ' cover=' + (cover ? '有' : '无'));
                 
                 VOD = {
                     vod_id: videoId,
                     vod_name: data.name || '未知名称',
-                    vod_pic: data.cover || '',
+                    vod_pic: cover,
                     vod_content: data.introduce || '暂无剧情',
                     vod_remarks: total > 0 ? ('共' + total + '集') : '',
                     vod_play_sources: [{
