@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转
+// @description 短剧聚合：修复七猫搜索签名(wd/track_id)、聚合结果按平台轮转；play 加 playSafe 兜底防止播放响应被异常字符串污染
 // @dependencies: axios, crypto-js
-// @version 1.1.1
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -356,16 +356,27 @@ const axiosInstance = axios.create({
 });
 
 // ========== 日志工具 ==========
+// 日志双写：stderr（本地终端）+ OmniBox.log（宿主调试面板）。
+// OmniBox.log 用 fire-and-forget，宿主 log 卡住也不拖慢 handler；任何时刻都不写 stdout，
+// 避免污染 runner 的 JSON 播放响应（见教训 #31 / #44b）。
 const logInfo = function(message, data) {
+    let text = "[短剧聚合] " + message;
     if (data !== undefined && data !== null) {
-        OmniBox.log("info", "[短剧聚合] " + message + ": " + JSON.stringify(data));
-    } else {
-        OmniBox.log("info", "[短剧聚合] " + message);
+        try { text += ": " + JSON.stringify(data); } catch (_) { text += ": [unserializable]"; }
+    }
+    try { process.stderr.write("[info] " + text + "\n"); } catch (_) {}
+    if (OmniBox && typeof OmniBox.log === 'function') {
+        try { Promise.resolve(OmniBox.log("info", text)).catch(() => {}); } catch (_) {}
     }
 };
 
 const logError = function(message, error) {
-    OmniBox.log("error", "[短剧聚合] " + message + ": " + (error.message || error));
+    const detail = (error && error.message) || error;
+    let text = "[短剧聚合] " + message + ": " + detail;
+    try { process.stderr.write("[error] " + text + "\n"); } catch (_) {}
+    if (OmniBox && typeof OmniBox.log === 'function') {
+        try { Promise.resolve(OmniBox.log("error", text)).catch(() => {}); } catch (_) {}
+    }
 };
 
 // ========== 工具函数 ==========
@@ -1976,8 +1987,25 @@ async function play(params) {
     }
 }
 
+// playSafe：兜住任何逃逸异常（含 play 入口 try 外取值、宿主 sdk 抛错），
+// 保证导出给 runner 的 play 永远返回顶层 JSON 对象。否则 runner 会把异常字符串
+// 写到 stdout，被宿主 Go 端当成播放响应解析，报
+// "json: cannot unmarshal string into Go value of type map[string]interface {}"（教训 #31）。
+async function playSafe(params) {
+    const p = params || {};
+    try {
+        const r = await play(p);
+        if (r && typeof r === 'object' && !Array.isArray(r) && Array.isArray(r.urls)) return r;
+        logError('播放返回值结构异常，已降级为空结果', new Error('invalid play result: ' + JSON.stringify(r)));
+        return { urls: [], flag: p.flag || '', header: {}, parse: 0 };
+    } catch (e) {
+        logError('播放异常已兜底', e);
+        return { urls: [], flag: p.flag || '', header: {}, parse: 0 };
+    }
+}
+
 // ========== 导出模块 ==========
-module.exports = { home: home, category: category, search: search, detail: detail, play: play };
+module.exports = { home: home, category: category, search: search, detail: detail, play: playSafe };
 
 const runner = require("spider_runner");
 runner.run(module.exports);
