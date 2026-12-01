@@ -1,7 +1,7 @@
 // @name 热剧搜索
 // @author 宝宝巴士
-// @description 热剧搜索(rejusou.com) 网盘搜索源：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链（多结构兼容+header透传+分享页兜底）
-// @version 1.0.1
+// @description 热剧搜索(rejusou.com) 网盘搜索源：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链（多结构兼容+header透传+分享页兜底+热榜封面兜底）
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/Silent1566/OmniBox-Spider/raw/refs/heads/main/影视/网盘/热剧搜索.js
 // @dependencies axios
 /**
@@ -247,6 +247,46 @@ async function rankingCards() {
   return cards;
 }
 
+/* ---------------- 封面兜底：热榜标题→封面 ----------------
+ * 站点详情/搜索接口不返回封面（vod_pic 恒空），仅热榜接口 /api/tool/ranking 每条带 src 图。
+ * 这里按标题从热榜补封面，仅对热榜收录的剧有效；未收录的资源源站无封面，只能留空。
+ */
+let _coverMapAt = 0;
+let _coverMapPromise = null;
+async function getCoverMap() {
+  const now = Date.now();
+  if (_coverMapPromise && now - _coverMapAt < 30 * 60 * 1000) return _coverMapPromise;
+  _coverMapAt = now;
+  _coverMapPromise = (async () => {
+    const map = new Map();
+    const results = await Promise.allSettled(CHANNELS.map((ch) => getJson('/api/tool/ranking', { channel: ch })));
+    for (const r of results) {
+      if (r.status !== 'fulfilled') continue;
+      for (const it of ((r.value && r.value.data) || [])) {
+        const t = text(it.title), src = text(it.src);
+        if (t && src && !map.has(t)) map.set(t, src);
+      }
+    }
+    log('info', `封面映射构建 ${map.size}条`);
+    return map;
+  })();
+  return _coverMapPromise;
+}
+async function matchCover(title) {
+  const t = text(title);
+  if (!t) return '';
+  try {
+    const map = await getCoverMap();
+    if (map.has(t)) return map.get(t);
+    const core = t.replace(/[（(].*?[)）]/g, '').replace(/&.*$/, '').trim();
+    if (core && map.has(core)) return map.get(core);
+    for (const [k, v] of map) {
+      if (k.length >= 2 && (t.includes(k) || (core && core.includes(k)))) return v;
+    }
+  } catch (_) {}
+  return '';
+}
+
 /* ---------------- 结果转换 ---------------- */
 function toVodItem(it) {
   const url = text(it.url);
@@ -258,6 +298,13 @@ function toVodItem(it) {
     vod_pic: text(it.vod_pic || it.pic || ''),
     vod_remarks: `${driveName(url)}${text(it.category && it.category.name) ? ' · ' + text(it.category.name) : ''}`,
   };
+}
+async function enrichCovers(list, limit) {
+  for (const it of (list || []).slice(0, limit || 30)) {
+    if (it && !/^https?:\/\//i.test(it.vod_pic)) {
+      try { const c = await matchCover(it.vod_name); if (c) it.vod_pic = c; } catch (_) {}
+    }
+  }
 }
 function dedupe(items) {
   const seen = new Set();
@@ -296,6 +343,7 @@ async function category(params) {
       items = items.filter((it) => driveCode(b64Decode(it.vod_id).url) === cid || cid === 'all');
     }
     const list = dedupe(items).slice(0, PAGE_SIZE);
+    try { await enrichCovers(list, PAGE_SIZE); } catch (_) {}
     log('info', `category ${cid} kw=${keyword} total=${r.total} list=${list.length}`);
     return {
       page, pagecount: r.total > page * PAGE_SIZE ? page + 1 : page,
@@ -315,6 +363,7 @@ async function search(params) {
   try {
     const r = await searchLocal(keyword, page, 0);
     let list = dedupe(r.list.map(toVodItem));
+    try { await enrichCovers(list, PAGE_SIZE); } catch (_) {}
     // 本地无结果 → 全网搜兜底（SSE + 解密）
     if (!list.length && page === 1) {
       log('info', `本地无结果，尝试全网搜 "${keyword}"`);
@@ -365,16 +414,49 @@ async function collectVideos(shareURL, files) {
   return out;
 }
 
+/** 展开失效时，按标题从全网搜找一条能成功展开的替代分享 */
+async function findUsableShare(title, excludeUrl) {
+  const kw = text(title).replace(/[（(].*?[)）]/g, '').replace(/&.*$/, '').trim() || text(title);
+  if (!kw) return null;
+  let cands = [];
+  try { cands = await webSearch(kw); } catch (_) { return null; }
+  for (const c of cands.slice(0, 8)) {
+    const u = text(c.url);
+    if (!u || u === excludeUrl) continue;
+    try {
+      const root = await OmniBox.getDriveFileList(u, '0');
+      const vids = await collectVideos(u, (root && root.files) || []);
+      if (vids.length) {
+        log('info', `替代分享命中 "${kw}" ${u.slice(0, 45)} 视频=${vids.length}`);
+        return { url: u, files: vids, drive: driveName(u) };
+      }
+    } catch (_) {}
+  }
+  log('warn', `未找到可用的替代分享 "${kw}"`);
+  return null;
+}
+
 /** 单个网盘 share → VOD 详情对象 */
 async function shareToVod(meta, title) {
-  const shareURL = text(meta.url);
+  let shareURL = text(meta.url);
   if (!shareURL) return null;
-  const drive = driveName(shareURL);
+  let drive = driveName(shareURL);
   let videoFiles = [];
+  let expandErr = '';
   try {
     const root = await OmniBox.getDriveFileList(shareURL, '0');
     videoFiles = await collectVideos(shareURL, (root && root.files) || []);
-  } catch (e) { log('warn', `目录展开失败: ${e.message}`); }
+  } catch (e) { expandErr = e.message; log('warn', `目录展开失败 ${drive}(${shareURL.slice(0, 40)}): ${e.message}`); }
+  if (!videoFiles.length) {
+    // 展开不出文件（链接失效/封禁/需提取码），明确记录，避免误以为有可播资源
+    log('warn', `shareToVod 无可展开视频 ${drive} ${shareURL.slice(0, 50)} 原因=${expandErr || '根目录无视频文件(链接可能已失效/封禁/需提取码)'}`);
+    // 自动改用全网搜找到的可用替代分享，避免用户点进去什么都播不了
+    const alt = await findUsableShare(title, shareURL);
+    if (alt) {
+      shareURL = alt.url; drive = alt.drive; videoFiles = alt.files;
+      meta = Object.assign({}, meta, { url: alt.url, altFrom: text(meta.url) });
+    }
+  }
 
   let scrapeData = null;
   const mappingMap = new Map();
@@ -411,7 +493,9 @@ async function shareToVod(meta, title) {
     vod_actor: pick('vod_actor') || '',
     vod_director: pick('vod_director') || '',
     vod_year: pick('vod_year') || '',
-    vod_remarks: `${drive} | ${videoFiles.length || 1}个文件`,
+    vod_remarks: videoFiles.length
+      ? `${drive} | ${videoFiles.length}个文件`
+      : `${drive} | 链接已失效或受限`,
     vod_play_from: playFrom,
     vod_play_url: playUrl,
     vod_play_sources: sources,
@@ -454,7 +538,11 @@ async function detail(params) {
       } catch (_) {}
     }
     const vod = await shareToVod(full, text(full.title) || '网盘资源');
-    log('info', `detail ${text(full.title)} url=${text(full.url).slice(0, 50)}`);
+    if (vod && !/^https?:\/\//i.test(vod.vod_pic)) {
+      const cov = await matchCover(vod.vod_name || text(full.title));
+      if (cov) vod.vod_pic = cov;
+    }
+    log('info', `detail ${text(full.title)} url=${text(full.url).slice(0, 50)} pic=${vod && vod.vod_pic ? '有' : '无'} files=${vod ? (vod.vod_remarks || '') : '空'}`);
     return { list: vod ? [vod] : [] };
   } catch (e) {
     log('error', `detail ${vodId.slice(0, 30)} ${e.message}`);
