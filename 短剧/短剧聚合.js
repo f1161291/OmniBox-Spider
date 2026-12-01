@@ -1,8 +1,8 @@
 // @name 短剧聚合
 // @author 
-// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链+CSJ补封面+双通道回退+play返回无Referer header防盗链403，其余7平台实测已挂)
+// @description 短剧聚合：七猫搜索签名(wd/track_id)、聚合按平台轮转；playSafe兜底；详情分集名转字符串；首页推荐；加回星芽+牛牛源(牛牛走穿山甲CSJ逐集取直链+CSJ补封面+CSJ双通道并发竞速&登录单飞&原生通道2.5s/IP+6s硬截止，避免宿主play预算被打穿；play返回无Referer header防盗链403，其余7平台实测已挂)
 // @dependencies: axios, crypto-js
-// @version 1.1.8
+// @version 1.1.9
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/短剧聚合.js
 
 /**
@@ -447,28 +447,62 @@ const csjSign = function(msg, key) {
 };
 
 // 通道1：用 https 原生绑定到 IPv4 + SNI=CSJ.host，避免宿主沙箱 IPv6-only 解析失败。
+// 预算控制是关键：宿主 play 有总超时，若这里逐个 IP 各等 12s，8 个 IP 就是 96s，
+// 等回退到 OmniBox.request 时宿主早已判超时 → 用户看到「接口未返回可用播放链接」。
+// 所以单 IP 2.5s、整体 6s 硬截止，超预算立即返回 status:0 让 csjPost 走另一通道。
+const CSJ_NATIVE_PER_IP = 2500;
+const CSJ_NATIVE_DEADLINE = 6000;
 const csjPostNative = function(path, bodyStr, headers) {
     return new Promise(function(resolve) {
-        let idx = CSJ.ipIndex, lastErr = null;
+        const started = Date.now();
+        let idx = CSJ.ipIndex, lastErr = null, done = false;
+        const finish = function(res) {
+            if (done) return;
+            done = true;
+            resolve(res);
+        };
         const tryIp = function(attempt) {
-            if (attempt >= CSJ.ips.length) return resolve({ status: 0, data: '', error: lastErr && lastErr.message });
+            if (done) return;
+            if (attempt >= CSJ.ips.length) return finish({ status: 0, data: '', error: lastErr && lastErr.message });
+            if (Date.now() - started > CSJ_NATIVE_DEADLINE) {
+                return finish({ status: 0, data: '', error: 'CSJ native deadline exceeded' });
+            }
             const ip = CSJ.ips[idx % CSJ.ips.length];
             const opts = {
                 host: ip, port: 443, servername: CSJ.host, path: path, method: 'POST',
                 headers: Object.assign({ 'Host': CSJ.host, 'Content-Length': Buffer.byteLength(bodyStr) }, headers || {})
             };
             let settled = false;
-            const req = https.request(opts, function(res) {
-                let d = '';
-                res.on('data', function(c) { d += c; });
-                res.on('end', function() { settled = true; CSJ.ipIndex = idx % CSJ.ips.length; resolve({ status: res.statusCode, data: d }); });
+            let req = null;
+            try {
+                req = https.request(opts, function(res) {
+                    let d = '';
+                    res.on('data', function(c) { d += c; });
+                    res.on('end', function() {
+                        if (settled) return;
+                        settled = true;
+                        CSJ.ipIndex = idx % CSJ.ips.length;
+                        finish({ status: res.statusCode, data: d });
+                    });
+                });
+            } catch (e) {
+                lastErr = e;
+                idx++;
+                return tryIp(attempt + 1);
+            }
+            req.setTimeout(CSJ_NATIVE_PER_IP, function() {
+                lastErr = new Error('CSJ timeout ' + ip);
+                try { req.destroy(); } catch (e) {}
+                if (!settled) { settled = true; idx++; tryIp(attempt + 1); }
             });
-            req.setTimeout(12000, function() { req.destroy(new Error('CSJ timeout')); });
             req.on('error', function(e) {
                 lastErr = e;
-                if (!settled) { idx++; tryIp(attempt + 1); }
+                if (!settled) { settled = true; idx++; tryIp(attempt + 1); }
             });
-            req.write(bodyStr); req.end();
+            try { req.write(bodyStr); req.end(); } catch (e) {
+                lastErr = e;
+                if (!settled) { settled = true; idx++; tryIp(attempt + 1); }
+            }
         };
         tryIp(0);
     });
@@ -481,30 +515,54 @@ const csjPostSdk = async function(path, bodyStr, headers) {
     return { status: (res && res.statusCode) || 0, data: (res && res.body) || '' };
 };
 
-// 双通道：原生 socket 直连优先（本地实测可用），失败/异常时回退宿主 OmniBox.request。
+// 双通道并发竞速：原生 socket 与宿主 OmniBox.request 同时发出，谁先拿到 200 用谁。
+// 之前是「原生全部 IP 失败后才回退」，宿主上原生常被沙箱阻断、每个 IP 都要等到超时，
+// 累计耗时直接超过宿主 play 预算 → play 返回空 urls，用户看到「接口未返回可用播放链接」。
+// 并发后最坏耗时 = 两条通道里快的那个（原生自身还有 6s 硬截止兜底），不叠加。
 // 教训 #42：宿主沙箱的原生 https 与本地网络策略不同，关键网络路径必须双通道。
-const csjPost = async function(path, bodyStr, headers) {
-    let res = null;
-    try {
-        res = await csjPostNative(path, bodyStr, headers);
-    } catch (e) {
-        logError('CSJ 原生直连异常，回退 OmniBox.request', e);
-        res = null;
-    }
-    if (res && res.status === 200 && res.data) return res;
-    logInfo('CSJ 原生直连未成功(status=' + (res && res.status) + ')，回退 OmniBox.request');
-    try {
-        const sdkRes = await csjPostSdk(path, bodyStr, headers);
-        if (sdkRes && sdkRes.status === 200 && sdkRes.data) return sdkRes;
-        return sdkRes || { status: 0, data: '' };
-    } catch (e) {
-        logError('CSJ OmniBox.request 回退也失败', e);
-        return { status: 0, data: '', error: e && e.message };
-    }
+const csjPost = function(path, bodyStr, headers) {
+    return new Promise(function(resolve) {
+        let pending = 2, done = false, last = { status: 0, data: '' };
+        const settle = function(res) {
+            pending--;
+            if (!done) {
+                if (res && res.status === 200 && res.data) {
+                    done = true;
+                    resolve(res);
+                    return;
+                }
+                if (res) last = res;
+                if (pending === 0) {
+                    done = true;
+                    resolve(last);
+                }
+            }
+        };
+        try { csjPostNative(path, bodyStr, headers).then(settle, function(e) { settle({ status: 0, data: '', error: e && e.message }); }); }
+        catch (e) { settle({ status: 0, data: '', error: e && e.message }); }
+        try { csjPostSdk(path, bodyStr, headers).then(settle, function(e) { settle({ status: 0, data: '', error: e && e.message }); }); }
+        catch (e) { settle({ status: 0, data: '', error: e && e.message }); }
+    });
 };
 
-const csjLogin = async function(force) {
-    if (!force && CSJ.accessToken && Date.now() - CSJ.accessAt < CSJ.ttl) return CSJ.accessToken;
+// 单飞：补封面是 6 路并发，每次都会撞进 csjLogin；并发多登录时服务端会拒掉一部分
+// （表现为「CSJ 登录失败 HTTP 0」），之后再被 csjEpisode 的 retried 兜一次就多花一倍时间。
+// 所以登录必须串行复用同一个 in-flight Promise。
+const csjLogin = function(force) {
+    if (!force && CSJ.accessToken && Date.now() - CSJ.accessAt < CSJ.ttl) return Promise.resolve(CSJ.accessToken);
+    if (CSJ.loginPending) return CSJ.loginPending;
+    const p = csjLoginOnce().then(function(tok) {
+        CSJ.loginPending = null;
+        return tok;
+    }, function(e) {
+        CSJ.loginPending = null;
+        throw e;
+    });
+    CSJ.loginPending = p;
+    return p;
+};
+
+const csjLoginOnce = async function(retried) {
     const t = String(Math.floor(Date.now() / 1000)), n = CSJ.nonce.login;
     const body = 'ac=wifi&os=Android&vod_version=1.10.21.6-tob&os_version=9&type=1&clientVersion=v5.2.5' +
         '&uuid=Y4WNZ3SAWK7MAJMH7CXCDHJ4VMPVFRZQTBSIA4XTYO4AWEUHIK6Q01&resolution=1280*2618' +
@@ -515,7 +573,14 @@ const csjLogin = async function(force) {
         'X-Salt': CSJ.salt.login, 'X-Nonce': n, 'X-Timestamp': t,
         'X-Signature': csjSign(t + n + body, CSJ.keys.sign), 'Content-Type': 'application/x-www-form-urlencoded'
     });
-    if (res.status !== 200 || !res.data) throw new Error('CSJ 登录失败 HTTP ' + res.status);
+    if (res.status !== 200 || !res.data) {
+        // 通道抖动（宿主偶发 0/5xx）就地重试一次，避免整个补封面/播放链路失败。
+        if (!retried) {
+            logInfo('CSJ 登录重试一次，首包 status=' + res.status);
+            return csjLoginOnce(true);
+        }
+        throw new Error('CSJ 登录失败 HTTP ' + res.status);
+    }
     const data = JSON.parse(csjDec(res.data, CSJ.keys.login));
     const token = data && data.data && data.data.access_token;
     if (!token) throw new Error('CSJ 登录无 access_token: ' + (data && data.msg));
