@@ -1,7 +1,7 @@
 // @name 肥猫追剧
 // @author 宝宝巴士
-// @description 肥猫追剧(mao.souldebug.com) 网盘搜索源：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链
-// @version 1.0.0
+// @description 肥猫追剧(mao.souldebug.com) 网盘搜索源：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链（多结构兼容+header透传+分享页兜底）
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/Silent1566/OmniBox-Spider/raw/refs/heads/main/影视/网盘/肥猫追剧.js
 // @dependencies axios
 /**
@@ -479,18 +479,31 @@ async function play(params) {
         if (videos.length) fid = videos[0].fid;
       } catch (_) {}
     }
-    const info = await OmniBox.getDriveVideoPlayInfo(shareURL, fid, '');
+    const info = (await OmniBox.getDriveVideoPlayInfo(shareURL, fid, '')) || {};
     const urls = [];
-    if (Array.isArray(info?.url)) {
-      for (const u of info.url) if (u && u.url) urls.push({ name: text(u.name || text(meta.name) || '播放'), url: text(u.url) });
-    } else if (typeof info?.url === 'string' && info.url) {
-      urls.push({ name: text(meta.name) || '播放', url: info.url });
+    const pushOne = (u) => {
+      if (!u) return;
+      if (typeof u === 'string' && u) urls.push({ name: text(meta.name || meta.title) || '播放', url: text(u) });
+      else if (typeof u === 'object' && u.url) urls.push({ name: text(u.name || text(meta.name || meta.title) || '播放'), url: text(u.url) });
+    };
+    // 宿主 getDriveVideoPlayInfo 的 url 字段可能是 string / {name,url} / 数组，urls 也可能是数组，全部兼容
+    if (Array.isArray(info.url)) info.url.forEach(pushOne);
+    else if (info.url) pushOne(info.url);
+    if (Array.isArray(info.urls)) info.urls.forEach(pushOne);
+    else if (info.urls) pushOne(info.urls);
+    log('info', `play ${text(meta.name || meta.title)} share=${shareURL.slice(0, 40)} fid=${fid} urlType=${typeof info.url} urls=${urls.length}`);
+    // 透传 SDK 返回的 header（夸克/UC 签名直链常依赖 SDK 给的 ua/cookie），缺省补 UA
+    const header = Object.assign({}, (info.header && typeof info.header === 'object') ? info.header : {}, { 'User-Agent': UA });
+    if (!urls.length) {
+      // 兜底：绝不让宿主报「获取不到播放地址」，至少把网盘分享页交给端上打开
+      log('warn', `play 未拿到网盘直链，兜底返回分享页 ${shareURL.slice(0, 50)}`);
+      return { urls: [{ name: '打开网盘', url: shareURL }], flag: 'default', header, parse: 0, danmaku: '' };
     }
-    if (!urls.length) throw new Error('未获取到播放地址');
-    log('info', `play ${text(meta.name || meta.title)} urls=${urls.length}`);
-    return { urls, flag: 'default', header: { 'User-Agent': UA }, parse: 0, danmaku: '' };
+    return { urls, flag: 'default', header, parse: 0, danmaku: '' };
   } catch (e) {
     log('error', `play ${playId.slice(0, 30)} ${e.message}`);
-    return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+    let fallback = '';
+    try { const m = b64Decode(playId); fallback = text(m.shareURL || m.url); } catch (_) {}
+    return { urls: fallback ? [{ name: '打开网盘', url: fallback }] : [], flag: 'default', header: {}, parse: 0, danmaku: '' };
   }
 }
