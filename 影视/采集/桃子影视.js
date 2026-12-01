@@ -1,7 +1,7 @@
 /**
  * @name 桃子影视
- * @version 1.0.3
- * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 直链走嗅探并 parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
+ * @version 1.0.4
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 先读 302 location 拿真实 CDN 直链再 parse:0，嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
 
@@ -28,7 +28,8 @@ const OmniBox = (function(){
         const req = mod.request(u, { method: options.method || 'GET', headers: headers }, function(res){
           const chunks = [];
           res.on('data', function(c){ chunks.push(c); });
-          res.on('end', function(){ resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }); });
+          // 对齐 SDK 契约：statusCode/headers/body，且不自动跟随 3xx（由脚本自己解 location）
+          res.on('end', function(){ resolve({ statusCode: res.statusCode, headers: res.headers || {}, body: Buffer.concat(chunks).toString('utf8') }); });
         });
         req.on('error', reject);
         if (options.body) req.write(options.body);
@@ -287,6 +288,28 @@ async function detail(params, context){
 
 function isMediaUrl(u){ return /\.(m3u8|mp4|flv|ts|mkv)(\?|$)/i.test(String(u||"")) || /\/m3u8(\?|$)/i.test(String(u||"")); }
 
+// 站点 /videov/embed/*.m3u8 是跳转入口：带正确 header 请求会 302 到真实 CDN 直链
+// （实测 location: https://svip.xxx/index.m3u8，200 可播）。OmniBox.request 默认不跟随
+// 重定向，这里读 statusCode/headers.location 自己解出真实直链，避免播放器拿到 502/400 一直转圈。
+async function resolveEmbedRedirect(rawUrl, header){
+  let url = String(rawUrl || "");
+  for (let hop = 0; hop < 5 && url; hop++){
+    const res = await OmniBox.request(url, { method: "GET", headers: header });
+    const code = Number(res && res.statusCode) || 0;
+    const headers = (res && res.headers) || {};
+    let loc = headers.location || headers.Location || "";
+    if (Array.isArray(loc)) loc = loc[0] || "";
+    if ([301,302,303,307,308].indexOf(code) >= 0 && loc){
+      const next = new URL(loc, url).href;
+      log("info", "play redirect " + code + " -> " + next.slice(0, 120));
+      url = next;
+      continue;
+    }
+    return { url: url, statusCode: code, body: (res && res.body) || "" };
+  }
+  return { url: url, statusCode: 0, body: "" };
+}
+
 async function play(params, context){
   const raw = String(params.playId || params.id || "").trim();
   log("info", "play playId=" + raw.slice(0, 120));
@@ -313,13 +336,28 @@ async function play(params, context){
     return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 0, header: header };
   }
 
-  // 2) 非直链或受限直链：尝试 SDK 嗅探
+  // 2) /videov/embed/ 跳转入口：读 302 location 拿真实 CDN m3u8（宿主 header 不带时这里会 502/400）
+  if (targetUrl && targetUrl.indexOf("/videov/embed/") >= 0){
+    try {
+      const resolved = await resolveEmbedRedirect(targetUrl, header);
+      if (resolved.url && resolved.url !== targetUrl && isMediaUrl(resolved.url)){
+        log("info", "play resolved parse:0 " + resolved.url.slice(0, 120));
+        return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
+      }
+      log("info", "play redirect unresolved status=" + resolved.statusCode);
+    } catch (e) { log("error", "play redirect err " + e); }
+  }
+
+  // 3) 非直链或受限直链：尝试 SDK 嗅探
   if (targetUrl && typeof OmniBox.sniffVideo === "function"){
     try {
       log("info", "play sniff start " + targetUrl.slice(0, 100));
       const sniffed = await OmniBox.sniffVideo(targetUrl, header);
       const su = sniffed && (sniffed.url || (typeof sniffed === "string" ? sniffed : ""));
-      if (su && isMediaUrl(su)){
+      // 嗅探把 embed 原地址原样返回时视为未命中（播放器拿它仍会 502/400 转圈）
+      if (su && String(su).indexOf("/videov/embed/") >= 0){
+        log("info", "play sniff returned embed itself, ignore");
+      } else if (su && isMediaUrl(su)){
         log("info", "play sniff hit parse:0 " + String(su).slice(0, 100));
         return { urls: [{ name: name, url: String(su) }], flag: flag, parse: 0, header: header };
       }
@@ -327,7 +365,7 @@ async function play(params, context){
     } catch (e) { log("error", "play sniff err " + e + " -> fallback parse:1"); }
   }
 
-  // 3) 兜底：交宿主/客户端嗅探该 m3u8 地址
+  // 4) 兜底：交宿主/客户端嗅探该 m3u8 地址
   log("info", "play fallback parse:1 " + targetUrl.slice(0, 100));
   return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 1, header: header };
 }
