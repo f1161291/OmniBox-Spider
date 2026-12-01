@@ -1,12 +1,17 @@
-// @name 热剧搜索
+// @name 网盘搜索
 // @author 宝宝巴士
-// @description 热剧搜索(rejusou.com) 网盘搜索源：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链（多结构兼容+header透传+分享页兜底+热榜封面兜底）
-// @version 1.0.2
-// @downloadURL https://gh-proxy.org/https://github.com/Silent1566/OmniBox-Spider/raw/refs/heads/main/影视/网盘/热剧搜索.js
+// @description 网盘搜索源（热剧搜索 rejusou.com + 肥猫追剧 mao.souldebug.com 双站点合并且自动轮换）：本地搜索(/s/) + 详情(/d/) + 全网搜(SSE+save_url解密) + 热榜多站聚合；网盘目录展开、刮削、getDriveVideoPlayInfo 取直链（多结构兼容+header透传+分享页兜底+热榜封面兜底+失效链接自动换源）
+// @version 1.1.0
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/网盘/网盘搜索.js
 // @dependencies axios
 /**
- * ============ 热剧搜索（rejusou.com）OmniBox 网盘搜索源 ============
- * 站点为 Vue + 服务端渲染静态页，两站同程序（rejusou.com=热剧搜索 / mao.souldebug.com=肥猫追剧）。
+ * ============ 网盘搜索（rejusou.com + mao.souldebug.com）OmniBox 网盘搜索源 ============
+ * 两站是同一套程序的两个实例（rejusou.com=热剧搜索 / mao.souldebug.com=肥猫追剧），
+ * 页面结构与接口完全一致，实测热榜重合 13~15/16，各有少量独有数据 → 合并后互补。
+ *
+ *  【站点轮换】RJS_SITES 用分号分隔多个站点；请求失败/非200 自动切下一个，
+ *             成功的站点提到队首（记住可用站点），下次优先用它。
+ *  【热榜聚合】home 与封面映射并发拉取所有站点的 ranking 合并去重（单站挂掉不影响）。
  *  【本地搜索】GET /s/{encodeURIComponent(关键词)}.html
  *      页内内联：const keyword = ref('词'); app.localResultCount = N;
  *                const list = JSON.parse('[{id,title,url,category:{name},times}...]');  // url 即网盘直链
@@ -21,12 +26,14 @@ const axios = require('axios');
 const OmniBox = require('omnibox_sdk');
 const runner = require('spider_runner');
 
-const PREFIX = '[热剧搜索]';
-const DEFAULT_BASE = 'https://rejusou.com';
-const BASE = String(process.env.RJS_BASE || DEFAULT_BASE).replace(/\/+$/, '');
+const PREFIX = '[网盘搜索]';
+const DEFAULT_SITES = 'https://rejusou.com;https://mao.souldebug.com';
+const SITES = String(process.env.RJS_SITES || DEFAULT_SITES)
+  .split(';').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
+if (!SITES.length) SITES.push('https://rejusou.com');
+const SITE_NAMES = { 'rejusou.com': '热剧搜索', 'mao.souldebug.com': '肥猫追剧' };
 const UA = String(process.env.RJS_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const REFERER = BASE + '/';
 const TIMEOUT = Math.max(5000, Number(process.env.RJS_TIMEOUT || 15000) || 15000);
 const PAGE_SIZE = 10;
 const WEB_SEARCH_MAX = Number(process.env.RJS_WEB_MAX || 20);
@@ -35,14 +42,40 @@ const DECRYPT_CONCURRENCY = 4;
 const CHANNELS = ['短剧', '电视剧', '电影', '动漫', '综艺'];
 const DEFAULT_KEYWORD = '短剧';
 
-const http = axios.create({
-  timeout: TIMEOUT,
-  headers: { 'User-Agent': UA, 'Accept': 'text/html,application/json,*/*', 'Accept-Encoding': 'gzip, deflate, br', 'Referer': REFERER },
-  validateStatus: () => true,
-});
+/** 站点显示名 */
+function siteName(base) {
+  try { const h = new URL(base).hostname; return SITE_NAMES[h] || h; } catch (_) { return base; }
+}
+/** 轮换顺序：可用站点优先，其余按原序跟在后面 */
+let preferred = 0;
+function orderSites() {
+  const n = SITES.length;
+  return Array.from({ length: n }, (_, i) => SITES[(preferred + i) % n]);
+}
+function markPreferred(base) {
+  const i = SITES.indexOf(base);
+  if (i >= 0) preferred = i;
+}
+/** 带站点轮换的 POST */
+async function reqPost(path, body) {
+  let lastErr = null;
+  for (const base of orderSites()) {
+    try {
+      const res = await axios.post(base + path, body, {
+        timeout: TIMEOUT, validateStatus: () => true,
+        headers: { 'Content-Type': 'application/json', 'User-Agent': UA, 'Referer': base + '/' },
+      });
+      if (res.status !== 200) { lastErr = new Error(`HTTP ${res.status} @ ${path}`); continue; }
+      markPreferred(base);
+      return { data: res.data, baseUrl: base };
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error(`所有站点均失败 @ ${path}`);
+}
 
 module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
+
 
 function log(level, msg) {
   try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {}
@@ -92,26 +125,30 @@ const PAN_LINES = [
 ];
 
 /* ---------------- HTTP / 解析 ---------------- */
-async function getHtml(path, params) {
-  const res = await http.get(BASE + path, { params });
-  if (res.status !== 200) throw new Error(`HTTP ${res.status} @ ${path}`);
-  return typeof res.data === 'string' ? res.data : JSON.stringify(res.data || {});
-}
-async function getJson(path, params) {
-  const res = await http.get(BASE + path, { params });
-  if (res.status !== 200) throw new Error(`HTTP ${res.status} @ ${path}`);
-  let d = res.data;
-  if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) {} }
-  return d || {};
-}
 async function postJson(path, body) {
-  const res = await http.post(BASE + path, body, {
-    headers: { 'Content-Type': 'application/json', 'User-Agent': UA, 'Referer': REFERER },
-  });
-  if (res.status !== 200) throw new Error(`HTTP ${res.status} @ ${path}`);
-  let d = res.data;
+  const r = await reqPost(path, body);
+  let d = r.data;
   if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) {} }
   return d || {};
+}
+/** 多站点并发取 JSON：每个站点都试，合并 data 数组（单站失败不影响） */
+async function getJsonAllSites(path, params) {
+  const rs = await Promise.allSettled(SITES.map((base) => axios.get(base + path, {
+    params, timeout: TIMEOUT, validateStatus: () => true,
+    headers: {
+      'User-Agent': UA, 'Accept': 'application/json,*/*',
+      'Accept-Encoding': 'gzip, deflate, br', 'Referer': base + '/',
+    },
+  })));
+  const out = [];
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.status !== 'fulfilled' || !r.value || r.value.status !== 200) continue;
+    let d = r.value.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { continue; } }
+    if (d && Array.isArray(d.data)) out.push({ site: SITES[i], data: d.data });
+  }
+  return out;
 }
 /** 提取 JSON.parse('...') 内联数据 */
 function parseInlineJson(html, varName) {
@@ -123,7 +160,7 @@ function parseInlineJson(html, varName) {
   try { return JSON.parse(s); } catch (_) { return null; }
 }
 
-/** 本地搜索页：返回 {list, total} */
+/** 本地搜索页：多站点并发抓取 + 按 url 去重合并（单站失败不影响，总条数取各站最大） */
 async function searchLocal(keyword, page, catId) {
   const kw = encodeURIComponent(keyword);
   const pg = Math.max(1, Number(page) || 1);
@@ -131,39 +168,77 @@ async function searchLocal(keyword, page, catId) {
   const path = pg <= 1
     ? `/s/${kw}.html`
     : `/s/${kw}-${pg}-${cid}.html`;
-  const html = await getHtml(path);
-  const list = parseInlineJson(html, 'list');
-  const cm = html.match(/app\.localResultCount\s*=\s*(\d+)/);
-  const total = cm ? Number(cm[1]) : (Array.isArray(list) ? list.length : 0);
-  return { list: Array.isArray(list) ? list : [], total: total || 0 };
+  const rs = await Promise.allSettled(SITES.map((base) => axios.get(base + path, {
+    timeout: TIMEOUT, validateStatus: () => true,
+    headers: {
+      'User-Agent': UA, 'Accept': 'text/html,*/*',
+      'Accept-Encoding': 'gzip, deflate, br', 'Referer': base + '/',
+    },
+  })));
+  const seen = new Set();
+  const merged = [];
+  let total = 0;
+  let okSites = 0;
+  for (let i = 0; i < rs.length; i++) {
+    const r = rs[i];
+    if (r.status !== 'fulfilled' || !r.value || r.value.status !== 200) {
+      log('warn', `本地搜 ${siteName(SITES[i])} 失败: ${r.status === 'fulfilled' ? `HTTP ${r.value && r.value.status}` : (r.reason && r.reason.message)}`);
+      continue;
+    }
+    okSites++;
+    const html = typeof r.value.data === 'string' ? r.value.data : JSON.stringify(r.value.data || {});
+    const arr = parseInlineJson(html, 'list');
+    const cm = html.match(/app\.localResultCount\s*=\s*(\d+)/);
+    const t = cm ? Number(cm[1]) : (Array.isArray(arr) ? arr.length : 0);
+    if (t > total) total = t;
+    for (const it of (Array.isArray(arr) ? arr : [])) {
+      const key = text(it.url) || `${text(it.id)}|${text(it.title)}`;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(it);
+    }
+  }
+  if (!okSites) throw new Error(`所有站点本地搜均失败 @ ${path}`);
+  return { list: merged, total: total || merged.length };
 }
 
-/** 详情页内联 item */
+/** 详情页内联 item（多站点依次尝试，先命中先用） */
 async function detailById(id) {
-  const html = await getHtml(`/d/${encodeURIComponent(id)}.html`);
-  return parseInlineJson(html, 'item') || parseInlineJson(html, 'detail') || null;
+  const path = `/d/${encodeURIComponent(id)}.html`;
+  for (const base of orderSites()) {
+    try {
+      const res = await axios.get(base + path, {
+        timeout: TIMEOUT, validateStatus: () => true,
+        headers: {
+          'User-Agent': UA, 'Accept': 'text/html,*/*',
+          'Accept-Encoding': 'gzip, deflate, br', 'Referer': base + '/',
+        },
+      });
+      if (!res || res.status !== 200) { log('warn', `详情 ${siteName(base)} HTTP ${res && res.status}`); continue; }
+      const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || {});
+      const v = parseInlineJson(html, 'item') || parseInlineJson(html, 'detail');
+      if (v) { markPreferred(base); return v; }
+    } catch (e) { log('warn', `详情 ${siteName(base)} 失败: ${e.message}`); }
+  }
+  return null;
 }
 
-/** 全网搜索 SSE：收集 {title,url,is_type,stoken} */
+/** 全网搜索 SSE：收集 {title,url,is_type,stoken}（多站点并发，合并结果） */
 async function webSearchRaw(keyword) {
-  return new Promise((resolve) => {
+  const per = SITES.map((base) => new Promise((resolve) => {
     const out = [];
     let done = false;
     let buf = '';
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(out.slice(0, WEB_SEARCH_MAX));
-    };
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(out); } };
     const timer = setTimeout(finish, WEB_SEARCH_MS);
     (async () => {
       try {
-        const res = await axios.get(`${BASE}/api/other/web_search`, {
+        const res = await axios.get(`${base}/api/other/web_search`, {
           params: { title: keyword, is_type: 0 },
-          responseType: 'stream', timeout: WEB_SEARCH_MS,
-          headers: { 'User-Agent': UA, 'Accept': 'text/event-stream', 'Referer': REFERER },
+          responseType: 'stream', timeout: WEB_SEARCH_MS, validateStatus: () => true,
+          headers: { 'User-Agent': UA, 'Accept': 'text/event-stream', 'Referer': base + '/' },
         });
+        if (!res || res.status !== 200 || !res.data || typeof res.data.on !== 'function') { finish(); return; }
         res.data.on('data', (chunk) => {
           buf += chunk.toString('utf8');
           let idx;
@@ -173,18 +248,18 @@ async function webSearchRaw(keyword) {
             if (!line.startsWith('data:')) continue;
             const payload = line.slice(5).trim();
             if (payload.includes('[DONE]')) { finish(); return; }
-            try {
-              const j = JSON.parse(payload);
-              if (j && j.title && j.url) out.push(j);
-            } catch (_) {}
+            try { const j = JSON.parse(payload); if (j && j.title && j.url) out.push(j); } catch (_) {}
           }
-          if (out.length >= WEB_SEARCH_MAX) finish();
         });
         res.data.on('end', finish);
         res.data.on('error', finish);
       } catch (_) { finish(); }
     })();
-  });
+  }));
+  const all = await Promise.allSettled(per);
+  const merged = [];
+  for (const r of all) if (r.status === 'fulfilled') merged.push(...r.value);
+  return merged.slice(0, WEB_SEARCH_MAX);
 }
 /** 解密全网搜索加密 url（url 必须 encodeURIComponent） */
 async function decryptWebUrl(item) {
@@ -222,28 +297,45 @@ async function webSearch(keyword) {
   return results.filter(Boolean);
 }
 
-/** 热榜词条 → 卡片 */
+/** 热榜词条 → 卡片（多站点聚合，单站/单频道失败不影响其它） */
 async function rankingCards() {
   const cards = [];
   const seen = new Set();
-  for (const ch of CHANNELS) {
-    try {
-      const r = await getJson('/api/tool/ranking', { channel: ch });
-      const arr = (r && Array.isArray(r.data)) ? r.data : [];
-      for (const it of arr.slice(0, 16)) {
-        const title = text(it.title);
-        if (!title || seen.has(title)) continue;
-        seen.add(title);
-        cards.push({
-          vod_id: b64Encode({ mode: 'kw', keyword: title }),
-          vod_name: title,
-          vod_pic: text(it.src),
-          vod_remarks: `${ch} · 热度${text(it.hot_score) || text(it.ranking)}`,
-        });
-      }
-      log('info', `热榜 ${ch} ${arr.length}条`);
-    } catch (e) { log('warn', `热榜 ${ch} 失败: ${e.message}`); }
+  const tasks = [];
+  for (const ch of CHANNELS) for (const base of SITES) tasks.push({ ch, base });
+  const rs = await Promise.allSettled(tasks.map(async ({ ch, base }) => {
+    const res = await axios.get(base + '/api/tool/ranking', {
+      params: { channel: ch }, timeout: TIMEOUT, validateStatus: () => true,
+      headers: {
+        'User-Agent': UA, 'Accept': 'application/json,*/*',
+        'Accept-Encoding': 'gzip, deflate, br', 'Referer': base + '/',
+      },
+    });
+    if (!res || res.status !== 200) throw new Error(`HTTP ${res && res.status} @ /api/tool/ranking`);
+    let d = res.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) {} }
+    return { ch, base, arr: (d && Array.isArray(d.data)) ? d.data : [] };
+  }));
+  const stat = {};
+  for (let i = 0; i < rs.length; i++) {
+    const { ch, base } = tasks[i];
+    const r = rs[i];
+    if (r.status !== 'fulfilled') { log('warn', `热榜 ${ch}@${siteName(base)} 失败: ${r.reason && r.reason.message}`); continue; }
+    const arr = r.value.arr;
+    stat[ch] = (stat[ch] || 0) + arr.length;
+    for (const it of arr.slice(0, 16)) {
+      const title = text(it.title);
+      if (!title || seen.has(title)) continue;
+      seen.add(title);
+      cards.push({
+        vod_id: b64Encode({ mode: 'kw', keyword: title }),
+        vod_name: title,
+        vod_pic: text(it.src),
+        vod_remarks: `${ch} · 热度${text(it.hot_score) || text(it.ranking)}`,
+      });
+    }
   }
+  log('info', `热榜聚合 ${SITES.length}站 ${Object.entries(stat).map(([k, v]) => `${k}${v}`).join(',')} 去重后${cards.length}条`);
   return cards;
 }
 
@@ -259,15 +351,18 @@ async function getCoverMap() {
   _coverMapAt = now;
   _coverMapPromise = (async () => {
     const map = new Map();
-    const results = await Promise.allSettled(CHANNELS.map((ch) => getJson('/api/tool/ranking', { channel: ch })));
-    for (const r of results) {
-      if (r.status !== 'fulfilled') continue;
-      for (const it of ((r.value && r.value.data) || [])) {
-        const t = text(it.title), src = text(it.src);
-        if (t && src && !map.has(t)) map.set(t, src);
+    // 多站点 × 多频道并发，合并封面映射（单站失败不影响）
+    const rs = await Promise.allSettled(CHANNELS.map((ch) => getJsonAllSites('/api/tool/ranking', { channel: ch })));
+    for (const r of rs) {
+      if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
+      for (const site of r.value) {
+        for (const it of (site.data || [])) {
+          const t = text(it.title), src = text(it.src);
+          if (t && src && !map.has(t)) map.set(t, src);
+        }
       }
     }
-    log('info', `封面映射构建 ${map.size}条`);
+    log('info', `封面映射构建 ${map.size}条（${SITES.length}站聚合）`);
     return map;
   })();
   return _coverMapPromise;
