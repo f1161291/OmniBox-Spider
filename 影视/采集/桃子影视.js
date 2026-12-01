@@ -1,0 +1,259 @@
+/**
+ * @name 桃子影视
+ * @version 1.0.1
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 直链走嗅探并 parse:1 兜底
+ */
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
+
+const OmniBox = (function(){try{return require('omnibox_sdk');}catch(_){return {log(l,m){try{process.stderr.write(`[${l}] ${m}\n`);}catch(_){}}};}})();
+const runner = (function(){try{return require('spider_runner');}catch(_){return {run(){}};}})();
+
+const SITE = "https://www.taozi007.com";
+const UA   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+function log(level, msg){
+  const line = "[桃子影视][" + level + "] " + msg;
+  try { process.stderr.write(line + "\n"); } catch (_) {}
+  try { Promise.resolve(OmniBox.log(level, line)).catch(function(){}); } catch (_) {}
+}
+
+const CATS = [
+  {type_id:"9fc13bb4e453e8f0e5b0533f2a263201", type_name:"大陆剧"},
+  {type_id:"fca59eb52fec82d87a9689a761eef3b1", type_name:"日剧"},
+  {type_id:"e7cd621e0e858c501d08e059d224c929", type_name:"欧美剧"},
+  {type_id:"c5c7d69108fbb3613e18fe5edd37748c", type_name:"动漫"},
+  {type_id:"3d4bc141b1117689d536e44fbb6574fd", type_name:"体育"},
+  {type_id:"2b496b2ef8d6134d8a7f587ccaa9d9db", type_name:"内地剧"},
+  {type_id:"097ee5fadd3c31a67ba0163cc5db286d", type_name:"中国动漫"},
+  {type_id:"185ade3a939ab97536c0a65cfd5e1997", type_name:"日本动漫"},
+  {type_id:"e2087efa9115c89e3bf74291b8c5a9d9", type_name:"体育赛事"},
+  {type_id:"6f6cea8995ffcdc7924774534ec6a0fd", type_name:"国产剧"},
+  {type_id:"b120b3c698897d5b546bdb8373a6e2ff", type_name:"港台综艺"},
+  {type_id:"502c7bc66b02d932a9bad3353736bae8", type_name:"台湾剧"},
+  {type_id:"e817ad62667c99b9f5009590dfe02182", type_name:"大陆综艺"}
+];
+
+function b64(s){ return Buffer.from(String(s),"utf8").toString("base64"); }
+function unb64(s){ try { return Buffer.from(String(s),"base64").toString("utf8"); } catch (_) { return ""; } }
+
+async function fetchHtml(url){
+  log("info", "fetch " + url);
+  const res = await OmniBox.request(url, { headers: { "User-Agent": UA, "Referer": SITE + "/" } });
+  return (res && typeof res.body === "string") ? res.body : "";
+}
+
+function stripTags(s){ return String(s||"").replace(/<[^>]*>/g,"").replace(/&nbsp;/g," ").replace(/&amp;/g,"&").trim(); }
+function absUrl(u){
+  const s = String(u||"").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.indexOf("//") === 0) return "https:" + s;
+  if (s.charAt(0) === "/") return SITE + s;
+  return SITE + "/" + s;
+}
+
+// 卡片：<a class="card" href="/video/{hex}.html"> <div class="img"><span class="label label-warning">云播:N</span><img ... data-original="{pic}" alt="{name}"> ... <div class="caption">{name}</div>
+function parseCards(html){
+  const out = [];
+  const seen = new Set();
+  const re = /<a\b[^>]*class="card"[^>]*>([\s\S]*?)<\/a>/g;
+  let m;
+  while ((m = re.exec(String(html)))){
+    const tag = m[0].slice(0, m[0].indexOf(">") + 1);
+    const block = m[1];
+    const idM = tag.match(/href="\/video\/([0-9a-f]{16,})\.html"/);
+    if (!idM) continue;
+    const id = idM[1];
+    if (seen.has(id)) continue;
+    const imgM = block.match(/data-original="([^"]+)"[^>]*alt="([^"]*)"/);
+    const capM = block.match(/class="caption"[^>]*>\s*([^<]+)/);
+    const headM = block.match(/card-heading"[^>]*>\s*<strong>([^<]+)/);
+    const remarkM = block.match(/class="label label-warning"[^>]*>\s*([^<]+)/);
+    const name = (imgM ? imgM[2] : (capM ? capM[1] : (headM ? headM[1] : ""))).trim();
+    if (!name) continue;
+    seen.add(id);
+    out.push({
+      vod_id: id,
+      vod_name: name,
+      vod_pic: imgM ? absUrl(imgM[1]) : "",
+      vod_remarks: remarkM ? stripTags(remarkM[1]) : ""
+    });
+  }
+  return out;
+}
+
+// 分页：data-rec-total / data-rec-per-page
+function parsePageInfo(html, cur){
+  const totalM = html.match(/data-rec-total="(\d+)"/);
+  const perM   = html.match(/data-rec-per-page="(\d+)"/);
+  if (totalM && perM){
+    const total = parseInt(totalM[1],10) || 0;
+    const per = parseInt(perM[1],10) || 55;
+    return { page: cur, pagecount: Math.max(1, Math.ceil(total/per)), total: total };
+  }
+  return { page: cur, pagecount: cur + 1, total: 0 };
+}
+
+async function home(params, context){
+  log("info", "home");
+  let list = [];
+  try { list = parseCards(await fetchHtml(SITE + "/")); }
+  catch (e) { log("error", "home err " + e); }
+  log("info", "home cards=" + list.length);
+  return { class: CATS, list: list };
+}
+
+async function category(params, context){
+  const tid = String(params.categoryId || params.tid || params.type_id || CATS[0].type_id);
+  const pg = Number(params.page) || 1;
+  let list = [];
+  let pgInfo = { page: pg, pagecount: pg, total: 0 };
+  try {
+    const url = SITE + "/type/" + encodeURIComponent(tid) + ".html?page=" + pg;
+    const html = await fetchHtml(url);
+    list = parseCards(html);
+    pgInfo = parsePageInfo(html, pg);
+  } catch (e) { log("error", "category err " + e); }
+  log("info", "category tid=" + tid + " page=" + pg + " cards=" + list.length + " pagecount=" + pgInfo.pagecount);
+  return { page: pgInfo.page, pagecount: pgInfo.pagecount, total: pgInfo.total, list: list };
+}
+
+async function search(params, context){
+  const wd = String(params.keyword || params.wd || params.searchKey || "").trim();
+  const pg = Number(params.page) || 1;
+  log("info", "search wd=" + wd + " page=" + pg);
+  if (!wd) return { list: [], page: pg, pagecount: 1, total: 0 };
+  let list = [];
+  let pgInfo = { page: pg, pagecount: pg, total: 0 };
+  try {
+    const url = SITE + "/search/?wd=" + encodeURIComponent(wd) + "&page=" + pg;
+    const html = await fetchHtml(url);
+    list = parseCards(html);
+    pgInfo = parsePageInfo(html, pg);
+  } catch (e) { log("error", "search err " + e); }
+  log("info", "search cards=" + list.length + " pagecount=" + pgInfo.pagecount);
+  return { list: list, page: pgInfo.page, pagecount: pgInfo.pagecount, total: pgInfo.total };
+}
+
+// video_data: ["第01集$/videov/embed/xxx.m3u8", ...]
+function parseVideoData(html){
+  const out = [];
+  const m = html.match(/const\s+video_data\s*=\s*(\[[\s\S]*?\])\s*;/);
+  if (!m) return out;
+  const items = m[1].match(/"([^"]*\$\/videov\/embed\/[^"]+)"/g) || [];
+  for (let i = 0; i < items.length; i++){
+    const raw = items[i].replace(/^"|"$/g, "");
+    const idx = raw.indexOf("$");
+    if (idx < 0) continue;
+    out.push({ name: raw.slice(0, idx).trim() || ("第" + (i+1) + "集"), url: raw.slice(idx + 1).trim() });
+  }
+  return out;
+}
+
+async function detail(params, context){
+  const id = String(params.videoId || params.id || "").trim();
+  log("info", "detail id=" + id);
+  if (!id) return { list: [] };
+  try {
+    const html = await fetchHtml(SITE + "/video/" + id + ".html");
+    const titleM = html.match(/<h1>([^<]+)<\/h1>/) || html.match(/property="og:title"[^>]*content="([^"]+)"/);
+    const descM  = html.match(/property="og:description"[^>]*content="([^"]*)"/);
+    const introM = html.match(/id="collapseExample1"[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/);
+    const yearM  = html.match(/href="\/year\/(\d{4})\.html"/);
+    const areaM  = html.match(/href="\/area\/[0-9a-f]+\.html"[^>]*>([^<]+)</);
+    const genreArr = [];
+    const genreRe = /href="\/class\/[0-9a-f]+\.html"[^>]*>([^<]+)</g;
+    let gm;
+    while ((gm = genreRe.exec(html))) genreArr.push(gm[1].trim());
+    const title = titleM ? stripTags(titleM[1]) : "未知";
+
+    // 详情正文无独立封面图：优先取 alt 与本片名一致的卡片图，其次 og:image（站点为通用占位图，留空亦可）
+    let pic = "";
+    const imgRe = /data-original="([^"]+)"[^>]*alt="([^"]*)"/g;
+    let im;
+    while ((im = imgRe.exec(html))){
+      if (stripTags(im[2]) === title){ pic = absUrl(im[1]); break; }
+    }
+    if (!pic){
+      const ogImg = html.match(/property="og:image"[^>]*content="([^"]+)"/);
+      if (ogImg && ogImg[1].indexOf("videov_image") < 0) pic = absUrl(ogImg[1]);
+    }
+
+    const intro = introM ? stripTags(introM[1]) : (descM ? stripTags(descM[1].replace(/,[^,]*$/, "")) : "");
+    const year = yearM ? yearM[1] : "";
+
+    const eps = parseVideoData(html);
+    const episodes = [];
+    for (let i = 0; i < eps.length; i++){
+      const meta = { sid: id, fid: id + "#云播#" + (i+1), v: title, e: eps[i].name, i: i+1, line: "云播", url: absUrl(eps[i].url) };
+      const playId = eps[i].url + "|||" + b64(JSON.stringify(meta));
+      episodes.push({ name: eps[i].name, playId: playId });
+    }
+
+    const sources = episodes.length ? [{ name: "云播", episodes: episodes }] : [];
+    const vod = {
+      vod_id: id,
+      vod_name: title,
+      vod_pic: pic,
+      vod_year: year,
+      vod_area: areaM ? areaM[1].trim() : "",
+      vod_type: genreArr.join(","),
+      vod_content: intro,
+      vod_play_from: sources.length ? "云播" : "",
+      vod_play_url: sources.length ? episodes.map(function(x){ return x.name + "$" + x.playId; }).join("#") : "",
+      vod_play_sources: sources
+    };
+    log("info", "detail " + title + " episodes=" + episodes.length);
+    return { list: [vod] };
+  } catch (e) { log("error", "detail err " + e); return { list: [] }; }
+}
+
+function isMediaUrl(u){ return /\.(m3u8|mp4|flv|ts|mkv)(\?|$)/i.test(String(u||"")) || /\/m3u8(\?|$)/i.test(String(u||"")); }
+
+async function play(params, context){
+  const raw = String(params.playId || params.id || "").trim();
+  log("info", "play playId=" + raw.slice(0, 120));
+  let targetUrl = "";
+  let meta = {};
+  const sep = raw.indexOf("|||");
+  if (sep > 0){
+    targetUrl = raw.slice(0, sep);
+    meta = JSON.parse(unb64(raw.slice(sep + 3)) || "{}");
+  } else if (raw.indexOf("${") === 0 || raw.indexOf("$") > 0 && raw.indexOf("/videov/embed/") > 0){
+    const idx = raw.indexOf("$");
+    targetUrl = raw.slice(idx + 1);
+  } else {
+    targetUrl = raw;
+  }
+  targetUrl = absUrl(targetUrl);
+  const flag = meta.line || "云播";
+  const name = meta.e || "播放";
+  const header = { "User-Agent": UA, "Referer": SITE + "/" };
+
+  // 1) 明确媒体直链：先 parse:0 直返；本站 /videov/embed 常返回 502，交给端点嗅探/回退更稳
+  if (isMediaUrl(targetUrl) && targetUrl.indexOf("/videov/embed/") < 0){
+    log("info", "play 直链 parse:0 " + targetUrl.slice(0, 100));
+    return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 0, header: header };
+  }
+
+  // 2) 非直链或受限直链：尝试 SDK 嗅探
+  if (targetUrl && typeof OmniBox.sniffVideo === "function"){
+    try {
+      log("info", "play sniff start " + targetUrl.slice(0, 100));
+      const sniffed = await OmniBox.sniffVideo(targetUrl, header);
+      const su = sniffed && (sniffed.url || (typeof sniffed === "string" ? sniffed : ""));
+      if (su && isMediaUrl(su)){
+        log("info", "play sniff hit parse:0 " + String(su).slice(0, 100));
+        return { urls: [{ name: name, url: String(su) }], flag: flag, parse: 0, header: header };
+      }
+      log("info", "play sniff no media, fallback parse:1");
+    } catch (e) { log("error", "play sniff err " + e + " -> fallback parse:1"); }
+  }
+
+  // 3) 兜底：交宿主/客户端嗅探该 m3u8 地址
+  log("info", "play fallback parse:1 " + targetUrl.slice(0, 100));
+  return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 1, header: header };
+}
+
+module.exports = { home, category, detail, search, play };
+runner.run(module.exports);
