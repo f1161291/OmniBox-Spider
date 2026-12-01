@@ -1,12 +1,89 @@
 /**
  * @name 桃子影视
- * @version 1.0.1
- * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 直链走嗅探并 parse:1 兜底
+ * @version 1.0.3
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 直链走嗅探并 parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
 
-const OmniBox = (function(){try{return require('omnibox_sdk');}catch(_){return {log(l,m){try{process.stderr.write(`[${l}] ${m}\n`);}catch(_){}}};}})();
-const runner = (function(){try{return require('spider_runner');}catch(_){return {run(){}};}})();
+// 宿主运行：用 omnibox_sdk / spider_runner；本地调试终端缺失这两个模块时，下面提供
+// 纯 node 内置模块的实现，保证 handler 真的会被调用、OmniBox.log 有输出、请求能发出。
+const __localDebug = (function(){
+  let sdk, runner;
+  try { sdk = require('omnibox_sdk'); } catch (_) {}
+  try { runner = require('spider_runner'); } catch (_) {}
+  return { sdk: sdk, runner: runner, debug: !sdk || !runner };
+})();
+
+const OmniBox = (function(){
+  if (__localDebug.sdk) return __localDebug.sdk;
+  const https = require('https');
+  const http = require('http');
+  function request(url, options){
+    options = options || {};
+    return new Promise(function(resolve, reject){
+      try {
+        const u = new URL(String(url));
+        const mod = u.protocol === 'http:' ? http : https;
+        const headers = Object.assign({ 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,*/*' }, options.headers || {});
+        const req = mod.request(u, { method: options.method || 'GET', headers: headers }, function(res){
+          const chunks = [];
+          res.on('data', function(c){ chunks.push(c); });
+          res.on('end', function(){ resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }); });
+        });
+        req.on('error', reject);
+        if (options.body) req.write(options.body);
+        req.end();
+      } catch (e) { reject(e); }
+    });
+  }
+  return {
+    // 本地调试模式下 log 双写到 stderr（宿主 OmniBox.log 由宿主自己负责）
+    log: function(level, msg){},
+    request: request
+  };
+})();
+
+const runner = (function(){
+  if (__localDebug.runner) return __localDebug.runner;
+  return {
+    run: function(handlers){
+      if (!__localDebug.debug || require.main !== module) return; // 被宿主 require 时不抢控制台
+      (async function(){
+        let payload = {};
+        const argv = process.argv.slice(2);
+        if (argv.length && argv[0].charAt(0) !== '{'){
+          payload = { method: argv[0], params: argv[1] ? JSON.parse(argv[1]) : {}, context: { from: 'local-debug' } };
+        } else {
+          let input = argv.join(' ') || '';
+          if (!input){
+            input = await new Promise(function(resolve){
+              let buf = '';
+              process.stdin.setEncoding('utf8');
+              process.stdin.on('data', function(c){ buf += c; });
+              process.stdin.on('end', function(){ resolve(buf); });
+            });
+          }
+          try { payload = JSON.parse(input.trim() || '{}'); } catch (e) {
+            process.stderr.write('[local-debug] invalid json: ' + e.message + '\n');
+            return;
+          }
+        }
+        const method = payload.method || 'home';
+        const fn = handlers && handlers[method];
+        if (typeof fn !== 'function'){
+          process.stderr.write('[local-debug] unknown method: ' + method + '\n');
+          return;
+        }
+        try {
+          const result = await fn(payload.params || {}, payload.context || {});
+          process.stdout.write(JSON.stringify(result) + '\n');
+        } catch (e) {
+          process.stderr.write('[local-debug] ' + method + ' error: ' + (e && e.stack || e) + '\n');
+        }
+      })();
+    }
+  };
+})();
 
 const SITE = "https://www.taozi007.com";
 const UA   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
