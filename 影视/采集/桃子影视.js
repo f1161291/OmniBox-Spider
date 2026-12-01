@@ -1,7 +1,7 @@
 /**
  * @name 桃子影视
- * @version 1.0.4
- * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 先读 302 location 拿真实 CDN 直链再 parse:0，嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
+ * @version 1.0.5
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 DPlayer video.pic 取真实封面并按 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 先读 302 location 拿真实 CDN 直链再 parse:0，嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
 
@@ -245,12 +245,20 @@ async function detail(params, context){
     while ((gm = genreRe.exec(html))) genreArr.push(gm[1].trim());
     const title = titleM ? stripTags(titleM[1]) : "未知";
 
-    // 详情正文无独立封面图：优先取 alt 与本片名一致的卡片图，其次 og:image（站点为通用占位图，留空亦可）
+    // 真实封面在 DPlayer 初始化的 video.pic 里（形如 pic: 'https:\/\/v2.xxx\/light\/...jpg'），
+    // og:image 是通用占位图 videov_image.png，不能用。依次兜底：DPlayer pic > 同名片卡图 > og:image。
     let pic = "";
-    const imgRe = /data-original="([^"]+)"[^>]*alt="([^"]*)"/g;
-    let im;
-    while ((im = imgRe.exec(html))){
-      if (stripTags(im[2]) === title){ pic = absUrl(im[1]); break; }
+    const dplayerPic = html.match(/\bpic\s*:\s*['"]([^'"]+)['"]/);
+    if (dplayerPic){
+      pic = absUrl(String(dplayerPic[1]).replace(/\\\//g, "/").replace(/\\u002F/gi, "/"));
+      log("info", "detail dplayer pic=" + pic.slice(0, 120));
+    }
+    if (!pic){
+      const imgRe = /data-original="([^"]+)"[^>]*alt="([^"]*)"/g;
+      let im;
+      while ((im = imgRe.exec(html))){
+        if (stripTags(im[2]) === title){ pic = absUrl(im[1]); break; }
+      }
     }
     if (!pic){
       const ogImg = html.match(/property="og:image"[^>]*content="([^"]+)"/);
