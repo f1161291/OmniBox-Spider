@@ -2,7 +2,7 @@
 // @author OmniBox
 // @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.4
+// @version 1.0.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
@@ -57,6 +57,9 @@ const CF_PAGE_CACHE_PREFIX = "zgtv:cf_page:";
 const ACTIVE_HOST_CACHE_KEY = "zgtv:active_host";
 const PLAYER_CONFIG_CACHE_KEY = "zgtv:player_config";
 const DEFAULT_PARSE_URL = "https://jx.lxyy.club/index.php?url=";
+
+const needsParser = (u) => /(iqiyi\.com|v\.qq\.com|youku\.com|mgtv\.com|bilibili\.com)/.test(String(u || ""));
+const isDirectPlayable = (u) => /\.(m3u8|mp4|flv|avi|mkv|mov|webm|ts)(?:\?|#|$)/i.test(String(u || ""));
 
 const FALLBACK_HOSTS = [
     "https://top1.zgtv.online",
@@ -573,7 +576,7 @@ async function play(params, context) {
             } else if (playerObj.encrypt === 2) {
                 mediaUrl = unescape(Buffer.from(mediaUrl, "base64").toString("utf8"));
             }
-            return { mediaUrl, flag: playerObj.from || "追光" };
+            return { mediaUrl, playerObj, flag: playerObj.from || "追光" };
         })();
 
         const metadataPromise = (async () => {
@@ -620,33 +623,92 @@ async function play(params, context) {
             };
         }
 
-        // 非直链时，从 playerconfig.js 获取真实解析接口并拼接官网页进行嗅探
+        // 非直链时，从 playerconfig.js 获取真实解析接口
         const parseBase = await getParseBaseByFrom(flag);
-        const sniffTarget = `${parseBase}${encodeURIComponent(mediaUrl)}`;
-        logInfo("play", `非直链(${mediaUrl})，尝试嗅探解析页: ${sniffTarget}`);
-        if (typeof OmniBox.sniffVideo === "function") {
-            try {
-                const sniffed = await OmniBox.sniffVideo(sniffTarget, playHeaders);
-                if (sniffed && sniffed.url) {
-                    logInfo("play", `SDK 嗅探成功: ${sniffed.url}`);
-                    return {
-                        urls: [{ name: meta.line || flag, url: sniffed.url }],
-                        flag,
-                        header: sniffed.headers || playHeaders,
-                        parse: 0,
-                        danmaku,
-                    };
-                }
-            } catch (se) {
-                logError("play", "SDK 嗅探失败，回退 parse=1", se);
+        const mediaUrl = playerObj.url || "";
+        let finalUrl = mediaUrl;
+        let parseFlag = 0;
+        let playHeader = playHeaders;
+
+        // 1. 如果已经是 HTTP URL
+        if (isHttpUrl(mediaUrl)) {
+            finalUrl = mediaUrl;
+            parseFlag = needsParser(mediaUrl) ? 1 : 0;
+            logInfo("play", `直连 URL: ${finalUrl.substring(0, 80)}...`);
+        }
+        // 2. 如果是加密 URL，解码
+        else if (playerObj.encrypt === 1 || playerObj.encrypt === 2) {
+            const decoded = unescape(Buffer.from(mediaUrl, "base64").toString("utf8"));
+            if (decoded && isHttpUrl(decoded)) {
+                finalUrl = decoded;
+                parseFlag = needsParser(decoded) ? 1 : 0;
+                logInfo("play", `解码成功: ${finalUrl.substring(0, 80)}...`);
+            } else {
+                logError("play", `解码失败`, new Error(`无法解码: ${mediaUrl}`));
+                return { urls: [{ name: "追光影视", url: "" }], parse: 0, header: playHeaders };
             }
         }
 
+        // 3. 非直链尝试嗅探真实视频地址（仅当不是已知需解析站点时）
+        if (isHttpUrl(finalUrl) && !isDirectPlayable(finalUrl) && !needsParser(finalUrl)) {
+            const sniffTarget = normalizeUrl(playPath);
+            logInfo("play", `尝试嗅探播放页: ${sniffTarget}`);
+            if (typeof OmniBox.sniffVideo === "function") {
+                try {
+                    const sniffed = await OmniBox.sniffVideo(sniffTarget, playHeaders);
+                    if (sniffed && sniffed.url) {
+                        finalUrl = sniffed.url;
+                        playHeader = sniffed.headers || playHeaders;
+                        parseFlag = 0;
+                        logInfo("play", `嗅探成功: ${finalUrl.substring(0, 80)}...`);
+                    } else if (!needsParser(finalUrl)) {
+                        parseFlag = 1;
+                    }
+                } catch (sniffError) {
+                    logError("play", "嗅探失败", sniffError);
+                    if (!needsParser(finalUrl)) {
+                        parseFlag = 1;
+                    }
+                }
+            }
+        } else if (needsParser(finalUrl)) {
+            // 已知需解析站点，直接返回原始 URL 让客户端解析
+            parseFlag = 1;
+            logInfo("play", `已知解析站点，返回原始 URL 给客户端解析: ${finalUrl.substring(0, 80)}...`);
+        }
+
+        // 异步写播放记录
+        if (meta.sid && meta.v && typeof OmniBox.addPlayHistory === "function") {
+            OmniBox.addPlayHistory({
+                vodId: meta.sid,
+                vodName: meta.v,
+                episodeName: meta.e || "",
+                playId: rawPlayId,
+            }).then(() => logInfo("play", "播放记录添加成功"))
+              .catch((err) => logError("play", "播放记录添加失败", err));
+        }
+
+        // 弹幕
+        const danmakuPromise = (async () => {
+            if (!meta.sid) return [];
+            let scrapeData = null;
+            if (typeof OmniBox.getScrapeMetadata === "function") {
+                scrapeData = await OmniBox.getScrapeMetadata(meta.sid);
+            }
+            const searchName = (scrapeData && scrapeData.title) ? `${scrapeData.title} ${meta.e || ""}`.trim() : `${meta.v || ""} ${meta.e || ""}`.trim();
+            const danmaku = (searchName && typeof OmniBox.getDanmakuByFileName === "function")
+                ? await OmniBox.getDanmakuByFileName(searchName)
+                : [];
+            return danmaku || [];
+        })();
+
+        const danmaku = await danmakuPromise;
+
         return {
-            urls: [{ name: meta.line || flag, url: sniffTarget }],
+            urls: [{ name: meta.line || flag, url: finalUrl }],
             flag,
-            header: playHeaders,
-            parse: 1,
+            header: playHeader,
+            parse: parseFlag,
             danmaku,
         };
     } catch (e) {
