@@ -2,7 +2,7 @@
 // @author OmniBox
 // @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.2
+// @version 1.0.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
@@ -55,6 +55,8 @@ const FLARESOLVERR_URL = (process.env.ZGTV_FLARESOLVERR_URL || process.env.FLARE
 const CF_PAGE_CACHE_TTL = parseInt(process.env.ZGTV_CF_PAGE_CACHE_TTL || "3600", 10);
 const CF_PAGE_CACHE_PREFIX = "zgtv:cf_page:";
 const ACTIVE_HOST_CACHE_KEY = "zgtv:active_host";
+const PLAYER_CONFIG_CACHE_KEY = "zgtv:player_config";
+const DEFAULT_PARSE_URL = "https://jx.lxyy.club/index.php?url=";
 
 const FALLBACK_HOSTS = [
     "https://top1.zgtv.online",
@@ -510,6 +512,34 @@ async function detail(params, context) {
     }
 }
 
+async function getParseBaseByFrom(from) {
+    if (!from) return DEFAULT_PARSE_URL;
+    try {
+        let cfg = null;
+        try {
+            const cached = await OmniBox.getCache(PLAYER_CONFIG_CACHE_KEY);
+            if (cached) cfg = typeof cached === "string" ? JSON.parse(cached) : cached;
+        } catch (_) {}
+
+        if (!cfg) {
+            const jsText = await requestHtml("/static/js/playerconfig.js");
+            const m = jsText.match(/player_list\s*=\s*(\{[\s\S]*?\})\s*[,;]/);
+            if (m) {
+                cfg = JSON.parse(m[1]);
+                try {
+                    await OmniBox.setCache(PLAYER_CONFIG_CACHE_KEY, JSON.stringify(cfg), 3600);
+                } catch (_) {}
+            }
+        }
+        if (cfg && cfg[from] && cfg[from].parse) {
+            return cfg[from].parse;
+        }
+    } catch (e) {
+        logError("play", `获取 playerconfig.js 失败，使用默认解析`, e);
+    }
+    return DEFAULT_PARSE_URL;
+}
+
 async function play(params, context) {
     const rawPlayId = String(params.playId || params.id || "").trim();
     logInfo("play", `playId=${rawPlayId.slice(0, 80)}`);
@@ -588,9 +618,10 @@ async function play(params, context) {
             };
         }
 
-        // 非直链时，嗅探站点自身的播放页（站内会调用解析器加载真实流），而不是直接嗅探官网页
-        const sniffTarget = normalizeUrl(playPath);
-        logInfo("play", `非直链(${mediaUrl})，尝试嗅探播放页: ${sniffTarget}`);
+        // 非直链时，从 playerconfig.js 获取真实解析接口并拼接官网页进行嗅探
+        const parseBase = await getParseBaseByFrom(flag);
+        const sniffTarget = `${parseBase}${encodeURIComponent(mediaUrl)}`;
+        logInfo("play", `非直链(${mediaUrl})，尝试嗅探解析页: ${sniffTarget}`);
         if (typeof OmniBox.sniffVideo === "function") {
             try {
                 const sniffed = await OmniBox.sniffVideo(sniffTarget, playHeaders);
