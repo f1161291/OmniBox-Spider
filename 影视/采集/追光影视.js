@@ -2,7 +2,7 @@
 // @author OmniBox
 // @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.3
+// @version 1.0.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
@@ -515,24 +515,26 @@ async function detail(params, context) {
 async function getParseBaseByFrom(from) {
     if (!from) return DEFAULT_PARSE_URL;
     try {
-        let cfg = null;
+        let jsText = null;
         try {
-            const cached = await OmniBox.getCache(PLAYER_CONFIG_CACHE_KEY);
-            if (cached) cfg = typeof cached === "string" ? JSON.parse(cached) : cached;
+            jsText = await OmniBox.getCache(PLAYER_CONFIG_CACHE_KEY);
         } catch (_) {}
 
-        if (!cfg) {
-            const jsText = await requestHtml("/static/js/playerconfig.js");
-            const m = jsText.match(/player_list\s*=\s*(\{[\s\S]*?\})\s*[,;]/);
-            if (m) {
-                cfg = JSON.parse(m[1]);
+        if (!jsText || typeof jsText !== "string") {
+            jsText = await requestHtml("/static/js/playerconfig.js");
+            if (jsText && jsText.includes("player_list")) {
                 try {
-                    await OmniBox.setCache(PLAYER_CONFIG_CACHE_KEY, JSON.stringify(cfg), 3600);
+                    await OmniBox.setCache(PLAYER_CONFIG_CACHE_KEY, jsText, 3600);
                 } catch (_) {}
             }
         }
-        if (cfg && cfg[from] && cfg[from].parse) {
-            return cfg[from].parse;
+        if (jsText) {
+            const escapedFrom = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`"${escapedFrom}"\\s*:\\s*\\{[^}]*"parse"\\s*:\\s*"([^"]+)"`);
+            const m = jsText.match(re);
+            if (m && m[1]) {
+                return m[1].replace(/\\\//g, "/");
+            }
         }
     } catch (e) {
         logError("play", `获取 playerconfig.js 失败，使用默认解析`, e);
