@@ -4,7 +4,8 @@
 // @name 红果短剧
 // @author OmniBox
 // @description 红果短剧（hongguoduanju.com）：官网 SSR 分类/搜索/详情 + App 私有播放模型 + 内置 CENC Range 流服务（默认 0.0.0.0:10008，跨机配 HG_PROXY_BASE）。v2.4.2：对齐 hongguoTV 0.16.20 PR#146，video_detail 全挂时兜底走 App directory/all_items 取完整有序分集（官网只下发 3 个混淆预览 ID 的场景），SSR 仅补元数据。v2.4.3：详情页封面由 HEIC 改写成 byteimg JPEG（官网 series_cover 是 image/heic，宿主浏览器不支持，签名绑定路径改后缀会 403，改用同 ID 的公开 .image 端点）。v2.4.2：参考 hongguoTV 0.16.20 PR#146，video_detail 全挂时用 /reading/bookapi/directory/all_items/v/ 兜底取完整分集（网站只下发 3 个混淆预览 ID 场景）。v2.4.1：新增 SSR IPv4 直连兜底（hongguoduanju.com DNS 只返回 IPv6 时首页/分类/详情全部加载不出来的根因），缩短普通请求超时避免卡死。v2.4.0：REA 逆向 App video_detail 接口（/novel/player/video_detail/v1），detail 优先用它取完整分集（SSR 仅 3 集付费墙，App 接口实测 586 集全拿到且数字 vid 全部可播），失败回退 SSR。v2.3.0：REA 逆向 APK v7.4.5.32(code 74532)，签名基线/UA 从 74332 对齐到 APK 真实版本；放宽 vid 校验以接受 v1_ 加密 ID（APK GetVideoModelRequest.videoId 为 String）。逆向实证：播放端点 /novel/player/multi_video_model/{v1|player/v1}，请求体 snake_case 结构、Playback 签名头(x-khronos/helios/medusa)与枚举(VideoPlatformType.Mixed=1024、DeviceLevel=1/2/3)均已对齐；服务端对匿名身份仍返回空模型（需登录态），非脚本问题。v2.2.6 精简：移除 v3 遗留死代码，压缩头注释。历史与多实现对照见同目录《红果短剧-代码梳理报告.md》。v2.4.5：修复「运行时宿主面板不显示日志」——旧版为规避 stdout 污染把日志全改成只写 stderr，宿主调试面板只采集 OmniBox.log 所以一条都看不到；现 log() 改为 stderr + OmniBox.log 双写（fire-and-forget，任何时刻都不写 stdout），异步回调（预热/定时清扫）继续用 logStderr 纯 stderr。v2.4.4：play 增加最外层 playSafe 兜底并把入口取值移入 try，确保任何异常都返回合法 JSON 对象，杜绝「自动下一集」偶发 "json: cannot unmarshal string into Go value of type map[string]interface {}"（逃逸异常被 runner 当字符串写进 stdout，宿主解析播放响应失败）。
-// @version 2.4.5
+// v2.4.6：修复「播放取址设备方向反了」——移除 videoModelOnce 每次主动注册新设备覆盖内置设备（实测新注册设备对播放接口全部 HTTP 200 空体，内置设备反而连续多次、多个真实分集 vid 稳定返回完整 video_list=5）；getDevice() 默认优先内置 DEFAULT_DEVICE，注册设备降级为「内置全空时的最后兜底」；videoModel 空体重试不再 reset+register(true) 走新设备。
+// @version 2.4.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果短剧.js
 // @dependencies
 // 说明：只依赖 Node 内置模块（crypto/zlib/http/https/fs/os/path/dgram/child_process），无需 axios/cheerio；无需同目录《红果短剧-代理.py》。详情页/play() 预热、模型短缓存、CDN 保活、首 Range 复用 moov 探测缓存以降低加载延迟；每 6 小时定时清扫内存缓存、日志与历史视频临时文件。
@@ -67,6 +68,7 @@ function logStderr(level, message) {
 //   HG_PROXY_SWEEP_DISK 是否清扫该目录下的过期视频临时文件，默认 1；设 0 关闭
 //   HOST_IP        播放端与脚本不同机时的服务机局域网 IP（兼容旧配置）
 //   DUANJU_DEVICE_ID / DUANJU_INSTALL_ID / DUANJU_CDID / DUANJU_COOKIE  覆盖内置匿名设备
+//   HG_REGISTER_DEVICE  设 1/true 才启用「注册新设备取址」旧链路；默认 0（内置设备更稳，见 v2.4.6）
 // ---------------------------------------------------------------------------
 const HG_PROXY_PORT = Number(process.env.HG_PROXY_PORT || 10008);
 const HG_PROXY_BASE = normalizeProxyBase(process.env.HG_PROXY_BASE);
@@ -79,6 +81,10 @@ const HG_PROXY_LOG_MAX_MB = Math.max(0, Number(process.env.HG_PROXY_LOG_MAX_MB |
 const HG_PROXY_CACHE_DIR = String(process.env.HG_PROXY_CACHE_DIR || '').trim() || path.join(os.tmpdir(), 'hongguo_video');
 const HG_PROXY_SWEEP_DISK = !['0', 'false', 'no', 'off'].includes(String(process.env.HG_PROXY_SWEEP_DISK || '1').trim().toLowerCase());
 const IS_STREAM_PROCESS = process.argv.includes('--hg-stream');
+// v2.4.6：默认关闭「注册新设备覆盖内置设备」。2026-12-02 实测新注册设备对
+// multi_video_model/video_tab 全部 HTTP 200 空体，内置 DEFAULT_DEVICE 反而对
+// 真实分集 vid 连续多次稳定返回完整 video_model；旧链路降级为显式开启的最后兜底。
+const HG_REGISTER_DEVICE = ['1', 'true', 'yes', 'on'].includes(String(process.env.HG_REGISTER_DEVICE || '0').trim().toLowerCase());
 function normalizeProxyBase(value) {
   const v = String(value || '').trim().replace(/\/+$/, '');
   if (!v) return '';
@@ -1661,8 +1667,10 @@ function resetPlaybackDevice() {
 }
 
 function getDevice() {
-  // 优先用匿名注册得到的设备身份（红果内容/播放接口按注册设备放行）；未注册成功则用内置兜底
-  const reg = REGISTERED_DEVICE;
+  // v2.4.6：默认优先内置设备。2026-12-02 实测匿名注册设备对播放接口全部 HTTP 200
+  // 空体，内置 DEFAULT_DEVICE 反而对真实分集 vid 连续多次稳定返回完整 video_list。
+  // 仅当显式 HG_REGISTER_DEVICE=1 且确有 REGISTERED_DEVICE 时才切回注册设备。
+  const reg = HG_REGISTER_DEVICE ? REGISTERED_DEVICE : null;
   const fallbackIid = String(process.env.DUANJU_INSTALL_ID || DEFAULT_DEVICE.iid);
   return {
     device_id: String(reg && reg.device_id || process.env.DUANJU_DEVICE_ID || DEFAULT_DEVICE.device_id),
@@ -3960,8 +3968,9 @@ async function videoModelOnce(videoId, config = {}) {
     return hit.model;
   }
   if (hit) modelCache.delete(cacheKey);
-  // 确保匿名设备已注册（服务端按注册设备放行；失败会回退内置设备，不影响主流程）
-  if (!REGISTERED_DEVICE && !process.env.DUANJU_DEVICE_ID) {
+  // v2.4.6：默认不再主动注册新设备。实测新注册设备对播放接口全部 HTTP 200 空体，
+  // 内置设备反而稳定；只有显式 HG_REGISTER_DEVICE=1 时才尝试注册。
+  if (HG_REGISTER_DEVICE && !REGISTERED_DEVICE && !process.env.DUANJU_DEVICE_ID) {
     await registerPlaybackDevice(false);
   }
   const device = getDevice();
@@ -4082,6 +4091,12 @@ async function videoModel(videoId, config = {}) {
       lastErr = err;
       const empty = !!(err && err.hgEmpty);
       if (!empty || attempt >= DEVICE_RESETS) break;
+      // v2.4.6：默认内置设备已足够稳定，空体不再靠换注册设备重试（方向反了，新设备全空体）。
+      // 只有显式 HG_REGISTER_DEVICE=1 才保留旧的换设备链路作为最后兜底。
+      if (!HG_REGISTER_DEVICE) {
+        await log('warn', `[hg][model] vid=${videoId} 空体；当前默认内置设备模式，不换注册设备（如需旧链路请设 HG_REGISTER_DEVICE=1）`);
+        break;
+      }
       const changed = resetPlaybackDevice();
       if (!changed) break;  // 用户自带固定设备，无法重置
       await log('warn', `[hg][model] vid=${videoId} 播放模型空体，更换匿名设备重试 ${attempt + 1}/${DEVICE_RESETS}`);
