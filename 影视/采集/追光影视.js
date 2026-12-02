@@ -2,7 +2,7 @@
 // @author OmniBox
 // @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.5
+// @version 1.0.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
@@ -60,6 +60,52 @@ const DEFAULT_PARSE_URL = "https://jx.lxyy.club/index.php?url=";
 
 const needsParser = (u) => /(iqiyi\.com|v\.qq\.com|youku\.com|mgtv\.com|bilibili\.com)/.test(String(u || ""));
 const isDirectPlayable = (u) => /\.(m3u8|mp4|flv|avi|mkv|mov|webm|ts)(?:\?|#|$)/i.test(String(u || ""));
+
+// ========== 解析接口获取 ==========
+async function getParseBaseByFrom(from) {
+    if (!from) return DEFAULT_PARSE_URL;
+    try {
+        let jsText = null;
+        try {
+            jsText = await OmniBox.getCache(PLAYER_CONFIG_CACHE_KEY);
+        } catch (_) {}
+
+        if (!jsText || typeof jsText !== "string") {
+            jsText = await requestHtml("/static/js/playerconfig.js");
+            if (jsText && jsText.includes("player_list")) {
+                try {
+                    await OmniBox.setCache(PLAYER_CONFIG_CACHE_KEY, jsText, 3600);
+                } catch (_) {}
+            }
+        }
+        if (jsText) {
+            const escapedFrom = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`"${escapedFrom}"\\s*:\\s*\\{[^}]*"parse"\\s*:\\s*"([^"]+)"`);
+            const m = jsText.match(re);
+            if (m && m[1]) {
+                return m[1].replace(/\\\//g, "/");
+            }
+        }
+    } catch (e) {
+        logError("play", `获取 playerconfig.js 失败，使用默认解析`, e);
+    }
+    return DEFAULT_PARSE_URL;
+}
+
+async function buildProviderIframeUrl(player = {}) {
+    const from = String(player?.from || '').trim();
+    const rawUrl = String(player?.url || '').trim();
+    const id = String(player?.id || '').trim();
+    const nid = String(player?.nid || '').trim();
+    const next = String(player?.link_next || '').trim();
+    if (!from || !rawUrl) return "";
+    
+    const parseBase = await getParseBaseByFrom(from);
+    if (parseBase && parseBase.startsWith("http")) {
+        return `${parseBase}${encodeURIComponent(rawUrl)}`;
+    }
+    return "";
+}
 
 const FALLBACK_HOSTS = [
     "https://top1.zgtv.online",
@@ -515,34 +561,19 @@ async function detail(params, context) {
     }
 }
 
-async function getParseBaseByFrom(from) {
-    if (!from) return DEFAULT_PARSE_URL;
-    try {
-        let jsText = null;
-        try {
-            jsText = await OmniBox.getCache(PLAYER_CONFIG_CACHE_KEY);
-        } catch (_) {}
-
-        if (!jsText || typeof jsText !== "string") {
-            jsText = await requestHtml("/static/js/playerconfig.js");
-            if (jsText && jsText.includes("player_list")) {
-                try {
-                    await OmniBox.setCache(PLAYER_CONFIG_CACHE_KEY, jsText, 3600);
-                } catch (_) {}
-            }
-        }
-        if (jsText) {
-            const escapedFrom = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const re = new RegExp(`"${escapedFrom}"\\s*:\\s*\\{[^}]*"parse"\\s*:\\s*"([^"]+)"`);
-            const m = jsText.match(re);
-            if (m && m[1]) {
-                return m[1].replace(/\\\//g, "/");
-            }
-        }
-    } catch (e) {
-        logError("play", `获取 playerconfig.js 失败，使用默认解析`, e);
+async function buildProviderIframeUrl(player = {}) {
+    const from = String(player?.from || '').trim();
+    const rawUrl = String(player?.url || '').trim();
+    const id = String(player?.id || '').trim();
+    const nid = String(player?.nid || '').trim();
+    const next = String(player?.link_next || '').trim();
+    if (!from || !rawUrl) return "";
+    
+    const parseBase = await getParseBaseByFrom(from);
+    if (parseBase && parseBase.startsWith("http")) {
+        return `${parseBase}${encodeURIComponent(rawUrl)}`;
     }
-    return DEFAULT_PARSE_URL;
+    return "";
 }
 
 async function play(params, context) {
@@ -636,29 +667,36 @@ async function play(params, context) {
             };
         }
 
-        // 3. 非直链尝试嗅探播放页
-        logInfo("play", `尝试嗅探播放页: ${normalizeUrl(playPath)}`);
-        if (typeof OmniBox.sniffVideo === "function") {
-            try {
-                const sniffed = await OmniBox.sniffVideo(normalizeUrl(playPath), playHeaders);
-                if (sniffed && sniffed.url) {
-                    logInfo("play", `嗅探成功: ${sniffed.url.substring(0, 80)}...`);
-                    return {
-                        urls: [{ name: meta.line || flag, url: sniffed.url }],
-                        flag,
-                        header: sniffed.headers || playHeaders,
-                        parse: 0,
-                        danmaku,
-                    };
+        // 3. 非直链尝试嗅探：优先解析页，再播放页
+        const iframeUrl = await buildProviderIframeUrl(playerObj);
+        const sniffTargets = [iframeUrl, normalizeUrl(playPath)].filter(Boolean);
+        
+        for (const sniffTarget of sniffTargets) {
+            logInfo("play", `尝试嗅探: ${sniffTarget}`);
+            if (typeof OmniBox.sniffVideo === "function") {
+                try {
+                    const sniffed = await OmniBox.sniffVideo(sniffTarget, playHeaders);
+                    if (sniffed && sniffed.url) {
+                        logInfo("play", `嗅探成功: ${sniffed.url.substring(0, 80)}...`);
+                        return {
+                            urls: [{ name: meta.line || flag, url: sniffed.url }],
+                            flag,
+                            header: sniffed.headers || playHeaders,
+                            parse: 0,
+                            danmaku,
+                        };
+                    }
+                } catch (sniffError) {
+                    logError("play", `嗅探失败: ${sniffTarget}`, sniffError);
                 }
-            } catch (sniffError) {
-                logError("play", "嗅探失败", sniffError);
             }
         }
 
-        // 4. 兜底：返回播放页 URL，让客户端 parse=1
+        // 4. 兜底：返回解析页 URL 或播放页 URL，让客户端 parse=1
+        const fallbackUrl = iframeUrl || normalizeUrl(playPath);
+        logInfo("play", `嗅探均失败，兜底返回: ${fallbackUrl.substring(0, 80)}... parse=1`);
         return {
-            urls: [{ name: meta.line || flag, url: normalizeUrl(playPath) }],
+            urls: [{ name: meta.line || flag, url: fallbackUrl }],
             flag,
             header: playHeaders,
             parse: 1,
