@@ -1,7 +1,7 @@
 /**
  * @name 纪实
- * @version 1.0.0
- * @description OmniBox Spider for jishi.cctv.com（央视纪实台，纪录片）；home/category 解析静态列表卡片，search 走 search.cctv.com/ifsearch.php JSON 接口，detail 走 api.cntv.cn getVideoListByAlbumIdNew 拿全部分集，play 走 vdn.apps.cntv.cn getHttpVideoInfo.do 取 hls m3u8 直链 parse:0
+ * @version 1.1.0
+ * @description OmniBox Spider for jishi.cctv.com（央视纪实台，纪录片）；home/category 解析静态列表卡片，search 走 search.cctv.com/ifsearch.php JSON 接口，detail 走 api.cntv.cn getVideoListByAlbumIdNew 拿全部分集，play 走 vdn.apps.cntv.cn getHttpVideoInfo.do 解析 hls_h5e_url/hls_enc_url 的完整码率阶梯（450/850/1200/2000，最高实测 1920x1080），按码率从高到低返回多线路 parse:0
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/纪实.js
 
@@ -244,36 +244,80 @@ async function resolvePlay(guid){
     log("warn", "播放接口未返回可用数据 guid=" + guid + " tip=" + String(j && j.tip_msg));
     return null;
   }
-  const hls = String(j.hls_url || "").trim();
-  if (!hls) return null;
-  return { hls: hls, title: stripTags(j.title || ""), image: fixPic(j.image || "") };
+  const mf = j.manifest || {};
+  return {
+    // hls_url 的 master 只声明 450 一档；hls_h5e_url / hls_enc_url 的 master 才是完整码率阶梯
+    // （450/850/1200/2000，2000 实测 1920x1080），优先用它们拿阶梯
+    masters: [
+      String(mf.hls_h5e_url || "").trim(),
+      String(mf.hls_enc_url || "").trim(),
+      String(mf.hls_enc2_url || "").trim(),
+      String(j.hls_url || "").trim()
+    ].filter(Boolean),
+    title: stripTags(j.title || ""),
+    image: fixPic(j.image || "")
+  };
 }
 
-// 把 master m3u8 展开成绝对媒体列表（宿主大多不跟随根相对子列表）
-// CNTV master 形如 https://host/asp/hls/main/<code>/3/default/<guid>/main.m3u8?maxbr=2048
-// 媒体列表形如 https://host/asp/hls/<br>/<code>/3/default/<guid>/<br>.m3u8（根相对，必须补 host）
-// 实测多数片源 850 档存在且画质优于默认 450，先探测再决定顺序
-async function expandMaster(url){
-  const u = String(url || "");
-  const hostM = u.match(/^(https?:\/\/[^/]+)/);
-  const codeM = u.match(/\/asp\/hls\/(?:main|\d+)\/([^/]+)\//);
-  const guidM = u.match(/\/([0-9a-f]{32})\//i);
-  if (!hostM || !codeM || !guidM) return [u];
-  const build = function(br){
-    return hostM[1] + "/asp/hls/" + br + "/" + codeM[1] + "/3/default/" + guidM[1] + "/" + br + ".m3u8";
-  };
+// 解析 master m3u8，返回按码率从高到低排好的媒体列表绝对地址
+// 子列表是根相对路径（/asp/h5e/hls/2000/.../2000.m3u8），必须补 host
+function parseMaster(text, masterUrl){
+  const lines = String(text || "").split(/\r?\n/);
+  const hostM = String(masterUrl).match(/^(https?:\/\/[^/]+)/);
+  if (!hostM) return [];
+  const host = hostM[1];
   const out = [];
-  const br850 = build(850);
-  try {
-    const probe = await OmniBox.request(br850, { headers: { "User-Agent": UA, "Range": "bytes=0-127" } });
-    const st = probe && (probe.statusCode || probe.status);
-    const body = (probe && typeof probe.body === "string") ? probe.body : "";
-    if ((st === 200 || st === 206) && /#EXTM3U/.test(body)) out.push(br850);
-  } catch (_) {}
-  const def = build(450);
-  if (out.indexOf(def) < 0) out.push(def);
-  if (out.indexOf(u) < 0) out.push(u);
-  return out;
+  for (let i = 0; i < lines.length; i++){
+    const ln = lines[i].trim();
+    if (!ln.startsWith("#EXT-X-STREAM-INF")) continue;
+    const bwM = ln.match(/BANDWIDTH=(\d+)/i);
+    const rsM = ln.match(/RESOLUTION=(\d+)x(\d+)/i);
+    let uri = "";
+    for (let k = i + 1; k < lines.length; k++){
+      const nx = lines[k].trim();
+      if (!nx) continue;
+      if (nx.startsWith("#")) break;
+      uri = nx;
+      break;
+    }
+    if (!uri) continue;
+    const abs = /^https?:\/\//i.test(uri) ? uri : host + (uri.startsWith("/") ? "" : "/") + uri;
+    out.push({
+      url: abs,
+      bandwidth: bwM ? Number(bwM[1]) : 0,
+      width: rsM ? Number(rsM[1]) : 0,
+      height: rsM ? Number(rsM[2]) : 0
+    });
+  }
+  return out.sort(function(a, b){ return b.bandwidth - a.bandwidth; });
+}
+
+function resLabel(v){
+  if (!v.height) return "";
+  if (v.height >= 1080) return "1080P";
+  if (v.height >= 720) return "720P";
+  if (v.height >= 540) return "540P";
+  if (v.height >= 360) return "360P";
+  return "流畅";
+}
+
+// 从候选 master 里挑出码率阶梯最全的那个（h5e/enc 通常 4 档，hls_url 只有 1 档）
+async function bestLadder(masters){
+  let best = null;
+  for (const m of masters){
+    try {
+      const res = await OmniBox.request(m, { headers: { "User-Agent": UA, "Range": "bytes=0-4095" } });
+      const st = res && (res.statusCode || res.status);
+      const body = (res && typeof res.body === "string") ? res.body : "";
+      if (st !== 200 && st !== 206) continue;
+      if (!/#EXTM3U/.test(body)) continue;
+      const list = parseMaster(body, m);
+      if (!list.length) continue;
+      if (!best || list.length > best.list.length) best = { master: m, list: list };
+      if (list.length >= 4) break;
+    } catch (_) {}
+  }
+  return best;
 }
 
 // ---------- handlers ----------
@@ -441,12 +485,19 @@ async function play(params, context){
   if (!r){
     return { urls: [], flag: "纪实", header: { "User-Agent": UA }, parse: 0 };
   }
-  const abs = await expandMaster(r.hls);
-  const urls = abs.map(function(u, i){
-    const nm = /\/850\.m3u8/.test(u) ? "纪实高清" : (/\/450\.m3u8/.test(u) ? "纪实标清" : "纪实HLS");
-    return { name: i === 0 ? nm : (nm + "备" + i), url: u };
+  const ladder = await bestLadder(r.masters);
+  if (!ladder || !ladder.list.length){
+    log("warn", "play 未取到码率阶梯 guid=" + guid);
+    return { urls: [], flag: "纪实", header: { "User-Agent": UA }, parse: 0 };
+  }
+  // 码率从高到低；1080P/720P 排在前面（宿主默认取 urls[0]）
+  const urls = ladder.list.map(function(v, i){
+    const lab = resLabel(v);
+    const mbps = v.bandwidth ? (v.bandwidth / 1000000).toFixed(1) + "M" : "";
+    const nm = "纪实" + (lab || "HLS") + (mbps ? "·" + mbps : "") + (i === 0 ? "" : "备" + i);
+    return { name: nm, url: v.url };
   });
-  log("info", "play 返回 " + urls.length + " 条，首条=" + urls[0].url.slice(0, 110));
+  log("info", "play 返回 " + urls.length + " 档（最高 " + (resLabel(ladder.list[0]) || "?") + "），首条=" + urls[0].url.slice(0, 110));
   return { urls: urls, flag: "纪实", header: { "User-Agent": UA }, parse: 0 };
 }
 
