@@ -2,7 +2,7 @@
 // @author OmniBox
 // @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.1
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
@@ -588,10 +588,12 @@ async function play(params, context) {
             };
         }
 
-        // 非直链先尝试 SDK 嗅探，失败回退 parse: 1
+        // 非直链时，嗅探站点自身的播放页（站内会调用解析器加载真实流），而不是直接嗅探官网页
+        const sniffTarget = normalizeUrl(playPath);
+        logInfo("play", `非直链(${mediaUrl})，尝试嗅探播放页: ${sniffTarget}`);
         if (typeof OmniBox.sniffVideo === "function") {
             try {
-                const sniffed = await OmniBox.sniffVideo(mediaUrl, playHeaders);
+                const sniffed = await OmniBox.sniffVideo(sniffTarget, playHeaders);
                 if (sniffed && sniffed.url) {
                     logInfo("play", `SDK 嗅探成功: ${sniffed.url}`);
                     return {
@@ -608,7 +610,7 @@ async function play(params, context) {
         }
 
         return {
-            urls: [{ name: meta.line || flag, url: mediaUrl }],
+            urls: [{ name: meta.line || flag, url: sniffTarget }],
             flag,
             header: playHeaders,
             parse: 1,
