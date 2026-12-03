@@ -1,7 +1,7 @@
 // @name 洛雪
 // @author OmniBox
-// @description 站点：tv.lxyy.club（洛雪）。v2.3.0 修复 B站榜单「视频加载不出来 / 4K 不能播放」：B站 4K/蓝光线路由官方解析只出 format=dash（.mpd 清单，4KCache 目录下没有 HLS 变体，实测 /index.m3u8、/master.m3u8 全 404），v2.2.3 起虽保留 DASH 在首位、靠 snoop 补兼容备选，但宿主 TVBox/UZ/CatVod/MPV 绝大多数不支持 DASH 清单、且只取 urls[0]，嗅探在多数端又恒返回空（日志「play 嗅探无结果」）→ 只剩 .mpd 单条，直接「视频加载不出来」。改为 HLS 优先：命中 dash 时先找同剧其它官方线路（789/麒麟）的 .m3u8；实测凡人修仙传/凸变英雄X/罗小黑战记 等剧的 789、麒麟 对 B站 也返回 native（付费墙）→ 再降级到跨源直链兜底 findDirectFallback（按剧名搜 jl/mj 等给 m3u8 的源，实测稳定命中 jimaoys92.com），HLS 结果 unshift 排到 urls[0]，DASH 留作次选给支持 DASH 的端。同时新增 isOneShotMediaUrl()：img.ruyijx.com 的 m3u8 是**一次性** token（同一 URL 第 1 次 200/231 个 #EXTINF、第 2 次直接 404），脚本侧凡是 expandMasterM3u8 预检/展开都会把它读废，直链分支与跨源兜底一律跳过展开、原样透传给播放器消费那唯一一次。另给 fetchJson 加 5xx/网络错误重试一次：采集站 proxy.php 单次搜索实测 13~14 秒，网关常 502，之前一次失败就让榜单 detail 线路归零。v2.2.9 删除付费死链线路「臻享」(official_muh2g0rz)：实测该线路在所有平台都 302 跳 402 Payment required / DEPLOYMENT_DISABLED（付费墙），从未可播，之前虽在 parseOfficial 里按域名过滤，但详情页仍会生成「臻享·qq/臻享·bilibili…」等点了没反应的死线路。从默认 OFFICIAL_ROUTES 移除，详情页不再生成；URL 域名过滤保留作双保险，用户可用 LXYY_OFFICIAL_ROUTES 自行加回。v2.2.8 修复 jlm3u8/jlplayer 主链路播不了：实测 2026-11 jimaoys 系 smart.m3u8 站点行为已变——不带 session 的裸地址现在直接返回可播媒体列表（#EXTINF + 绝对 ts，mpv/ffmpeg/curl 全部 200，不再需要动态 session）。而 v2.2.6 的「假 master 读不到就 return null」在宿主沙箱读不到时把地址整个丢弃、一路降级到 parse=1，非 ok影视端必挂。改为：读到真·假 master 且半展开中断才返 null；从未读到内容（脚本侧网络失败）时把原 URL 交播放器自行请求，保留播放机会。同时 parseOfficial 过滤臻享(edge.tvapp.eu.org 302→402 付费墙)/蝉窨(json-manifest.php 502)死链。v2.2.7 修复爱奇艺(qiyi)线路只能靠 svip.qlplayer.cyou 嗅探、嗅探失败就播不了：实测爱奇艺经官网解析接口蓝光(muh2fkp2)/789(mwieue15)都能拿到可播 hls 直链(200)，只是 qiyi 不在 OFFICIAL_GROUPS 导致 detail 不生成官方线路、play 点原始线路时跳过官方解析。把 qiyi 加入官方线路并用平台→路线白名单只放行实测可播的蓝光/789（洛雪4K noauth、臻享付费墙、麒麟502、蝉窨403 全部排除）。v2.2.6 修复 jimaoys94.com smart.m3u8 再次 403：宿主沙箱里原生 https（nodeRequest）访问 jimaoys94 失败时 expandMasterM3u8 会 return 原始裸 master（不带 session）→ 播放器请求必 403。改为双通道（nodeRequest → OmniBox.request）取 m3u8 文本；且假 master 只要展开失败就返回 null，绝不把不带 session 的裸 master 交给播放器——直链分支转嗅探兜底、嗅探/跨源分支跳过该候选或回退 parse=1。v2.2.5 修复芒果 TV 直链 403 Forbidden：titan.mgtv.com 等 *.mgtv.com 的 m3u8/ts 签名(pm=)已含设备指纹(mac_id/uid/version)，播放器额外带 Referer/Origin 会被判盗链→403（裸请求/只带 UA 均 200）。新增 mediaHeader() 按直链域名剔除 Referer/Origin，所有返回媒体直链的路径（直链/官方解析/嗅探/跨源兜底/sniffCompatible）统一套用。v2.2.4 修复 jimaoys94.com smart.m3u8 在 MPV 上 403 Forbidden：该 m3u8 是「假 master」，请求的 session 由脚本服务器现场签发、有时效，把不带 session 的 master 原样交给播放器 → 403。expandMasterM3u8() 改为深度展开（最多 4 层、seen 防环），一路跟到含 #EXTINF 的媒体列表；并且嗅探成功/跨源兜底/sniffCompatible 三条返回路径统一在返回 .m3u8 前先展开，杜绝任何未展开的 master 落到播放器。v2.2.3 修复 B站 4K DASH(.mpd) 在不支持 DASH 的宿主上「视频加载失败」：命中 format=dash 时保留 4K DASH 在第一位（支持 DASH 的端照常播 4K），同时嗅探一条 hls/mp4 兼容直链作为第二备选（宿主首个失败可降级）；嗅探不到就只返回 4K 单条，不做跨源重操作。v2.2.2 修复官方解析在宿主上「无授权：请从本站影片播放页打开」：playback_grant 是绑会话的，而宿主 detail 与 play 是两次独立进程、不共享内存，play 新建会话后拿旧会话的 grant 必然被拒（本地单进程 vm 测试反而是通的，容易误判）。改为会话落宿主缓存让两次调用共享（20 分钟续期），并在授权缺失时自动换新会话重新换 grant 重试一次。v2.2.0 新增官方解析线路（洛雪4K/蓝光/臻享/789/麒麟）：官网的 4K/HDR 画质不在采集站里，而是把平台播放页交给站点解析接口换直链。接入完整四段链路 POST /api/playback-session.php 取 csrf+cookie → 带 X-CSRF-Token+Cookie 请求 detail 拿 episodes[].playback_grant → GET /json-player.php?route=&url=&source=&grant= 取 data-authorization → POST /api/json-parse.php 拿 {format,url}；官方线路在详情页排最前，play 时优先走解析、命中即 parse=0 直链（hls 与 dash/.mpd 都支持），失败再回落嗅探与跨源兜底。只对 qq/bilibili/rrmj/hmdj/mgtv 生成官方线路（优酷/爱奇艺实测洛雪4K 返回 noauth），native 格式实测是付费墙直接跳过。可用 LXYY_OFFICIAL_ENABLED/LXYY_OFFICIAL_ROUTES/LXYY_OFFICIAL_GROUPS 调整。v2.1.0 对齐官网真实菜单分类：主分类改为官网侧边栏影视浏览项「电影/剧集/动漫」（官网叫剧集不叫电视剧）；电影/剧集/动漫的二级 tab 接入官网 catalog-categories.js 的 37 个真实目录分类（TMDB discover 参数完全对齐，多国家用 | 分隔）；榜单改为官网 category-tabs 的夸克/TMDB趋势/B站/奈飞四类（去「榜」字，夸克补「短剧」频道）；采集源补齐 md 魔都 / fy 官方源共 8 个；适配 trend/netflix 接口自带 TMDB id 直走 tm| 详情。v2.0.5 修复直链 m3u8 点了转圈：jimaoys 系 .m3u8 是「假 master」（单个 BANDWIDTH 变体指向带动态 session 的相对路径子列表），部分播放器卡在解析变体阶段转圈。服务端新增 expandMasterM3u8()：GET master 展开一层，直接返回绝对 session 子 m3u8 URL（内容为绝对 ts），播放器一步到位。实测 play 返回 ?session= 绝对直链。v2.0.4 修复 MPV 等外部播放器 "unrecognized file format"：平台播放页（如 svip.qlplayer.cyou/?url=…）是 HTML，MPV 当媒体打开必然失败。新增跨源直链兜底 findDirectFallback()：嗅探失败后按剧名搜 jl/mj/360zy 等源，取其 jlm3u8 线路的 .m3u8 直链 parse:0 返回，实测凡人修仙传 mgtv 播放页成功返回 jimaoys92.com 的 m3u8。v2.0.3 修复集数列表出现 "jlm3u8"：站点 jl 源有 jlm3u8/jlplayer 两个线路分组，旧版把它们合并成一条线路并把 group 名拼进每集名（"jlm3u8 第N集"）。改为按 group 拆成多条 vod_play_source，线路名体现在线路名/vod_play_from，分集名统一「第N集」不再带线路前缀。实测 jl 源拆成 jlm3u8(25集直链)/jlplayer(25集) 两条线路，jlm3u8 首集 parse:0 直链可播。v2.0.2：分集名纯数字补「第N集」、playId 精简、嗅探 Referer 按域名生成。v2.0.1 修复视频加载失败：平台播放页/解析页原先只返回 parse=1，改为先用 OmniBox.sniffVideo 嗅探真实媒体地址，命中即 parse:0 直链返回。主链路走站点自带采集站代理 /api/proxy.php，支持多源搜索、详情分集与在线播放解析；TMDB 元数据（榜单/发现）作为补充。盘搜与 PanCheck 环境变量与 影视/网盘/盘搜.js 完全统一（PANSOU_*/PANCHECK_*）。
-// @version 2.3.0
+// @description 站点：tv.lxyy.club（洛雪）。v2.3.1 修复宿主端「视频加载不出来」三处：①nodeRequest/fetchMasterText 跟随 3xx（实测 jimaoys96 smart.m3u8 302→ky32e.com，播放器拿裸 302 地址不跟随→失败），展开媒体列表时返回跟随后的 finalUrl，假 master 子列表也基于 finalUrl 拼相对路径；②sniffCompatible 增加媒体后缀白名单（只收 .m3u8/.mp4），排除宿主 sniff 常返回的 bilibili upos 无后缀裸 DASH 分片流（只播几秒/加载失败）；③proxySearch 加双重编码防御（日志 wd=%25E9... 二次编码→搜 0 条）。v2.3.0 修复 B站榜单「视频加载不出来 / 4K 不能播放」：B站 4K/蓝光线路由官方解析只出 format=dash（.mpd 清单，4KCache 目录下没有 HLS 变体，实测 /index.m3u8、/master.m3u8 全 404），v2.2.3 起虽保留 DASH 在首位、靠 snoop 补兼容备选，但宿主 TVBox/UZ/CatVod/MPV 绝大多数不支持 DASH 清单、且只取 urls[0]，嗅探在多数端又恒返回空（日志「play 嗅探无结果」）→ 只剩 .mpd 单条，直接「视频加载不出来」。改为 HLS 优先：命中 dash 时先找同剧其它官方线路（789/麒麟）的 .m3u8；实测凡人修仙传/凸变英雄X/罗小黑战记 等剧的 789、麒麟 对 B站 也返回 native（付费墙）→ 再降级到跨源直链兜底 findDirectFallback（按剧名搜 jl/mj 等给 m3u8 的源，实测稳定命中 jimaoys92.com），HLS 结果 unshift 排到 urls[0]，DASH 留作次选给支持 DASH 的端。同时新增 isOneShotMediaUrl()：img.ruyijx.com 的 m3u8 是**一次性** token（同一 URL 第 1 次 200/231 个 #EXTINF、第 2 次直接 404），脚本侧凡是 expandMasterM3u8 预检/展开都会把它读废，直链分支与跨源兜底一律跳过展开、原样透传给播放器消费那唯一一次。另给 fetchJson 加 5xx/网络错误重试一次：采集站 proxy.php 单次搜索实测 13~14 秒，网关常 502，之前一次失败就让榜单 detail 线路归零。v2.2.9 删除付费死链线路「臻享」(official_muh2g0rz)：实测该线路在所有平台都 302 跳 402 Payment required / DEPLOYMENT_DISABLED（付费墙），从未可播，之前虽在 parseOfficial 里按域名过滤，但详情页仍会生成「臻享·qq/臻享·bilibili…」等点了没反应的死线路。从默认 OFFICIAL_ROUTES 移除，详情页不再生成；URL 域名过滤保留作双保险，用户可用 LXYY_OFFICIAL_ROUTES 自行加回。v2.2.8 修复 jlm3u8/jlplayer 主链路播不了：实测 2026-11 jimaoys 系 smart.m3u8 站点行为已变——不带 session 的裸地址现在直接返回可播媒体列表（#EXTINF + 绝对 ts，mpv/ffmpeg/curl 全部 200，不再需要动态 session）。而 v2.2.6 的「假 master 读不到就 return null」在宿主沙箱读不到时把地址整个丢弃、一路降级到 parse=1，非 ok影视端必挂。改为：读到真·假 master 且半展开中断才返 null；从未读到内容（脚本侧网络失败）时把原 URL 交播放器自行请求，保留播放机会。同时 parseOfficial 过滤臻享(edge.tvapp.eu.org 302→402 付费墙)/蝉窨(json-manifest.php 502)死链。v2.2.7 修复爱奇艺(qiyi)线路只能靠 svip.qlplayer.cyou 嗅探、嗅探失败就播不了：实测爱奇艺经官网解析接口蓝光(muh2fkp2)/789(mwieue15)都能拿到可播 hls 直链(200)，只是 qiyi 不在 OFFICIAL_GROUPS 导致 detail 不生成官方线路、play 点原始线路时跳过官方解析。把 qiyi 加入官方线路并用平台→路线白名单只放行实测可播的蓝光/789（洛雪4K noauth、臻享付费墙、麒麟502、蝉窨403 全部排除）。v2.2.6 修复 jimaoys94.com smart.m3u8 再次 403：宿主沙箱里原生 https（nodeRequest）访问 jimaoys94 失败时 expandMasterM3u8 会 return 原始裸 master（不带 session）→ 播放器请求必 403。改为双通道（nodeRequest → OmniBox.request）取 m3u8 文本；且假 master 只要展开失败就返回 null，绝不把不带 session 的裸 master 交给播放器——直链分支转嗅探兜底、嗅探/跨源分支跳过该候选或回退 parse=1。v2.2.5 修复芒果 TV 直链 403 Forbidden：titan.mgtv.com 等 *.mgtv.com 的 m3u8/ts 签名(pm=)已含设备指纹(mac_id/uid/version)，播放器额外带 Referer/Origin 会被判盗链→403（裸请求/只带 UA 均 200）。新增 mediaHeader() 按直链域名剔除 Referer/Origin，所有返回媒体直链的路径（直链/官方解析/嗅探/跨源兜底/sniffCompatible）统一套用。v2.2.4 修复 jimaoys94.com smart.m3u8 在 MPV 上 403 Forbidden：该 m3u8 是「假 master」，请求的 session 由脚本服务器现场签发、有时效，把不带 session 的 master 原样交给播放器 → 403。expandMasterM3u8() 改为深度展开（最多 4 层、seen 防环），一路跟到含 #EXTINF 的媒体列表；并且嗅探成功/跨源兜底/sniffCompatible 三条返回路径统一在返回 .m3u8 前先展开，杜绝任何未展开的 master 落到播放器。v2.2.3 修复 B站 4K DASH(.mpd) 在不支持 DASH 的宿主上「视频加载失败」：命中 format=dash 时保留 4K DASH 在第一位（支持 DASH 的端照常播 4K），同时嗅探一条 hls/mp4 兼容直链作为第二备选（宿主首个失败可降级）；嗅探不到就只返回 4K 单条，不做跨源重操作。v2.2.2 修复官方解析在宿主上「无授权：请从本站影片播放页打开」：playback_grant 是绑会话的，而宿主 detail 与 play 是两次独立进程、不共享内存，play 新建会话后拿旧会话的 grant 必然被拒（本地单进程 vm 测试反而是通的，容易误判）。改为会话落宿主缓存让两次调用共享（20 分钟续期），并在授权缺失时自动换新会话重新换 grant 重试一次。v2.2.0 新增官方解析线路（洛雪4K/蓝光/臻享/789/麒麟）：官网的 4K/HDR 画质不在采集站里，而是把平台播放页交给站点解析接口换直链。接入完整四段链路 POST /api/playback-session.php 取 csrf+cookie → 带 X-CSRF-Token+Cookie 请求 detail 拿 episodes[].playback_grant → GET /json-player.php?route=&url=&source=&grant= 取 data-authorization → POST /api/json-parse.php 拿 {format,url}；官方线路在详情页排最前，play 时优先走解析、命中即 parse=0 直链（hls 与 dash/.mpd 都支持），失败再回落嗅探与跨源兜底。只对 qq/bilibili/rrmj/hmdj/mgtv 生成官方线路（优酷/爱奇艺实测洛雪4K 返回 noauth），native 格式实测是付费墙直接跳过。可用 LXYY_OFFICIAL_ENABLED/LXYY_OFFICIAL_ROUTES/LXYY_OFFICIAL_GROUPS 调整。v2.1.0 对齐官网真实菜单分类：主分类改为官网侧边栏影视浏览项「电影/剧集/动漫」（官网叫剧集不叫电视剧）；电影/剧集/动漫的二级 tab 接入官网 catalog-categories.js 的 37 个真实目录分类（TMDB discover 参数完全对齐，多国家用 | 分隔）；榜单改为官网 category-tabs 的夸克/TMDB趋势/B站/奈飞四类（去「榜」字，夸克补「短剧」频道）；采集源补齐 md 魔都 / fy 官方源共 8 个；适配 trend/netflix 接口自带 TMDB id 直走 tm| 详情。v2.0.5 修复直链 m3u8 点了转圈：jimaoys 系 .m3u8 是「假 master」（单个 BANDWIDTH 变体指向带动态 session 的相对路径子列表），部分播放器卡在解析变体阶段转圈。服务端新增 expandMasterM3u8()：GET master 展开一层，直接返回绝对 session 子 m3u8 URL（内容为绝对 ts），播放器一步到位。实测 play 返回 ?session= 绝对直链。v2.0.4 修复 MPV 等外部播放器 "unrecognized file format"：平台播放页（如 svip.qlplayer.cyou/?url=…）是 HTML，MPV 当媒体打开必然失败。新增跨源直链兜底 findDirectFallback()：嗅探失败后按剧名搜 jl/mj/360zy 等源，取其 jlm3u8 线路的 .m3u8 直链 parse:0 返回，实测凡人修仙传 mgtv 播放页成功返回 jimaoys92.com 的 m3u8。v2.0.3 修复集数列表出现 "jlm3u8"：站点 jl 源有 jlm3u8/jlplayer 两个线路分组，旧版把它们合并成一条线路并把 group 名拼进每集名（"jlm3u8 第N集"）。改为按 group 拆成多条 vod_play_source，线路名体现在线路名/vod_play_from，分集名统一「第N集」不再带线路前缀。实测 jl 源拆成 jlm3u8(25集直链)/jlplayer(25集) 两条线路，jlm3u8 首集 parse:0 直链可播。v2.0.2：分集名纯数字补「第N集」、playId 精简、嗅探 Referer 按域名生成。v2.0.1 修复视频加载失败：平台播放页/解析页原先只返回 parse=1，改为先用 OmniBox.sniffVideo 嗅探真实媒体地址，命中即 parse:0 直链返回。主链路走站点自带采集站代理 /api/proxy.php，支持多源搜索、详情分集与在线播放解析；TMDB 元数据（榜单/发现）作为补充。盘搜与 PanCheck 环境变量与 影视/网盘/盘搜.js 完全统一（PANSOU_*/PANCHECK_*）。
+// @version 2.3.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/影视库/洛雪.js
 
 /**
@@ -297,15 +297,29 @@ function connectViaSocks5(proxy, host, port, timeout) {
  * HTTP
  * ========================================================================== */
 
-function nodeRequest(urlStr, options = {}, headers = {}) {
+function nodeRequest(urlStr, options = {}, headers = {}, redirectCount = 0) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(urlStr); } catch (e) { return reject(e); }
     const isHttps = u.protocol === "https:";
     const proxy = parseProxyUrl(PROXY_URL);
     const timeout = options.timeout || REQUEST_TIMEOUT;
+    const maxRedirect = options.maxRedirect || 0;
 
     const handle = (res) => {
+      // 跟随 3xx 跳转：部分采集站 m3u8（如 jimaoys96 smart.m3u8）返回 302
+      // 指向真实 CDN（ky32e.com 等），宿主端播放器拿裸 302 地址往往不会跟随
+      // →「视频加载不出来」。脚本侧跟到最终地址再交给播放器（仅在显式开启时）。
+      const code = Number(res.statusCode || 0);
+      const loc = res.headers && (res.headers.location || res.headers.Location);
+      if (code >= 300 && code < 400 && loc && redirectCount < maxRedirect) {
+        res.resume();
+        let next;
+        try { next = new URL(loc, u.href).href; } catch (_) { return reject(new Error("bad redirect")); }
+        nodeRequest(next, Object.assign({}, options, { maxRedirect }), headers, redirectCount + 1)
+          .then(resolve, reject);
+        return;
+      }
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({
@@ -821,6 +835,17 @@ async function fetchSiteConfig() {
 }
 
 async function proxySearch(keyword, page = 1) {
+  // 防御双重编码：宿主某些入口传入的关键词已被 encodeURIComponent 过一次
+  // （日志出现 wd=%25E9...，即 %E9 的 % 又被编成 %25），proxyUrl 再编一次
+  // → 站点收到双重编码串 → 搜索 0 条。检测到 %XX 序列先解码一次归一化。
+  let kw = String(keyword == null ? "" : keyword);
+  if (/%[0-9A-Fa-f]{2}/.test(kw)) {
+    try {
+      const decoded = decodeURIComponent(kw);
+      if (decoded && decoded !== kw) kw = decoded;
+    } catch (_) { /* 含裸 % 不是合法编码，保留原样 */ }
+  }
+  keyword = kw;
   const key = buildCacheKey("search", `${keyword}|${page}`);
   const cached = await getCachedJson(key);
   if (cached && Array.isArray(cached.results)) {
@@ -1785,13 +1810,17 @@ function mediaHeader(url, baseHeader = {}) {
 async function fetchMasterText(url, headers = {}) {
   const reqHeaders = { "User-Agent": UA, ...headers };
   try {
-    const res = await nodeRequest(url, { timeout: 15000 }, reqHeaders);
-    if (res && res.statusCode === 200 && res.body) return res.body;
+    const res = await nodeRequest(url, { timeout: 15000, maxRedirect: 5 }, reqHeaders);
+    if (res && res.statusCode === 200 && res.body) {
+      return { body: res.body, finalUrl: res.finalUrl || url };
+    }
   } catch (_) { /* 回退宿主通道 */ }
   if (typeof OmniBox.request === "function") {
     try {
       const res = await OmniBox.request(url, { method: "GET", headers: reqHeaders });
-      if (res && res.statusCode === 200 && res.body) return res.body;
+      if (res && res.statusCode === 200 && res.body) {
+        return { body: res.body, finalUrl: res.finalUrl || url };
+      }
     } catch (_) { /* 两通道都失败 */ }
   }
   return null;
@@ -1819,8 +1848,8 @@ async function expandMasterM3u8(masterUrl, headers = {}) {
     for (let depth = 0; depth < 4; depth++) {
       if (seen.has(current)) break;
       seen.add(current);
-      const text = await fetchMasterText(current, headers);
-      if (text == null) {
+      const fetched = await fetchMasterText(current, headers);
+      if (fetched == null) {
         // 脚本侧读不到内容（宿主沙箱网络与本地不同）——此时无法判断是不是假 master。
         // 实测 2026-11：jimaoys 系 smart.m3u8 已改为「裸地址直接返回可播媒体列表」
         // （#EXTINF + 绝对 ts，mpv/ffmpeg/curl 全部 200，不再需要 session），
@@ -1834,8 +1863,11 @@ async function expandMasterM3u8(masterUrl, headers = {}) {
         logInfo(`play m3u8 脚本侧读取失败，返回原地址交播放器自行请求 ${current.slice(0, 90)}`);
         return current;
       }
+      const text = fetched.body || "";
       const trimmed = text.trim();
-      if (!/#EXT-X-STREAM-INF/i.test(trimmed)) return current; // 已是媒体列表，展开到位
+      // 已是媒体列表，展开到位。优先返回跟随 3xx 后的真实地址（finalUrl）：
+      // 实测 jimaoys96 smart.m3u8 会 302 → ky32e.com，播放器拿 302 裸地址不会跟随 → 加载失败。
+      if (!trimmed || !/#EXT-X-STREAM-INF/i.test(trimmed)) return fetched.finalUrl || current;
       isFakeMaster = true;
       const lines = trimmed.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const child = lines.find((line) => !line.startsWith("#") && /^https?:\/\//i.test(line));
@@ -1844,7 +1876,10 @@ async function expandMasterM3u8(masterUrl, headers = {}) {
         logInfo(`play 假 master 无子列表，放弃 ${masterUrl.slice(0, 90)}`);
         return null;
       }
-      const next = new URL(childRel, current).toString();
+      // 用跟随 3xx 后的 finalUrl 作 base：master 若 302 到新域名，子列表相对路径
+      // 必须基于新域名拼，否则拼到 302 前旧域名上 → 404。
+      const base = fetched.finalUrl || current;
+      const next = new URL(childRel, base).toString();
       if (next === current || seen.has(next)) {
         logInfo(`play 假 master 展开成环/超限，放弃 ${masterUrl.slice(0, 90)}`);
         return null;
@@ -1924,9 +1959,15 @@ async function sniffCompatible(meta, header) {
       try { referer = `${new URL(page).origin}/`; } catch (_) { /* 保留默认 */ }
       const sniffed = await OmniBox.sniffVideo(page, { ...header, Referer: referer });
       const url = sniffed && (sniffed.url || sniffed.mediaUrl);
-      if (url && /^https?:\/\//i.test(String(url)) && !/\.mpd(\?|$)/i.test(String(url))) {
+      const urlStr = url ? String(url) : "";
+      // 只接受明确的媒体后缀（m3u8/mp4，可带 query）。实测宿主 sniff 在 B站常返回
+      // upos-sz-mirrorcosov.bilivideo.com/upgcxcode/... 这种无媒体后缀的裸 DASH 分片流，
+      // 只有单个分片/单路，交给播放器要么只播几秒要么直接加载失败，不能当兼容备选。
+      // .mpd 也要排除（与官方 4K 线路重复，失去降级意义）。
+      if (!/^https?:\/\//i.test(urlStr) || !/\.(m3u8|mp4)(\?|$)/i.test(urlStr)) continue;
+      {
         // 兼容备选同样可能是「假 master」（jimaoys94 之类），展开到媒体列表再交给播放器
-        let finalUrl = String(url);
+        let finalUrl = urlStr;
         if (/\.m3u8(\?|$)/i.test(finalUrl)) {
           finalUrl = await expandMasterM3u8(finalUrl, sniffed.header || {});
           if (!finalUrl) continue; // 假 master 展开失败，跳过该候选，绝不把裸 master 交给播放器
