@@ -1,7 +1,7 @@
 // @name 洛雪
 // @author OmniBox
-// @description 站点：tv.lxyy.club（洛雪）。v2.3.1 修复宿主端「视频加载不出来」三处：①nodeRequest/fetchMasterText 跟随 3xx（实测 jimaoys96 smart.m3u8 302→ky32e.com，播放器拿裸 302 地址不跟随→失败），展开媒体列表时返回跟随后的 finalUrl，假 master 子列表也基于 finalUrl 拼相对路径；②sniffCompatible 增加媒体后缀白名单（只收 .m3u8/.mp4），排除宿主 sniff 常返回的 bilibili upos 无后缀裸 DASH 分片流（只播几秒/加载失败）；③proxySearch 加双重编码防御（日志 wd=%25E9... 二次编码→搜 0 条）。v2.3.0 修复 B站榜单「视频加载不出来 / 4K 不能播放」：B站 4K/蓝光线路由官方解析只出 format=dash（.mpd 清单，4KCache 目录下没有 HLS 变体，实测 /index.m3u8、/master.m3u8 全 404），v2.2.3 起虽保留 DASH 在首位、靠 snoop 补兼容备选，但宿主 TVBox/UZ/CatVod/MPV 绝大多数不支持 DASH 清单、且只取 urls[0]，嗅探在多数端又恒返回空（日志「play 嗅探无结果」）→ 只剩 .mpd 单条，直接「视频加载不出来」。改为 HLS 优先：命中 dash 时先找同剧其它官方线路（789/麒麟）的 .m3u8；实测凡人修仙传/凸变英雄X/罗小黑战记 等剧的 789、麒麟 对 B站 也返回 native（付费墙）→ 再降级到跨源直链兜底 findDirectFallback（按剧名搜 jl/mj 等给 m3u8 的源，实测稳定命中 jimaoys92.com），HLS 结果 unshift 排到 urls[0]，DASH 留作次选给支持 DASH 的端。同时新增 isOneShotMediaUrl()：img.ruyijx.com 的 m3u8 是**一次性** token（同一 URL 第 1 次 200/231 个 #EXTINF、第 2 次直接 404），脚本侧凡是 expandMasterM3u8 预检/展开都会把它读废，直链分支与跨源兜底一律跳过展开、原样透传给播放器消费那唯一一次。另给 fetchJson 加 5xx/网络错误重试一次：采集站 proxy.php 单次搜索实测 13~14 秒，网关常 502，之前一次失败就让榜单 detail 线路归零。v2.2.9 删除付费死链线路「臻享」(official_muh2g0rz)：实测该线路在所有平台都 302 跳 402 Payment required / DEPLOYMENT_DISABLED（付费墙），从未可播，之前虽在 parseOfficial 里按域名过滤，但详情页仍会生成「臻享·qq/臻享·bilibili…」等点了没反应的死线路。从默认 OFFICIAL_ROUTES 移除，详情页不再生成；URL 域名过滤保留作双保险，用户可用 LXYY_OFFICIAL_ROUTES 自行加回。v2.2.8 修复 jlm3u8/jlplayer 主链路播不了：实测 2026-11 jimaoys 系 smart.m3u8 站点行为已变——不带 session 的裸地址现在直接返回可播媒体列表（#EXTINF + 绝对 ts，mpv/ffmpeg/curl 全部 200，不再需要动态 session）。而 v2.2.6 的「假 master 读不到就 return null」在宿主沙箱读不到时把地址整个丢弃、一路降级到 parse=1，非 ok影视端必挂。改为：读到真·假 master 且半展开中断才返 null；从未读到内容（脚本侧网络失败）时把原 URL 交播放器自行请求，保留播放机会。同时 parseOfficial 过滤臻享(edge.tvapp.eu.org 302→402 付费墙)/蝉窨(json-manifest.php 502)死链。v2.2.7 修复爱奇艺(qiyi)线路只能靠 svip.qlplayer.cyou 嗅探、嗅探失败就播不了：实测爱奇艺经官网解析接口蓝光(muh2fkp2)/789(mwieue15)都能拿到可播 hls 直链(200)，只是 qiyi 不在 OFFICIAL_GROUPS 导致 detail 不生成官方线路、play 点原始线路时跳过官方解析。把 qiyi 加入官方线路并用平台→路线白名单只放行实测可播的蓝光/789（洛雪4K noauth、臻享付费墙、麒麟502、蝉窨403 全部排除）。v2.2.6 修复 jimaoys94.com smart.m3u8 再次 403：宿主沙箱里原生 https（nodeRequest）访问 jimaoys94 失败时 expandMasterM3u8 会 return 原始裸 master（不带 session）→ 播放器请求必 403。改为双通道（nodeRequest → OmniBox.request）取 m3u8 文本；且假 master 只要展开失败就返回 null，绝不把不带 session 的裸 master 交给播放器——直链分支转嗅探兜底、嗅探/跨源分支跳过该候选或回退 parse=1。v2.2.5 修复芒果 TV 直链 403 Forbidden：titan.mgtv.com 等 *.mgtv.com 的 m3u8/ts 签名(pm=)已含设备指纹(mac_id/uid/version)，播放器额外带 Referer/Origin 会被判盗链→403（裸请求/只带 UA 均 200）。新增 mediaHeader() 按直链域名剔除 Referer/Origin，所有返回媒体直链的路径（直链/官方解析/嗅探/跨源兜底/sniffCompatible）统一套用。v2.2.4 修复 jimaoys94.com smart.m3u8 在 MPV 上 403 Forbidden：该 m3u8 是「假 master」，请求的 session 由脚本服务器现场签发、有时效，把不带 session 的 master 原样交给播放器 → 403。expandMasterM3u8() 改为深度展开（最多 4 层、seen 防环），一路跟到含 #EXTINF 的媒体列表；并且嗅探成功/跨源兜底/sniffCompatible 三条返回路径统一在返回 .m3u8 前先展开，杜绝任何未展开的 master 落到播放器。v2.2.3 修复 B站 4K DASH(.mpd) 在不支持 DASH 的宿主上「视频加载失败」：命中 format=dash 时保留 4K DASH 在第一位（支持 DASH 的端照常播 4K），同时嗅探一条 hls/mp4 兼容直链作为第二备选（宿主首个失败可降级）；嗅探不到就只返回 4K 单条，不做跨源重操作。v2.2.2 修复官方解析在宿主上「无授权：请从本站影片播放页打开」：playback_grant 是绑会话的，而宿主 detail 与 play 是两次独立进程、不共享内存，play 新建会话后拿旧会话的 grant 必然被拒（本地单进程 vm 测试反而是通的，容易误判）。改为会话落宿主缓存让两次调用共享（20 分钟续期），并在授权缺失时自动换新会话重新换 grant 重试一次。v2.2.0 新增官方解析线路（洛雪4K/蓝光/臻享/789/麒麟）：官网的 4K/HDR 画质不在采集站里，而是把平台播放页交给站点解析接口换直链。接入完整四段链路 POST /api/playback-session.php 取 csrf+cookie → 带 X-CSRF-Token+Cookie 请求 detail 拿 episodes[].playback_grant → GET /json-player.php?route=&url=&source=&grant= 取 data-authorization → POST /api/json-parse.php 拿 {format,url}；官方线路在详情页排最前，play 时优先走解析、命中即 parse=0 直链（hls 与 dash/.mpd 都支持），失败再回落嗅探与跨源兜底。只对 qq/bilibili/rrmj/hmdj/mgtv 生成官方线路（优酷/爱奇艺实测洛雪4K 返回 noauth），native 格式实测是付费墙直接跳过。可用 LXYY_OFFICIAL_ENABLED/LXYY_OFFICIAL_ROUTES/LXYY_OFFICIAL_GROUPS 调整。v2.1.0 对齐官网真实菜单分类：主分类改为官网侧边栏影视浏览项「电影/剧集/动漫」（官网叫剧集不叫电视剧）；电影/剧集/动漫的二级 tab 接入官网 catalog-categories.js 的 37 个真实目录分类（TMDB discover 参数完全对齐，多国家用 | 分隔）；榜单改为官网 category-tabs 的夸克/TMDB趋势/B站/奈飞四类（去「榜」字，夸克补「短剧」频道）；采集源补齐 md 魔都 / fy 官方源共 8 个；适配 trend/netflix 接口自带 TMDB id 直走 tm| 详情。v2.0.5 修复直链 m3u8 点了转圈：jimaoys 系 .m3u8 是「假 master」（单个 BANDWIDTH 变体指向带动态 session 的相对路径子列表），部分播放器卡在解析变体阶段转圈。服务端新增 expandMasterM3u8()：GET master 展开一层，直接返回绝对 session 子 m3u8 URL（内容为绝对 ts），播放器一步到位。实测 play 返回 ?session= 绝对直链。v2.0.4 修复 MPV 等外部播放器 "unrecognized file format"：平台播放页（如 svip.qlplayer.cyou/?url=…）是 HTML，MPV 当媒体打开必然失败。新增跨源直链兜底 findDirectFallback()：嗅探失败后按剧名搜 jl/mj/360zy 等源，取其 jlm3u8 线路的 .m3u8 直链 parse:0 返回，实测凡人修仙传 mgtv 播放页成功返回 jimaoys92.com 的 m3u8。v2.0.3 修复集数列表出现 "jlm3u8"：站点 jl 源有 jlm3u8/jlplayer 两个线路分组，旧版把它们合并成一条线路并把 group 名拼进每集名（"jlm3u8 第N集"）。改为按 group 拆成多条 vod_play_source，线路名体现在线路名/vod_play_from，分集名统一「第N集」不再带线路前缀。实测 jl 源拆成 jlm3u8(25集直链)/jlplayer(25集) 两条线路，jlm3u8 首集 parse:0 直链可播。v2.0.2：分集名纯数字补「第N集」、playId 精简、嗅探 Referer 按域名生成。v2.0.1 修复视频加载失败：平台播放页/解析页原先只返回 parse=1，改为先用 OmniBox.sniffVideo 嗅探真实媒体地址，命中即 parse:0 直链返回。主链路走站点自带采集站代理 /api/proxy.php，支持多源搜索、详情分集与在线播放解析；TMDB 元数据（榜单/发现）作为补充。盘搜与 PanCheck 环境变量与 影视/网盘/盘搜.js 完全统一（PANSOU_*/PANCHECK_*）。
-// @version 2.3.1
+// @description 站点：tv.lxyy.club（洛雪）。v2.3.2 修复死链仍「加载不出来」：部分 jimaoys 直链 302 跳到已死 CDN（ky32e.com DNS ENODATA），v2.3.1 的 302 跟随救不了跳到死域名的 URL，「读不到就返回原地址」把死链交播放器必挂。expandMasterM3u8 改返回 {url,verified} 区分「已验证可播」与「读不到只能赌」；直链未验证时先走 findDirectFallback 跨源兜底（排除本条死链），兜底命中排 urls[0]、原地址放次位；findDirectFallback 加候选验证（展开到媒体列表才算命中）+ 跳过预告/花絮/片花/片段/抢先看。v2.3.1 修复宿主端「视频加载不出来」三处：①nodeRequest/fetchMasterText 跟随 3xx（实测 jimaoys96 smart.m3u8 302→ky32e.com，播放器拿裸 302 地址不跟随→失败），展开媒体列表时返回跟随后的 finalUrl，假 master 子列表也基于 finalUrl 拼相对路径；②sniffCompatible 增加媒体后缀白名单（只收 .m3u8/.mp4），排除宿主 sniff 常返回的 bilibili upos 无后缀裸 DASH 分片流（只播几秒/加载失败）；③proxySearch 加双重编码防御（日志 wd=%25E9... 二次编码→搜 0 条）。v2.3.0 修复 B站榜单「视频加载不出来 / 4K 不能播放」：B站 4K/蓝光线路由官方解析只出 format=dash（.mpd 清单，4KCache 目录下没有 HLS 变体，实测 /index.m3u8、/master.m3u8 全 404），v2.2.3 起虽保留 DASH 在首位、靠 snoop 补兼容备选，但宿主 TVBox/UZ/CatVod/MPV 绝大多数不支持 DASH 清单、且只取 urls[0]，嗅探在多数端又恒返回空（日志「play 嗅探无结果」）→ 只剩 .mpd 单条，直接「视频加载不出来」。改为 HLS 优先：命中 dash 时先找同剧其它官方线路（789/麒麟）的 .m3u8；实测凡人修仙传/凸变英雄X/罗小黑战记 等剧的 789、麒麟 对 B站 也返回 native（付费墙）→ 再降级到跨源直链兜底 findDirectFallback（按剧名搜 jl/mj 等给 m3u8 的源，实测稳定命中 jimaoys92.com），HLS 结果 unshift 排到 urls[0]，DASH 留作次选给支持 DASH 的端。同时新增 isOneShotMediaUrl()：img.ruyijx.com 的 m3u8 是**一次性** token（同一 URL 第 1 次 200/231 个 #EXTINF、第 2 次直接 404），脚本侧凡是 expandMasterM3u8 预检/展开都会把它读废，直链分支与跨源兜底一律跳过展开、原样透传给播放器消费那唯一一次。另给 fetchJson 加 5xx/网络错误重试一次：采集站 proxy.php 单次搜索实测 13~14 秒，网关常 502，之前一次失败就让榜单 detail 线路归零。v2.2.9 删除付费死链线路「臻享」(official_muh2g0rz)：实测该线路在所有平台都 302 跳 402 Payment required / DEPLOYMENT_DISABLED（付费墙），从未可播，之前虽在 parseOfficial 里按域名过滤，但详情页仍会生成「臻享·qq/臻享·bilibili…」等点了没反应的死线路。从默认 OFFICIAL_ROUTES 移除，详情页不再生成；URL 域名过滤保留作双保险，用户可用 LXYY_OFFICIAL_ROUTES 自行加回。v2.2.8 修复 jlm3u8/jlplayer 主链路播不了：实测 2026-11 jimaoys 系 smart.m3u8 站点行为已变——不带 session 的裸地址现在直接返回可播媒体列表（#EXTINF + 绝对 ts，mpv/ffmpeg/curl 全部 200，不再需要动态 session）。而 v2.2.6 的「假 master 读不到就 return null」在宿主沙箱读不到时把地址整个丢弃、一路降级到 parse=1，非 ok影视端必挂。改为：读到真·假 master 且半展开中断才返 null；从未读到内容（脚本侧网络失败）时把原 URL 交播放器自行请求，保留播放机会。同时 parseOfficial 过滤臻享(edge.tvapp.eu.org 302→402 付费墙)/蝉窨(json-manifest.php 502)死链。v2.2.7 修复爱奇艺(qiyi)线路只能靠 svip.qlplayer.cyou 嗅探、嗅探失败就播不了：实测爱奇艺经官网解析接口蓝光(muh2fkp2)/789(mwieue15)都能拿到可播 hls 直链(200)，只是 qiyi 不在 OFFICIAL_GROUPS 导致 detail 不生成官方线路、play 点原始线路时跳过官方解析。把 qiyi 加入官方线路并用平台→路线白名单只放行实测可播的蓝光/789（洛雪4K noauth、臻享付费墙、麒麟502、蝉窨403 全部排除）。v2.2.6 修复 jimaoys94.com smart.m3u8 再次 403：宿主沙箱里原生 https（nodeRequest）访问 jimaoys94 失败时 expandMasterM3u8 会 return 原始裸 master（不带 session）→ 播放器请求必 403。改为双通道（nodeRequest → OmniBox.request）取 m3u8 文本；且假 master 只要展开失败就返回 null，绝不把不带 session 的裸 master 交给播放器——直链分支转嗅探兜底、嗅探/跨源分支跳过该候选或回退 parse=1。v2.2.5 修复芒果 TV 直链 403 Forbidden：titan.mgtv.com 等 *.mgtv.com 的 m3u8/ts 签名(pm=)已含设备指纹(mac_id/uid/version)，播放器额外带 Referer/Origin 会被判盗链→403（裸请求/只带 UA 均 200）。新增 mediaHeader() 按直链域名剔除 Referer/Origin，所有返回媒体直链的路径（直链/官方解析/嗅探/跨源兜底/sniffCompatible）统一套用。v2.2.4 修复 jimaoys94.com smart.m3u8 在 MPV 上 403 Forbidden：该 m3u8 是「假 master」，请求的 session 由脚本服务器现场签发、有时效，把不带 session 的 master 原样交给播放器 → 403。expandMasterM3u8() 改为深度展开（最多 4 层、seen 防环），一路跟到含 #EXTINF 的媒体列表；并且嗅探成功/跨源兜底/sniffCompatible 三条返回路径统一在返回 .m3u8 前先展开，杜绝任何未展开的 master 落到播放器。v2.2.3 修复 B站 4K DASH(.mpd) 在不支持 DASH 的宿主上「视频加载失败」：命中 format=dash 时保留 4K DASH 在第一位（支持 DASH 的端照常播 4K），同时嗅探一条 hls/mp4 兼容直链作为第二备选（宿主首个失败可降级）；嗅探不到就只返回 4K 单条，不做跨源重操作。v2.2.2 修复官方解析在宿主上「无授权：请从本站影片播放页打开」：playback_grant 是绑会话的，而宿主 detail 与 play 是两次独立进程、不共享内存，play 新建会话后拿旧会话的 grant 必然被拒（本地单进程 vm 测试反而是通的，容易误判）。改为会话落宿主缓存让两次调用共享（20 分钟续期），并在授权缺失时自动换新会话重新换 grant 重试一次。v2.2.0 新增官方解析线路（洛雪4K/蓝光/臻享/789/麒麟）：官网的 4K/HDR 画质不在采集站里，而是把平台播放页交给站点解析接口换直链。接入完整四段链路 POST /api/playback-session.php 取 csrf+cookie → 带 X-CSRF-Token+Cookie 请求 detail 拿 episodes[].playback_grant → GET /json-player.php?route=&url=&source=&grant= 取 data-authorization → POST /api/json-parse.php 拿 {format,url}；官方线路在详情页排最前，play 时优先走解析、命中即 parse=0 直链（hls 与 dash/.mpd 都支持），失败再回落嗅探与跨源兜底。只对 qq/bilibili/rrmj/hmdj/mgtv 生成官方线路（优酷/爱奇艺实测洛雪4K 返回 noauth），native 格式实测是付费墙直接跳过。可用 LXYY_OFFICIAL_ENABLED/LXYY_OFFICIAL_ROUTES/LXYY_OFFICIAL_GROUPS 调整。v2.1.0 对齐官网真实菜单分类：主分类改为官网侧边栏影视浏览项「电影/剧集/动漫」（官网叫剧集不叫电视剧）；电影/剧集/动漫的二级 tab 接入官网 catalog-categories.js 的 37 个真实目录分类（TMDB discover 参数完全对齐，多国家用 | 分隔）；榜单改为官网 category-tabs 的夸克/TMDB趋势/B站/奈飞四类（去「榜」字，夸克补「短剧」频道）；采集源补齐 md 魔都 / fy 官方源共 8 个；适配 trend/netflix 接口自带 TMDB id 直走 tm| 详情。v2.0.5 修复直链 m3u8 点了转圈：jimaoys 系 .m3u8 是「假 master」（单个 BANDWIDTH 变体指向带动态 session 的相对路径子列表），部分播放器卡在解析变体阶段转圈。服务端新增 expandMasterM3u8()：GET master 展开一层，直接返回绝对 session 子 m3u8 URL（内容为绝对 ts），播放器一步到位。实测 play 返回 ?session= 绝对直链。v2.0.4 修复 MPV 等外部播放器 "unrecognized file format"：平台播放页（如 svip.qlplayer.cyou/?url=…）是 HTML，MPV 当媒体打开必然失败。新增跨源直链兜底 findDirectFallback()：嗅探失败后按剧名搜 jl/mj/360zy 等源，取其 jlm3u8 线路的 .m3u8 直链 parse:0 返回，实测凡人修仙传 mgtv 播放页成功返回 jimaoys92.com 的 m3u8。v2.0.3 修复集数列表出现 "jlm3u8"：站点 jl 源有 jlm3u8/jlplayer 两个线路分组，旧版把它们合并成一条线路并把 group 名拼进每集名（"jlm3u8 第N集"）。改为按 group 拆成多条 vod_play_source，线路名体现在线路名/vod_play_from，分集名统一「第N集」不再带线路前缀。实测 jl 源拆成 jlm3u8(25集直链)/jlplayer(25集) 两条线路，jlm3u8 首集 parse:0 直链可播。v2.0.2：分集名纯数字补「第N集」、playId 精简、嗅探 Referer 按域名生成。v2.0.1 修复视频加载失败：平台播放页/解析页原先只返回 parse=1，改为先用 OmniBox.sniffVideo 嗅探真实媒体地址，命中即 parse:0 直链返回。主链路走站点自带采集站代理 /api/proxy.php，支持多源搜索、详情分集与在线播放解析；TMDB 元数据（榜单/发现）作为补充。盘搜与 PanCheck 环境变量与 影视/网盘/盘搜.js 完全统一（PANSOU_*/PANCHECK_*）。
+// @version 2.3.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/影视库/洛雪.js
 
 /**
@@ -1860,14 +1860,20 @@ async function expandMasterM3u8(masterUrl, headers = {}) {
           logInfo(`play 假 master 展开中断，放弃 ${current.slice(0, 90)}`);
           return null;
         }
-        logInfo(`play m3u8 脚本侧读取失败，返回原地址交播放器自行请求 ${current.slice(0, 90)}`);
-        return current;
+        logInfo(`play m3u8 脚本侧读取失败，未验证原地址 ${current.slice(0, 90)}`);
+        return { url: current, verified: false };
       }
       const text = fetched.body || "";
       const trimmed = text.trim();
       // 已是媒体列表，展开到位。优先返回跟随 3xx 后的真实地址（finalUrl）：
       // 实测 jimaoys96 smart.m3u8 会 302 → ky32e.com，播放器拿 302 裸地址不会跟随 → 加载失败。
-      if (!trimmed || !/#EXT-X-STREAM-INF/i.test(trimmed)) return fetched.finalUrl || current;
+      // v2.3.2 区分「已验证可播」与「读不到只能赌」两种返回：
+      //   {url,verified:true}  = 脚本侧读到含 #EXTINF 的媒体列表，确认可播；
+      //   {url,verified:false} = 脚本侧读不到内容（宿主沙箱限制或 302→死域名），
+      //                          url 是原地址，播不播得看播放器能不能自取成功。
+      if (!trimmed || !/#EXT-X-STREAM-INF/i.test(trimmed)) {
+        return { url: fetched.finalUrl || current, verified: /#EXTINF/i.test(trimmed) };
+      }
       isFakeMaster = true;
       const lines = trimmed.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const child = lines.find((line) => !line.startsWith("#") && /^https?:\/\//i.test(line));
@@ -1895,7 +1901,7 @@ async function expandMasterM3u8(masterUrl, headers = {}) {
     logInfo(`play master 展开失败: ${error && error.message ? error.message : error}`);
     if (isFakeMaster) return null;
   }
-  return current;
+  return { url: current, verified: false };
 }
 
 function buildPlayerPageUrl(playerApi, playPageUrl) {
@@ -1909,9 +1915,10 @@ function buildPlayerPageUrl(playerApi, playPageUrl) {
 // 嗅探失败兜底：平台播放页（B站/芒果/爱奇艺…）交给 MPV 等外部播放器会报
 // "unrecognized file format"，因为那是 HTML 页不是媒体。改用站点 jl/mj 等源的
 // m3u8 直链：按剧名搜同名资源，优先取 t=json 且分集含 .m3u8 的线路。
-async function findDirectFallback(meta) {
+async function findDirectFallback(meta, excludeUrl) {
   const title = normalizeText(meta && meta.t);
   if (!title) return null;
+  const skip = String(excludeUrl || "");
   try {
     const results = await proxySearch(title, 1);
     // 优先 jl/mj 这类给直链的源；其次任意源里 detail 含 m3u8 的
@@ -1921,6 +1928,7 @@ async function findDirectFallback(meta) {
       const bi = preferred.indexOf(String(b.source || ""));
       return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
     }).slice(0, 4);
+    let unverified = null;
     for (const c of candidates) {
       try {
         const d = await proxyDetail(c.id, c.source);
@@ -1929,13 +1937,34 @@ async function findDirectFallback(meta) {
         for (const src of sources) {
           for (const ep of src.episodes) {
             const u = decodePlayId(ep.playId);
-            if (u && isDirectMedia(u.u)) {
-              logInfo(`play 跨源直链兜底命中 ${c.source}/${c.id} 线路=${src.name} 集=${ep.name}`);
-              return { url: u.u, header: mediaHeader(u.u, { "User-Agent": UA, Referer: `${HOST}/` }), flag: src.name || c.source };
+            if (!u || !isDirectMedia(u.u)) continue;
+            // 跳过已知失效的那条 URL（本次兜底就是它触发的）
+            if (skip && u.u === skip) continue;
+            // 跳过预告/花絮/片段类（饥饿游戏实测匹配到「预告片」，播了不是正片）
+            const label = `${src.name || ""}${ep.name || ""}`;
+            if (/预告|花絮|片花|片段|抢先看/.test(label)) continue;
+            // 验证候选 URL 可播（跟随 3xx 到真实地址 + 拿到媒体列表才算命中）。
+            // 一次性 URL（ruyijx 系）不能预检——读一次就废，只能透传。
+            if (/\.m3u8(\?|$)/i.test(u.u) && !isOneShotMediaUrl(u.u)) {
+              const ex = await expandMasterM3u8(u.u, { "User-Agent": UA, Referer: `${HOST}/` });
+              if (ex && ex.verified) {
+                logInfo(`play 跨源直链兜底命中（已验证）${c.source}/${c.id} 线路=${src.name} 集=${ep.name}`);
+                return { url: ex.url, header: mediaHeader(ex.url, { "User-Agent": UA, Referer: `${HOST}/` }), flag: src.name || c.source };
+              }
+              // 读不到内容：留作最后候选（万一宿主沙箱限制而播放器能自取）
+              if (!unverified) unverified = { url: u.u, header: mediaHeader(u.u, { "User-Agent": UA, Referer: `${HOST}/` }), flag: src.name || c.source };
+              continue;
             }
+            // 一次性 URL / 非 m3u8 直链：不预检，直接透传
+            logInfo(`play 跨源直链兜底命中（不预检）${c.source}/${c.id} 线路=${src.name} 集=${ep.name}`);
+            return { url: u.u, header: mediaHeader(u.u, { "User-Agent": UA, Referer: `${HOST}/` }), flag: src.name || c.source };
           }
         }
       } catch (_) { /* 单源失败继续下一个 */ }
+    }
+    if (unverified) {
+      logInfo(`play 跨源直链兜底命中（未验证，播放器自行请求）${unverified.flag}`);
+      return unverified;
     }
   } catch (error) {
     logInfo(`play 跨源直链兜底失败: ${error && error.message ? error.message : error}`);
@@ -1969,8 +1998,9 @@ async function sniffCompatible(meta, header) {
         // 兼容备选同样可能是「假 master」（jimaoys94 之类），展开到媒体列表再交给播放器
         let finalUrl = urlStr;
         if (/\.m3u8(\?|$)/i.test(finalUrl)) {
-          finalUrl = await expandMasterM3u8(finalUrl, sniffed.header || {});
-          if (!finalUrl) continue; // 假 master 展开失败，跳过该候选，绝不把裸 master 交给播放器
+          const ex = await expandMasterM3u8(finalUrl, sniffed.header || {});
+          if (!ex) continue; // 假 master 展开失败，跳过该候选，绝不把裸 master 交给播放器
+          finalUrl = ex.url;
         }
         return { url: finalUrl, header: mediaHeader(finalUrl, sniffed.header || {}) };
       }
@@ -2032,8 +2062,21 @@ async function play(params, context) {
         directUrl = meta.u;
         if (/\.m3u8(\?|$)/i.test(meta.u) && !isOneShotMediaUrl(meta.u)) {
           const expanded = await expandMasterM3u8(meta.u, header);
-          if (expanded) directUrl = expanded;
-          else {
+          if (expanded && expanded.verified) directUrl = expanded.url;
+          else if (expanded && !expanded.verified) {
+            // 脚本侧读不到内容：可能是宿主沙箱限制（播放器能自取），
+            // 也可能是 302 跳到死域名（ky32e 等 CDN 已下线）。先找同剧跨源直链兜底，
+            // 兜底命中就排第一位（宿主只取 urls[0]），原地址放次位给播放器试一次。
+            const fb = await findDirectFallback(meta, meta.u);
+            const list = [];
+            if (fb && fb.url) {
+              list.push({ name: `${fb.flag || "直链"}(兜底)`, url: fb.url });
+              logInfo(`play 直链未验证，改用跨源兜底 ${fb.url.slice(0, 70)}`);
+            }
+            list.push({ name: "直链", url: expanded.url });
+            logInfo(`play 直链未验证${fb ? "，兜底已排首位" : "，兜底无果，交播放器自行请求"} ${expanded.url.slice(0, 70)}`);
+            return { urls: list, flag: meta.g || "洛雪", parse: 0, header: mediaHeader(list[0].url, header) };
+          } else {
             // 假 master 且展开失败：directUrl 留空，绝把裸 master 交给播放器（必 403），
             // 落到下面的解析页嗅探 / 跨源兜底。
             directUrl = "";
@@ -2087,7 +2130,7 @@ async function play(params, context) {
               let fallbackUrl = direct.url;
               if (/\.m3u8(\?|$)/i.test(fallbackUrl) && !isOneShotMediaUrl(fallbackUrl)) {
                 const expanded = await expandMasterM3u8(fallbackUrl, direct.header || {});
-                if (expanded) fallbackUrl = expanded;
+                if (expanded) fallbackUrl = expanded.url;
               }
               if (fallbackUrl !== official.url) {
                 resultUrls.unshift({ name: `${direct.flag || "直链"}(HLS)`, url: fallbackUrl });
@@ -2128,11 +2171,12 @@ async function play(params, context) {
               // 否则播放器请求不带 session 的 master → 403 Forbidden。
               let finalUrl = String(sniffUrl);
               if (/\.m3u8(\?|$)/i.test(finalUrl)) {
-                finalUrl = await expandMasterM3u8(finalUrl, sniffed.header || {});
-                if (!finalUrl) {
+                const ex = await expandMasterM3u8(finalUrl, sniffed.header || {});
+                if (!ex) {
                   logInfo(`play 嗅探结果是假 master 且展开失败，跳过该候选`);
                   continue; // 绝不把裸 master 交给播放器
                 }
+                finalUrl = ex.url;
               }
               return {
                 urls: [{ name: meta.g || "解析播放", url: finalUrl }],
@@ -2156,7 +2200,7 @@ async function play(params, context) {
         let directUrl = direct.url;
         if (/\.m3u8(\?|$)/i.test(directUrl) && !isOneShotMediaUrl(directUrl)) {
           const expanded = await expandMasterM3u8(directUrl, direct.header || {});
-          if (expanded) directUrl = expanded;
+          if (expanded) directUrl = expanded.url;
           else {
             logInfo(`play 跨源直链是假 master 且展开失败，放弃该兜底 ${directUrl.slice(0, 70)}`);
             directUrl = "";
