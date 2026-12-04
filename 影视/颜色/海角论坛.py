@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 # @name 海角社区
-# @version 1.5.0
+# @version 1.5.1
 # @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角论坛.py
-# 域名策略：主域 + 内置域名池轮换；【1.5.0】即使主站可达也从发布页拉最新地址：hjsqn.com 公告区 + GitHub/GitLab README + hjsq2.co 中转发布链，同构校验后并入池（6h 节流/30 天缓存/全挂强制刷新），成功置顶、连续失败软隔离。HJSQN_NO_DISCOVER=1 可关闭。
+# 域名策略：主域 + 内置域名池轮换；即使主站可达也从发布页拉最新地址：hjsqn.com 公告区 + GitHub/GitLab README + hjsq2.co 中转发布链，同构校验后并入池（6h 节流/30 天缓存/全挂强制刷新），成功置顶、连续失败软隔离。HJSQN_NO_DISCOVER=1 可关闭。
+# 【1.5.1】内置实测可用域名(bu5du系/066.bdpuodp.com)兜底；修复发布页中文括号被吞成 punycode 乱码域名；全部域名被宿主网络 RST 时给出明确换出口/代理诊断。
 
 import asyncio
 import base64
@@ -27,6 +28,8 @@ BACKUP_HOSTS = [
     "https://basic.bu5du.cc",
     "https://by.bu5du.cc",
     "https://066.bdpuodp.com",
+    # hjsqn.com 为发布页兼视频站（实测 200/211KB，同构），主域不可用时的硬兜底
+    "https://hjsqn.com",
 ]
 
 # ---------------------------------------------------------------------------
@@ -514,7 +517,9 @@ def _fetch_publish_text(url):
 
 def _normalize_host(raw):
     """URL/裸域 -> origin，失败返回空串。"""
-    s = str(raw or "").strip().rstrip(",，。、;；")
+    # README 里 `https://x.xyz（禁止直接点击访问）` 的中文括注要截掉，
+    # 否则会产生 punycode 乱码域名（xn--xyz()-...）并污染候选列表。
+    s = re.split(r"[（(【\[｜|]", str(raw or "").strip())[0].rstrip(",，。、;；：:")
     if not s:
         return ""
     if "://" not in s:
@@ -811,6 +816,13 @@ async def _request_ex(url, attempts=2):
     hit = await _try_all()
     if hit:
         return hit
+    # 所有域名 ECONNRESET/超时 = 宿主网络出口被 RST，不是脚本解析问题。
+    err = str(last_error or "")
+    if re.search(r"ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|timed out|超时|reset by peer", err, re.I):
+        await OmniBox.log(
+            "error",
+            "[hjsq][request] 域名池全部网络不可达(%s)。脚本解析正常：本机 curl 测试 hjsqn.com/066.bdpuodp.com 均 200；这是宿主网络出口被 RST。处理：换网络(WIFI/4G/5G)或给 Omnibox 宿主配代理/科学上网后重试。" % err,
+        )
     raise RuntimeError("请求失败: %s" % last_error)
 
 

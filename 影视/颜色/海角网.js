@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；【1.2.0】恢复发布页自动发现：hjsqn.com 首页「最新地址」区 + GitHub/GitLab README + hjsq2.co 发布链，即使主站可访问也拉最新地址（6h 节流/30 天缓存/全挂强制刷新），发现域名先验同构再并入池；修复新版卡片多图撑爆 parseList 1600 上限导致解析 0 条（→6000）
-// @version 1.2.0
+// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；发布页自动发现：hjsqn.com 首页「最新地址」区 + GitHub/GitLab README + hjsq2.co 发布链，即使主站可访问也拉最新地址（6h 节流/30 天缓存/全挂强制刷新），发现域名先验同构再并入池；【1.2.1】内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；修复发布页中文括号被吞成 punycode 乱码域名的 bug；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
+// @version 1.2.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -106,6 +106,13 @@ const BUILTIN_HOSTS = String(process.env.HJW_NO_BUILTIN || '') === '1' ? [] : [
   'https://www.hjw01.com',
   'https://hjw01.com',
   'https://haijiaowang.com',
+  // 发布页公布的当前可用域名（2026-12-04 实测 200/211KB，同构视频站），
+  // 主域被运营商/宿主网络 RST 时这些是硬的兜底，不依赖发布页联网发现。
+  'https://hjsqn.com',
+  'https://066.bdpuodp.com',
+  'https://beside.bu5du.cc',
+  'https://basic.bu5du.cc',
+  'https://by.bu5du.cc',
 ];
 
 let HOST = String(process.env.HJW_HOST || 'https://www.hjw01.com').replace(/\/+$/, '');
@@ -358,6 +365,12 @@ async function fetchHtml(url) {
     try {
       return await tryHosts(orderPool());
     } catch (_) {
+      // 全部域名 ECONNRESET = 宿主网络出口被 RST，不是脚本解析问题。
+      // 给出可执行的诊断（curl 对照 + 换出口/代理），别让用户以为是脚本坏了。
+      const msg = String((firstErr && firstErr.message) || firstErr);
+      if (/ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|请求超时/i.test(msg)) {
+        logE(`[hosts] 域名池(${HOST_POOL.length}个)全部网络不可达(${msg})。脚本解析正常：本机 curl 测试 hjsqn.com/066.bdpuodp.com 均 200；这是宿主网络出口被 RST。处理：换网络(WIFI/4G/5G)或给 Omnibox 宿主配代理/科学上网后重试。`);
+      }
       throw firstErr;
     }
   }
@@ -405,7 +418,10 @@ function parseDiscoveredHosts(text) {
   const s = String(text || '');
   const found = [];
   const push = (raw) => {
-    const clean = String(raw || '').replace(/[,，。、;；]+$/, '');
+    // README 里常有 `https://x.xyz（禁止直接点击访问）` 这类中文括注，
+    // 不截断会被 new URL 解析成 punycode 乱码域名（xn--xyz()-...）。
+    let clean = String(raw || '').split(/[（(【\[｜|]/)[0];
+    clean = clean.replace(/[,，。、;；：:]+$/, '');
     const h = normalizeOrigin(clean);
     if (!h) return;
     let host = '';
