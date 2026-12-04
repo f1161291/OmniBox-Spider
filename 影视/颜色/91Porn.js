@@ -1,14 +1,15 @@
 /**
  * @name 91porn
- * @version 1.5.7
- * @description 91porn.com 采集源（OmniBox Spider，多基址容灾：主站 + 91p618 镜像；列表封面/标题反混淆真值回填）
+ * @version 1.5.8
+ * @description 91porn.com 采集源（OmniBox Spider，多基址容灾：主站 + 91p618 镜像；列表封面/标题反混淆真值回填；play 识别 7 天内新视频的登录限制并给出明确提示）
 
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91Porn.js
 
 let OmniBox;
+// 本地调试兜底：日志只写 stderr（stdout 留给 runner 的 JSON 结果），与 omnibox_sdk 双写语义一致。
 try { OmniBox = require('omnibox_sdk'); }
-catch (_) { OmniBox = { log(l, m) { console.log(`[${l}] ${m}`); }, getCache() { return null; }, setCache() { return Promise.resolve(); }, deleteCache() { return Promise.resolve(); } }; }
+catch (_) { OmniBox = { log(l, m) { try { process.stderr.write(`[${l}] ${m}\n`); } catch (_) {} }, getCache() { return null; }, setCache() { return Promise.resolve(); }, deleteCache() { return Promise.resolve(); } }; }
 let runner;
 try { runner = require('spider_runner'); }
 catch (_) { runner = { run() {} }; }
@@ -646,6 +647,17 @@ function buildSniffPageUrl(host, viewkey) {
   return `${host}/view_video.php?viewkey=${encodeURIComponent(viewkey)}&c=uyklk&viewtype=&category=`;
 }
 
+// 91porn 新视频（7 天内）对游客隐藏播放器：页面中没有任何 <video>/strencode2/<source>，
+// 播放位置被「最新视频仅限登录用户观看…游客可以观看 7 天前的视频」提示取代。
+// 这种情况解出 0 条直链是站点策略，不是解析器失效，单独识别并给出可操作日志。
+function detectLoginOnly(html) {
+  if (/最新视频仅限登录用户观看|游客可以观看\s*7\s*天前/.test(String(html || ''))) return true;
+  // 兜底：有正常详情页结构（视频信息/时长）却完全没有播放器信号，也按受限处理。
+  const hasPage = /videodetails|useraction/.test(String(html || ''));
+  const hasPlayer = /<video|strencode2|<source|player\.src|poster=/i.test(String(html || ''));
+  return hasPage && !hasPlayer;
+}
+
 // 取播放页并解出 strencode2 里的真实 mp4；签名短时效，失败时带 cache-buster 重取一次。
 async function resolveRealMp4(viewkey) {
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -657,6 +669,9 @@ async function resolveRealMp4(viewkey) {
       const urls = extractRealMp4List(res.body || '');
       logI(`[play][resolve] 第${attempt}次 命中 ${res.host} 解出 ${urls.length} 条真实直链`);
       if (urls.length) return { urls, res };
+      if (detectLoginOnly(res.body || '') && !COOKIE && !NINETYONE_PROXY_BASE) {
+        logE(`[play][resolve] ${viewkey} 为 7 天内新视频，游客态被站点限制（未配置 NINETYONE_COOKIE / NINETYONE_PROXY_BASE）。配好登录 Cookie 或视频代理后可解出直链。`);
+      }
     } catch (e) {
       logE(`[play][resolve] 第${attempt}次取页失败: ${e.message}`);
     }
