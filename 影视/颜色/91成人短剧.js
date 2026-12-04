@@ -1,7 +1,7 @@
 // @name 91成人短剧
 // @author 宝宝巴士
-// @description 91crdj · 成人短剧/漫剧/真人剧/视频，原 ForwardWidget 源 bbbs.js 适配 OmniBox；1.3.0 修正播放源为 POST /api/videos/{id}/episodes/{n}/playback 取 streams.main 正片 m3u8，并修正 @downloadURL
-// @version 1.3.0
+// @description 91crdj · 成人短剧/漫剧/真人剧/视频，原 ForwardWidget 源 bbbs.js 适配 OmniBox；1.3.0 修正播放源为 POST /api/videos/{id}/episodes/{n}/playback 取 streams.main 正片 m3u8，并修正 @downloadURL；1.3.1 主域 91crdjai.com 被 SNI 阻断（ECONNRESET）时多域名自动轮换兜底（内置 91crdjai.com/crdj.net/91crdj.com，健康度记忆+逐域重试）
+// @version 1.3.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91成人短剧.js
 
 /**
@@ -57,8 +57,45 @@ runner.run(module.exports);
 
 // ==================== 站点配置 ====================
 
-/** 源站地址（可被环境变量 CRDJ_HOST 覆盖，用于域名失效时切换备用域） */
-const HOST = String(process.env.CRDJ_HOST || "https://91crdjai.com").replace(/\/+$/, "");
+/**
+ * 源站地址（可被环境变量 CRDJ_HOST 覆盖）。
+ * 【1.3.1】主域在部分宿主节点会被 SNI/网络层 RST（read ECONNRESET），
+ * 但备用域 crdj.net / 91crdj.com 同构可用。这里把 HOST 改成可切换变量，
+ * fetchHtml 会按健康度逐个域名尝试，成功后把 HOST 全局切到可用域，
+ * 这样 absUrl / headers / postPlayback 全部自动跟着用可用域。
+ */
+let HOST = String(process.env.CRDJ_HOST || "https://91crdjai.com").replace(/\/+$/, "");
+
+/** 内置域名池：主域优先，其后为已实测同构可用的备用域 */
+const HOST_POOL = Array.from(new Set([
+  HOST,
+  "https://crdj.net",
+  "https://91crdj.com",
+  "https://www.91crdjai.com",
+].filter(Boolean)));
+
+/** 域名健康度：fail 越多排越后；成功清零 */
+const hostHealth = Object.create(null);
+function hostOrder() {
+  return HOST_POOL.slice().sort((a, b) => {
+    const ha = hostHealth[a] || {};
+    const hb = hostHealth[b] || {};
+    return (ha.fail || 0) - (hb.fail || 0);
+  });
+}
+function markHost(host, ok) {
+  const x = hostHealth[host] || (hostHealth[host] = { fail: 0, okAt: 0 });
+  if (ok) { x.fail = 0; x.okAt = Date.now(); }
+  else { x.fail = (x.fail || 0) + 1; }
+}
+/** 把任意 URL 的 host 换成候选域（保留 path/query） */
+function swapHost(url, newHost) {
+  try {
+    const u = new URL(String(url));
+    const h = new URL(String(newHost));
+    return h.origin + u.pathname + u.search + u.hash;
+  } catch (_) { return url; }
+}
 
 /** 封面图解密反代前缀（91 图床返回密文，直链不可用；设空关闭） */
 const IMG_PROXY =
@@ -253,24 +290,28 @@ function bodyToText(body) {
  */
 async function fetchHtml(url, referer) {
   var lastError = "";
-  for (var attempt = 1; attempt <= 2; attempt++) {
-    var current = url;
+  // 【1.3.1】先按健康度逐个域名试：主域被 RST 时自动切备用域
+  for (const host of hostOrder()) {
+    var current = swapHost(url, host);
+    var ref = referer ? swapHost(referer, host) : host + "/";
     var hops = 0;
-    var redirected = false;
     while (hops < 6) {
       hops++;
       try {
         var res = await OmniBox.request(current, {
           method: "GET",
-          headers: headers(referer || HOST + "/"),
+          headers: headers(ref),
         });
         var status = Number(res && res.statusCode) || 0;
         var body = bodyToText(res && res.body);
 
         if (status >= 200 && status < 300 && body) {
-          if (redirected) {
-            await log("info", `[请求] 跳转后命中 ${current}`);
+          // 成功：全局切到这个可用域，后续 absUrl/headers/playback 都跟着用
+          if (HOST !== host) {
+            await log("info", `[请求] 主域不可用，已切换到 ${host}`);
+            HOST = host;
           }
+          markHost(host, true);
           return body;
         }
         // 端上不跟随跳转：手动跟进 Location（301/302/307/308）
@@ -278,7 +319,6 @@ async function fetchHtml(url, referer) {
           var loc = headerValue(res && res.headers, "location");
           if (loc) {
             current = absUrl(loc);
-            redirected = true;
             continue;
           }
           lastError = "HTTP " + status + "（缺少 Location）len=" + body.length;
@@ -291,11 +331,10 @@ async function fetchHtml(url, referer) {
         break;
       }
     }
-    if (redirected) {
-      await log("warn", `[请求] 跳转链未取到内容 url=${url} → ${current} 原因=${lastError}`);
-    }
+    markHost(host, false);
+    await log("warn", `[请求] 域名 ${host} 失败 url=${current} 原因=${lastError}，尝试下一个`);
   }
-  await log("warn", `[请求] 失败 url=${url} 原因=${lastError}`);
+  await log("warn", `[请求] 所有域名均失败 url=${url} 最后原因=${lastError}`);
   return "";
 }
 
