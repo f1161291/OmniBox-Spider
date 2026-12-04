@@ -1,7 +1,7 @@
 // @name 每日大赛
 // @author 宝宝巴士
-// @description 每日大赛（mrds66.com）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；只用主域+内置域名池轮换，不再从发布页拉取域名
-// @version 1.0.3
+// @description 每日大赛（mrds）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；【1.0.4】旧域 mrds66.com/mrds.com 被 SNI 阻断，域名池更新为发布页给出的 6 条官方可达线路；主域+内置池轮换，不再从发布页拉取域名
+// @version 1.0.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/每日大赛.js
 /**
  * ============================================================================
@@ -99,9 +99,20 @@ function logE(m) { try { Promise.resolve(OmniBox.log('error', `${PREFIX} ${m}`))
 const UA = process.env.MRDS_UA
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const COOKIE = String(process.env.MRDS_COOKIE || '').trim();
-const PRIMARY = (process.env.MRDS_HOST || 'https://www.mrds66.com').replace(/\/+$/, '');
+// 【1.0.4】旧主域 www.mrds66.com / mrds.com 在当前网络被 SNI 阻断（TCP 连上 CloudFront 后 TLS ClientHello 即 RST），
+// 发布页 ukcyeyqpp.cc 可达，给出当前 6 条官方线路（lmxbpwjh.cc / nhnjuplk.cc，均 Mirages 同构站）。
+// 改用可达线路做默认主域与内置池；旧域保留在池尾做兼容（万一解封）。
+const PRIMARY = (process.env.MRDS_HOST || 'https://anyone.lmxbpwjh.cc').replace(/\/+$/, '');
 /* ---------------- 域名池（只用主域 + 内置池，不再从发布页拉取） ---------------- */
 const BUILTIN_HOSTS = String(process.env.MRDS_NO_BUILTIN || '') === '1' ? [] : [
+  // 当前官方线路（发布页 ukcyeyqpp.cc 2026-12-04 实测可达）
+  'https://anyone.lmxbpwjh.cc',
+  'https://car.lmxbpwjh.cc',
+  'https://brain.lmxbpwjh.cc',
+  'https://auto.nhnjuplk.cc',
+  'https://arm.nhnjuplk.cc',
+  'https://against.nhnjuplk.cc',
+  // 旧域保留兜底（当前 SNI 阻断，解封后可自动恢复）
   'https://www.mrds66.com',
   'https://mrds.com',
 ];
