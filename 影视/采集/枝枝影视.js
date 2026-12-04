@@ -1,6 +1,6 @@
 // @name 枝枝影视
-// @description 页面解析：https://www.zzoc.cc，支持CF处理、首页、筛选分类、搜索、详情、多线路播放和嗅探兜底；【1.1.3】修复首页加载不出来：裸域 zzoc.cc 会 301 跳 www，脚本把 301 提示页当正文导致解析 0 条——默认 HOST 改 www + requestText 跟随 3xx；依赖 axios
-// @version 1.1.3
+// @description 页面解析：https://www.zzoc.cc，支持CF处理、首页、筛选分类、搜索、详情、多线路播放和嗅探兜底；【1.1.3】修复首页加载不出来（裸域301跳www，默认HOST改www+requestText跟3xx）；【1.1.4】修复首页封面不显示（onerror里第二个src导致贪婪正则取到load.gif占位图）；依赖 axios
+// @version 1.1.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/枝枝影视.js
 
 const OmniBox = require("omnibox_sdk");
@@ -443,9 +443,18 @@ function parseCards(html) {
     if (!name) name = cleanText((block.match(/<div[^>]*class=["']title["'][^>]*>([\s\S]*?)<\/div>/i) || [])[1] || "");
     if (!name) continue;
 
-    let pic = String((block.match(/<img\b[^>]*src=["']([^"']+)["']/i) || [])[1] || "");
-    if (/load\.gif/i.test(pic)) {
-      pic = String((block.match(/<!--\s*<img\b[^>]*src=["']([^"']+)["']/i) || [])[1] || pic);
+    // 【1.1.4】首页封面不显示：img 的 onerror="this.src='.../load.gif'" 内含第二个 src，
+    // 贪婪正则 /<img[^>]*src=/ 会误命中它而取到占位图 load.gif（详情页走 og:image 不受影响）。
+    // 先摘掉 onerror 再逐属性取真实 src / data-original / data-src。
+    let pic = "";
+    const imgTagMatch = block.match(/<img\b[^>]*>/i);
+    if (imgTagMatch) {
+      const imgTag = String(imgTagMatch[0]).replace(/\bonerror\s*=\s*(["'])[\s\S]*?\1/gi, "");
+      pic = getAttribute(imgTag, "src") || getAttribute(imgTag, "data-original") || getAttribute(imgTag, "data-src") || "";
+    }
+    if (!pic || /load\.gif/i.test(pic)) {
+      const lazyPic = String((block.match(/<!--\s*<img\b[^>]*?\b(?:src|data-original|data-src)=["']([^"']+)["']/i) || [])[1] || "");
+      if (lazyPic && !/load\.gif/i.test(lazyPic)) pic = lazyPic;
     }
     const remarkMatch = block.match(/<div[^>]*class=["'][^"']*tag[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)
       || block.match(/<div[^>]*class=["']score["'][^>]*>([\s\S]*?)<\/div>/i);
