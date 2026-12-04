@@ -1,7 +1,7 @@
 // @name TAOLUSM
 // @author 宝宝巴士
-// @description taolusm.com（套路调教视频）：只用主域 + 内置域名池轮换，不再从发布页拉取新域名；修复主域名不可达时请求挂死（加硬超时 + 失败日志不再静默）；首页/分类/搜索/详情/播放；列表 module-poster-item 取封面；详情 const source 取 preview_mp4，免费或有权限时补 /v/{id}/manifest 完整 m3u8
-// @version 1.1.2
+// @description taolusm.com（套路调教视频）：只用主域 + 内置域名池轮换，不再从发布页拉取新域名；修复主域名不可达时请求挂死（加硬超时 + 失败日志不再静默）；【1.2.0】适配详情页双 CDN 线路（cloudfront 线路1 / bunny 线路2）：bunny 需带 video_cdn_preference=bunny Cookie 重取详情拿签名直链，避免只锁 CloudFront 单线被墙导致加载不出来；首页/分类/搜索/详情/播放；列表 module-poster-item 取封面；详情 const source 取 preview_mp4，免费或有权限时补 /v/{id}/manifest 完整 m3u8
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/TAOLUSM.js
 /**
  * ============================================================================
@@ -706,6 +706,26 @@ function parseSource(html) {
   }
   return /^https?:\/\//i.test(s) ? s : "";
 }
+/**
+ * 详情页 CDN 线路按钮：<button data-cdn="cloudfront|bunny">线路1/线路2</button>
+ * 非默认线路需带 video_cdn_preference=<code> Cookie 重取详情才拿到对应签名 source。
+ * 无按钮时回退到默认两条（cloudfront + bunny）。
+ */
+function parseCdnLines(html) {
+  const lines = [];
+  const re = /<button\b[^>]*\bdata-cdn="([^"]+)"[^>]*>([\s\S]{0,80}?)<\/button>/gi;
+  let m;
+  while ((m = re.exec(String(html || ""))) !== null) {
+    const code = clean(m[1]).toLowerCase();
+    const name = clean(m[2]) || `线路${lines.length + 1}`;
+    if (code && !lines.some((l) => l.code === code)) lines.push({ code, name });
+  }
+  return lines.length ? lines : [
+    { code: "cloudfront", name: "线路1" },
+    { code: "bunny", name: "线路2" },
+  ];
+}
+
 function parseCover(html) {
   const s = String(html || "");
   const og = /<meta[^>]*property="og:image"[^>]*content="([^"]+)"/i.exec(s);
@@ -775,12 +795,41 @@ async function fetchDetail(videoId) {
   let pic = parseCover(html);
   if (pic) pic = await resolveCover(pic, HOST);
   const content = parseDesc(html);
-  const preview = parseSource(html);
   const { hasAccess, manifest } = await probeManifest(id);
 
-  const episodes = [];
-  if (manifest) episodes.push({ name: "完整版", playId: manifest });
-  if (preview) episodes.push({ name: manifest ? "预览" : "预览片", playId: preview });
+  // 站点用 <button data-cdn> 提供 cloudfront / bunny 两条线路：
+  // 非默认线路要带 video_cdn_preference=<code> Cookie 重取详情，才返回对应的签名 source。
+  // 只取默认页会把用户锁在 CloudFront 单线（常被墙），因此按线路分别取源。
+  const lines = parseCdnLines(html);
+  const lineResults = await mapLimit(lines, 3, async (line) => {
+    if (/cloudfront/i.test(line.code)) return { line, source: parseSource(html) };
+    try {
+      const lineHtml = await fetchHtml(`${HOST}/v/${id}`, DETAIL_TTL, {
+        cookie: `video_cdn_preference=${line.code}`,
+      });
+      return { line, source: parseSource(lineHtml) };
+    } catch (e) {
+      logI(`[detail] 线路 ${line.code} 取源失败: ${e?.message || e}`);
+      return { line, source: "" };
+    }
+  });
+
+  const sources = [];
+  for (const item of lineResults) {
+    if (!item || !item.source) continue;
+    const episodes = [];
+    if (manifest) episodes.push({ name: "完整版", playId: manifest });
+    episodes.push({ name: manifest ? `${item.line.name}预览` : item.line.name, playId: item.source });
+    sources.push({ name: item.line.name, episodes });
+  }
+  // 兜底：线路全失败时至少用默认页 source，不让详情空白
+  if (!sources.length) {
+    const preview = parseSource(html);
+    if (preview) {
+      sources.push({ name: "线路1", episodes: [{ name: "预览片", playId: preview }] });
+    }
+  }
+  logI(`[detail] 线路: ${sources.map((s) => `${s.name}(${s.episodes.length}集)`).join(", ")}`);
 
   const vod = {
     vod_id: id,
@@ -788,13 +837,13 @@ async function fetchDetail(videoId) {
     vod_pic: pic,
     vod_content: content,
     vod_remarks: manifest ? "完整版" : "预览",
-    vod_play_sources: episodes.length ? [{ name: "套路调教", episodes }] : [],
+    vod_play_sources: sources,
     vod_url: `${HOST}/v/${id}`,
     _hasAccess: hasAccess,
   };
-  if (episodes.length) {
-    vod.vod_play_from = "套路调教";
-    vod.vod_play_url = episodes.map((e) => `${e.name}$${e.playId}`).join("#");
+  if (sources.length) {
+    vod.vod_play_from = sources.map((s) => s.name).join("$$$");
+    vod.vod_play_url = sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join("#")).join("$$$");
   }
   await setCachedText(cacheKey, JSON.stringify(vod), DETAIL_TTL);
   return vod;
