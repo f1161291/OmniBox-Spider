@@ -1,6 +1,6 @@
 // @name 枝枝影视
-// @description 页面解析：https://zzoc.cc，支持CF处理、首页、筛选分类、搜索、详情、多线路播放和嗅探兜底；依赖 axios
-// @version 1.1.2
+// @description 页面解析：https://www.zzoc.cc，支持CF处理、首页、筛选分类、搜索、详情、多线路播放和嗅探兜底；【1.1.3】修复首页加载不出来：裸域 zzoc.cc 会 301 跳 www，脚本把 301 提示页当正文导致解析 0 条——默认 HOST 改 www + requestText 跟随 3xx；依赖 axios
+// @version 1.1.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/枝枝影视.js
 
 const OmniBox = require("omnibox_sdk");
@@ -23,7 +23,8 @@ let ZHIZHI_BROWSER_UA = text(process.env.ZHIZHI_BROWSER_UA || "");
 const { promisify } = require("util");
 const execFileAsync = promisify(require("child_process").execFile);
 
-const HOST = String(process.env.ZHIZHI_HOST || "https://zzoc.cc").replace(/\/+$/, "");
+// 裸域 zzoc.cc 会 301 跳 www.zzoc.cc，默认直接用 www，避免把 301 提示页当正文
+const HOST = String(process.env.ZHIZHI_HOST || "https://www.zzoc.cc").replace(/\/+$/, "");
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 const HEADERS = {
   "User-Agent": UA,
@@ -312,7 +313,7 @@ function isBlockedHtml(body = "") {
     || (lower.includes("captcha") && !lower.includes('name="cf-turnstile-response"'));
 }
 
-async function requestText(url, options = {}) {
+async function requestText(url, options = {}, redirectCount = 0) {
   const referer = options.referer || options.headers?.Referer || `${HOST}/`;
   const cookie = await getCachedCfCookie();
   const headers = {
@@ -328,6 +329,18 @@ async function requestText(url, options = {}) {
     body: options.body,
   });
   const statusCode = Number(response?.statusCode || 200);
+  // 裸域 301 跳 www：宿主 request 未必跟随，须显式处理，否则把 301 提示页当正文解析出 0 条
+  if ([301, 302, 303, 307, 308].includes(statusCode) && redirectCount < 5) {
+    const rawLocation = response?.headers?.location || response?.headers?.Location
+      || (response?.data?.headers?.location) || "";
+    if (rawLocation) {
+      const nextUrl = absUrl(String(rawLocation), url);
+      if (nextUrl && nextUrl !== url) {
+        await OmniBox.log("info", `[枝枝影视][request] ${statusCode} 跟随重定向 -> ${nextUrl}`);
+        return requestText(nextUrl, { ...options, referer: url }, redirectCount + 1);
+      }
+    }
+  }
   const body = getBodyText(response);
   if (statusCode >= 200 && statusCode < 400 && body && !isBlockedHtml(body)) return body;
   if (!ZHIZHI_CF_AUTO) throw new Error(`HTTP ${statusCode || "unknown"} @ ${url}`);
