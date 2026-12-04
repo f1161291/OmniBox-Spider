@@ -1,7 +1,7 @@
 // @name 每日大赛
 // @author 宝宝巴士
-// @description 每日大赛（mrds）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；【1.0.4】旧域 mrds66.com/mrds.com 被 SNI 阻断，域名池更新为发布页给出的 6 条官方可达线路；主域+内置池轮换，不再从发布页拉取域名
-// @version 1.0.4
+// @description 每日大赛（mrds）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；【1.0.5】恢复发布页 ukcyeyqpp.cc / GitLab README 自动发现最新域名：首次与全挂时拉取 data-base 线路并跟随中转，缓存 30 天，动态置顶可用线路，内置池兜底
+// @version 1.0.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/每日大赛.js
 /**
  * ============================================================================
@@ -43,15 +43,23 @@
  *     （CBC + Pkcs7）。与 51吃瓜.js 共用同一图床，密钥相同。
  *   标题：<h1>标题</h1>
  *
- * 【域名轮换（不再从发布页拉取）】
- *   只使用主域 MRDS_HOST（默认 https://www.mrds66.com）+ 内置/自定义备用域名池轮换；
- *   不再请求发布页 ukcyeyqpp.cc / GitLab README，也不做定时刷新或全挂时联网拉新域名。
- *   保留软隔离（连续失败降权、403 冷却）、成功置顶与持久化：成功域提到池首，
- *   连续失败达阈值的域移出轮换池（至少保留主域），时间戳与池写入 SDK 缓存。
+ * 【域名自动发现 + 轮换（1.0.5 恢复）】
+ *   首次启动或全部域名不可达时，从两个权威源拉取最新线路：
+ *     1) 发布页 https://ukcyeyqpp.cc/ —— <a data-line data-group data-base="https://...">
+ *        给出当前 6 条官方线路（data-group=primary/backup，实测 2026-12-04 为
+ *        be/account/big.lmxbpwjh.cc + article/apple/amount.nhnjuplk.cc）。
+ *        ⚠️ 线路会动态更换（前一周还是 anyone/car/brain），故必须自动拉取，不能硬编码。
+ *     2) GitLab README https://gitlab.com/mrds/mrds/-/raw/main/README.md（发布页挂时兜底）
+ *        —— 给出中转域名（mrds104.com / mrdst8.com / mrdsu4.com / d6pz8.hlidwjvm.cc），
+ *        中转域名多返回 300B JS 跳转页，需提取 href 跟随到最终同构站。
+ *   发现结果写入 SDK 缓存 mrds:hosts:v1（TTL 30 天），下次启动先读缓存，避免每次联网。
+ *   MRDS_HOST 主域 + MRDS_MIRRORS 自定义 + 发现线路 + 内置池 合并轮换；
+ *   成功域置顶、连续失败降权、403 冷却，全部不可达时强制重新发现一次再重试。
  *
  * 【环境变量】
- *   MRDS_HOST            主站地址，默认 https://www.mrds66.com
+ *   MRDS_HOST            主站地址，默认 https://anyone.lmxbpwjh.cc
  *   MRDS_MIRRORS         追加备用域名（逗号分隔）
+ *   MRDS_NO_DISCOVER     设为 1 关闭发布页自动发现（只用内置池）
  *   MRDS_COOKIE          站点 cookie
  *   MRDS_UA              自定义 User-Agent
  * ============================================================================
@@ -116,11 +124,11 @@ const BUILTIN_HOSTS = String(process.env.MRDS_NO_BUILTIN || '') === '1' ? [] : [
   'https://www.mrds66.com',
   'https://mrds.com',
 ];
+const normHost = (u) => (/^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : `https://${String(u || '').trim()}`).replace(/\/+$/, '');
 const HOSTS = (() => {
   const extra = String(process.env.MRDS_MIRRORS || '')
     .split(',').map((s) => s.trim()).filter(Boolean);
-  const norm = (u) => (/^https?:\/\//i.test(u) ? u : `https://${u}`).replace(/\/+$/, '');
-  return Array.from(new Set([PRIMARY, ...extra.map(norm), ...BUILTIN_HOSTS.map(norm)]));
+  return Array.from(new Set([PRIMARY, ...extra.map(normHost), ...BUILTIN_HOSTS.map(normHost)]));
 })();
 let PREFERRED = 0;
 const hostHealth = Object.create(null);
@@ -228,13 +236,133 @@ async function httpGet(url, options = {}) {
   return nodeRequest(url, options);
 }
 
-/* ---------------- 域名池初始化（不再从发布页拉取） ---------------- */
+/* ---------------- 域名自动发现（发布页 / GitLab README） ---------------- */
+const DISCOVER_DISABLED = String(process.env.MRDS_NO_DISCOVER || '') === '1';
+const HOSTS_CACHE_KEY = 'mrds:hosts:v1';
+const HOSTS_CACHE_TTL = 30 * 24 * 3600; // 30 天
+const PUBLISH_PAGE = 'https://ukcyeyqpp.cc/';
+const GITLAB_README = 'https://gitlab.com/mrds/mrds/-/raw/main/README.md';
 let hostsCacheRestored = false;
-/** 只用主域+内置池：仅确保一次初始化，不做任何发布页刷新/网络发现。 */
+let hostsDiscoverAt = 0;
+const DISCOVER_INTERVAL = 6 * 3600 * 1000; // 距上次发现 6 小时内不重复联网
+
+/** 从发布页 HTML 提取 data-base 线路（data-group=primary/backup）. */
+function parsePublishHosts(html) {
+  const found = [];
+  const re = /<a\b[^>]*\bdata-line\b[^>]*>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const tag = m[0];
+    if (/\bdata-group\s*=\s*["']backup["']/i.test(tag) && found.length && !/\bdata-base\s*=\s*["']https:\/\/[^"']+\.(cc|com)\b/i.test(tag)) continue;
+    const dm = /\bdata-base\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (dm && dm[1]) found.push(normHost(dm[1]));
+  }
+  return Array.from(new Set(found));
+}
+
+/** 从 GitLab README 提取中转域名（mrds*.com / *.hlidwjvm.cc 等）. */
+function parseReadmeHosts(readme) {
+  const found = [];
+  const re = /https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/gi;
+  let m;
+  while ((m = re.exec(readme)) !== null) {
+    const h = m[1].toLowerCase();
+    if (/\b(gitlab|github|telegram|about|schema|ogp)\b/.test(h)) continue;
+    if (/^(mrds\d*\.com|mrdst\d*\.com|mrdsu\d*\.com|[a-z0-9]+\.hlidwjvm\.cc)$/.test(h)) found.push(`https://${h}`);
+  }
+  return Array.from(new Set(found));
+}
+
+/** 中转域名返回 300B JS 跳转页，提取 href 跟随到最终同构站. */
+function extractJumpTarget(html) {
+  if (!html || html.length > 4000) return '';
+  const m = /<a[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i.exec(html);
+  return m ? m[1] : '';
+}
+
+/** 把新发现的域名并入 HOSTS（去重、置顶），重建 hostHealth 顺序. */
+function mergeDiscoveredHosts(hosts) {
+  let added = 0;
+  for (const h of hosts) {
+    if (!h || !/^https?:\/\//i.test(h) || HOSTS.includes(h)) continue;
+    HOSTS.push(h);
+    added++;
+  }
+  if (added) {
+    try { logI(`[hosts] 发现 ${added} 条新线路并并入域名池: ${hosts.slice(0, 6).join(', ')}`); } catch (_) {}
+  }
+  return added;
+}
+
+/** 联网发现：先发布页，再 GitLab README 兜底；返回并入的新域名数. */
+async function discoverHostsOnline() {
+  let discovered = [];
+  try {
+    const r = await httpGet(PUBLISH_PAGE, { timeout: 12000 });
+    const body = String(r.body || '');
+    if (r.statusCode === 200 && body.length > 500) {
+      discovered = parsePublishHosts(body);
+      try { logI(`[hosts] 发布页发现 ${discovered.length} 条线路`); } catch (_) {}
+    }
+  } catch (e) { try { logI(`[hosts] 发布页拉取失败: ${e.message}`); } catch (_) {} }
+
+  if (!discovered.length) {
+    try {
+      const r = await httpGet(GITLAB_README, { timeout: 12000 });
+      const body = String(r.body || '');
+      if (r.statusCode === 200 && body.length > 100) {
+        discovered = parseReadmeHosts(body);
+        // 中转域名跟随到最终站
+        for (const h of discovered.slice()) {
+          try {
+            const jr = await httpGet(h, { timeout: 12000 });
+            const target = extractJumpTarget(String(jr.body || ''));
+            if (target && /^https?:\/\//i.test(target)) discovered.push(normHost(target));
+          } catch (_) {}
+        }
+        discovered = Array.from(new Set(discovered));
+        try { logI(`[hosts] GitLab README 发现 ${discovered.length} 条线路`); } catch (_) {}
+      }
+    } catch (e) { try { logI(`[hosts] GitLab README 拉取失败: ${e.message}`); } catch (_) {} }
+  }
+  hostsDiscoverAt = Date.now();
+  if (!discovered.length) return 0;
+  const added = mergeDiscoveredHosts(discovered);
+  // 持久化发现结果
+  Promise.resolve(OmniBox.setCache(HOSTS_CACHE_KEY, { at: Date.now(), hosts: discovered }, HOSTS_CACHE_TTL)).catch(() => {});
+  return added;
+}
+
+/**
+ * 确保域名池新鲜：首次先读缓存恢复，缓存过期/为空且距上次发现超过间隔则联网拉取。
+ * force=true 时（全部域名不可达）忽略间隔强制重新发现。
+ */
 async function ensureHostsFresh(force) {
-  if (hostsCacheRestored) return 0;
-  hostsCacheRestored = true;
-  try { logI('[hosts] 使用主域+内置域名池，不再从发布页拉取域名'); } catch (_) {}
+  if (DISCOVER_DISABLED) {
+    if (!hostsCacheRestored) {
+      hostsCacheRestored = true;
+      try { logI('[hosts] MRDS_NO_DISCOVER=1，只用内置域名池'); } catch (_) {}
+    }
+    return 0;
+  }
+  if (!hostsCacheRestored) {
+    hostsCacheRestored = true;
+    try {
+      const cached = await OmniBox.getCache(HOSTS_CACHE_KEY);
+      const list = cached && Array.isArray(cached.hosts) ? cached.hosts : [];
+      if (list.length) {
+        mergeDiscoveredHosts(list);
+        hostsDiscoverAt = Number(cached.at) || Date.now();
+        try { logI(`[hosts] 从缓存恢复 ${list.length} 条发现线路`); } catch (_) {}
+      }
+    } catch (_) {}
+  }
+  if (force || (!hostsDiscoverAt && Date.now() - 0 > DISCOVER_INTERVAL)) {
+    return discoverHostsOnline();
+  }
+  if (Date.now() - hostsDiscoverAt > DISCOVER_INTERVAL) {
+    return discoverHostsOnline();
+  }
   return 0;
 }
 
@@ -242,6 +370,9 @@ async function ensureHostsFresh(force) {
 async function fetchHtml(urlOrPath, options = {}) {
   const isFull = /^https?:\/\//i.test(urlOrPath);
   const path = isFull ? new URL(urlOrPath).pathname + new URL(urlOrPath).search : urlOrPath;
+
+  // 首次拉取前确保域名池新鲜（从缓存恢复或联网发现最新线路）
+  try { await ensureHostsFresh(false); } catch (_) {}
 
   const tryAll = async () => {
     for (const idx of buildHostOrder()) {
@@ -269,11 +400,13 @@ async function fetchHtml(urlOrPath, options = {}) {
   const hit = await tryAll();
   if (hit) return hit;
 
-  // 全部域名不可达：不再从发布页拉取，仅在域名池内再重试一轮
-  logI('所有候选域名首轮不可达，域名池内再重试一轮');
+  // 全部域名不可达：强制重新发现最新线路，再用新池重试
+  logI('所有候选域名首轮不可达，强制从发布页/GitLab 重新发现最新线路');
+  let added = 0;
+  try { added = await ensureHostsFresh(true); } catch (_) {}
   const retry = await tryAll();
   if (retry) return retry;
-  logE('所有候选域名均不可达');
+  if (!added) logE('所有候选域名均不可达，且发布页/GitLab 未发现新线路');
   return { body: '', host: HOSTS[PREFERRED] || PRIMARY, statusCode: 0 };
 }
 
