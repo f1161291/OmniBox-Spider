@@ -1,7 +1,7 @@
 /**
  * @name 91porn
- * @version 1.5.8
- * @description 91porn.com 采集源（OmniBox Spider，多基址容灾：主站 + 91p618 镜像；列表封面/标题反混淆真值回填；play 识别 7 天内新视频的登录限制并给出明确提示）
+ * @version 1.5.9
+ * @description 91porn.com 采集源（OmniBox Spider，多基址容灾：主站 + 91p618 镜像；列表封面/标题反混淆真值回填；play 识别 7 天内新视频的登录/邮箱验证限制并给出明确提示）
 
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91Porn.js
@@ -657,6 +657,11 @@ function detectLoginOnly(html) {
   const hasPlayer = /<video|strencode2|<source|player\.src|poster=/i.test(String(html || ''));
   return hasPage && !hasPlayer;
 }
+// 登录 cookie 里 EMAILVERIFIED=no 时，新视频请求会被 302 到 confirm_email.php?cv=1，
+// httpRequest 跟随重定向后拿到的就是验证提示页，同样没有播放器。
+function detectEmailVerify(html) {
+  return /你需要邮箱验证|confirm_email\.php\?cv|验证发送到/i.test(String(html || ''));
+}
 
 // 取播放页并解出 strencode2 里的真实 mp4；签名短时效，失败时带 cache-buster 重取一次。
 async function resolveRealMp4(viewkey) {
@@ -669,8 +674,10 @@ async function resolveRealMp4(viewkey) {
       const urls = extractRealMp4List(res.body || '');
       logI(`[play][resolve] 第${attempt}次 命中 ${res.host} 解出 ${urls.length} 条真实直链`);
       if (urls.length) return { urls, res };
-      if (detectLoginOnly(res.body || '') && !COOKIE && !NINETYONE_PROXY_BASE) {
-        logE(`[play][resolve] ${viewkey} 为 7 天内新视频，游客态被站点限制（未配置 NINETYONE_COOKIE / NINETYONE_PROXY_BASE）。配好登录 Cookie 或视频代理后可解出直链。`);
+      if (detectEmailVerify(res.body || '')) {
+        logE(`[play][resolve] ${viewkey} 被导向邮箱验证页：当前账号 EMAILVERIFIED=no，需先用注册邮箱完成验证（确认邮件里的链接），新视频才能播放。`);
+      } else if (detectLoginOnly(res.body || '') && !NINETYONE_PROXY_BASE) {
+        logE(`[play][resolve] ${viewkey} 为 7 天内新视频，游客态被站点限制（未配置 NINETYONE_COOKIE / NINETYONE_PROXY_BASE）。配好已验证邮箱的登录 Cookie 或视频代理后可解出直链。`);
       }
     } catch (e) {
       logE(`[play][resolve] 第${attempt}次取页失败: ${e.message}`);
