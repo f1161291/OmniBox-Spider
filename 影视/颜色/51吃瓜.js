@@ -1,7 +1,7 @@
 /**
  * @name 吃瓜
- * @version 1.7.4
- * @description 吃瓜 (51cg1.com)：二级分类（6 分组 26 子分类，与官网 sidebar 一致）+ 首页/分类/搜索/详情/播放；封面 CDN 为 AES-128-CBC 密文，脚本内解密；只用主域，不再走发布页
+ * @version 1.8.0
+ * @description 吃瓜 (51cg1.com)：二级分类（6 分组 26 子分类，与官网 sidebar 一致）+ 首页/分类/搜索/详情/播放；封面 CDN 为 AES-128-CBC 密文，脚本内解密；主域被 SNI 阻断时从序号域名 51cgN.com 自动发现当前动态源站，防失联
 
  *
  * 【环境变量】
@@ -13,18 +13,17 @@
  *  CHIGUA_COVER_DISABLE      设为 1 关闭封面解密（回退原始 URL，仅排障用）
  *
  * 【自动获取最新地址 / 防失联】
- *  CHIGUA_BASE               主域地址，默认 https://51cg1.com（不再走发布页）
- *  CHIGUA_HOSTS_REFRESH      刷新间隔（小时），默认 6；设 0 = 每次请求都刷新
+ *  CHIGUA_BASE               主域地址，默认 https://51cg1.com（2026-12 起被 SNI 阻断，仅作兜底）
+ *  CHIGUA_MIRRORS            额外镜像域名，逗号分隔（序号域名已内置，通常无需手配）
  *  CHIGUA_HOST_FAIL_THRESHOLD 某域名连续失败多少次后移出轮换池，默认 3
  *
- *  机制：
- *   1) 只使用主域 CHIGUA_BASE（默认 51cg1.com），不再请求发布页；
- *      post-card / archives / Mirages 才算同构，广告/统计/停放页一律跳过）；
- *   2) 之后每 CHIGUA_HOSTS_REFRESH 小时自动刷新一次；
- *   3) 全部域名不可达时立即强制刷新（60s 内最多一次），并用新域名重试本次请求；
- *   4) 域名连续失败达阈值时移出轮换池（至少保留主域）；
- *   5) 刷新时间戳与域名池写入 SDK 持久缓存 chigua:hosts:v1（TTL 30 天），
- *      跨进程/重启不丢；新进程先恢复缓存时间戳再判断间隔，不会重复刷新。
+ *  机制（v1.8.0）：
+ *   1) 主域 51cg1.com 2026-12 起被 SNI 阻断（curl exit 35 / ECONNRESET），
+ *      稳定入口是数字序号域名 51cgN.com（3/4/5/7/9/10 实测可用）；
+ *   2) 序号域名会 301 跟随到当前动态源站（如 51cgN.yudlithp.cc），
+ *      requestViaNode 内建 3xx 跟随，因此无需发布页即可自动防失联；
+ *   3) 域名池写入 SDK 持久缓存 chigua:hosts:v1（TTL 30 天），跨进程/重启不丢；
+ *   4) 域名连续失败达阈值时移出轮换池（序号域名始终保留兜底）。
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/51吃瓜.js
 
@@ -71,29 +70,42 @@ const COVER_TIMEOUT = Number(process.env.CHIGUA_COVER_TIMEOUT || 8000);
 const COVER_CONCURRENCY = Number(process.env.CHIGUA_COVER_CONCURRENCY || 6);
 const COVER_DISABLE = process.env.CHIGUA_COVER_DISABLE === '1';
 
-// 初始种子镜像池（包含直连域名与官方实时反代节点）
-// 只用主域（2026-11-22 用户要求：不再走发布页，浪费请求）
+// 初始种子镜像池
+// 2026-12 起主域 51cg1.com 被 SNI 阻断；稳定入口是数字序号域名 51cgN.com，
+// 它们会 301 跟随到当前动态源站（如 51cgN.yudlithp.cc），无需发布页即可防失联。
 const PRIMARY_BASE = String(process.env.CHIGUA_BASE || 'https://51cg1.com').replace(/\/+$/, '');
+// 实测可用序号（2026-12-04）：3/4/5/7/9/10；1/2/6/8 已死，留作兜底不优先。
+const SEQ_MIRRORS = [3, 4, 5, 7, 9, 10].map((n) => `https://51cg${n}.com`);
 const INITIAL_MIRRORS = (() => {
   const custom = (process.env.CHIGUA_MIRRORS || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
-  return Array.from(new Set([PRIMARY_BASE, ...custom]));
+  // 序号域名优先，主域放最后兜底（主域已 SNI 阻断，避免第一轮就撞它）
+  return Array.from(new Set([...SEQ_MIRRORS, ...custom, PRIMARY_BASE]));
 })();
 
 let activeMirrors = [...INITIAL_MIRRORS];
 let currentActiveBase = INITIAL_MIRRORS[0];
 
-/** 只用主域：不再从缓存恢复发布页发现的域名（避免旧死域名拖慢请求） */
+/** 从持久缓存恢复上次的可用域名池（无缓存则用序号域名池） */
 async function restoreHostsCache() {
   if (hostsCacheRestored) return;
   hostsCacheRestored = true;
-  activeMirrors = [PRIMARY_BASE];
-  currentActiveBase = PRIMARY_BASE;
-  await OmniBox.log('info', `[chigua] [hosts] 使用主域 ${PRIMARY_BASE}（不再拉发布页）`);
+  try {
+    const cached = await OmniBox.getCache(HOSTS_CACHE_KEY);
+    const hosts = cached && Array.isArray(cached.hosts) ? cached.hosts.filter((h) => typeof h === 'string' && /^https?:\/\//i.test(h)) : [];
+    if (hosts.length) {
+      // 缓存域名优先，再补齐序号域名兜底（去重）
+      activeMirrors = Array.from(new Set([...hosts, ...INITIAL_MIRRORS]));
+      currentActiveBase = cached.active && activeMirrors.includes(cached.active) ? cached.active : activeMirrors[0];
+      await OmniBox.log('info', `[chigua] [hosts] 从缓存恢复 ${hosts.length} 个域名，当前=${currentActiveBase}`);
+      return;
+    }
+  } catch (_) {}
+  currentActiveBase = INITIAL_MIRRORS[0];
+  await OmniBox.log('info', `[chigua] [hosts] 使用序号域名池 ${activeMirrors.length} 个，首选 ${currentActiveBase}`);
 }
 
-/** 只用主域：仅确保一次初始化，不做任何发布页刷新。 */
+/** 确保域名池初始化一次（无发布页，序号域名自带 301 跟随防失联） */
 async function ensureHostsFresh(force) {
-  // 不再从发布页拉取域名（用户要求只用主域）；仅做一次缓存恢复
   await restoreHostsCache();
   return 0;
 }
@@ -514,6 +526,8 @@ async function resolvePageContent(initialBody) {
  * 带多域名容灾与故障转移的 HTML 抓取
  */
 async function fetchHtmlWithFailover(pathOrUrl) {
+  // 首次调用时恢复域名池（序号域名自带 301 跟随，主域已 SNI 阻断放最后兜底）
+  await ensureHostsFresh(false);
   let relativePath = pathOrUrl;
   if (/^https?:\/\//i.test(pathOrUrl)) {
     try {
