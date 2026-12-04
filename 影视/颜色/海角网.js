@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；只用主域+内置域名池，不再从发布页拉取
-// @version 1.1.6
+// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；【1.2.0】恢复发布页自动发现：hjsqn.com 首页「最新地址」区 + GitHub/GitLab README + hjsq2.co 发布链，即使主站可访问也拉最新地址（6h 节流/30 天缓存/全挂强制刷新），发现域名先验同构再并入池；修复新版卡片多图撑爆 parseList 1600 上限导致解析 0 条（→6000）
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -74,16 +74,32 @@ const PREFIX = '[hjw]';
 function logI(m) { try { Promise.resolve(OmniBox.log('info', `${PREFIX} ${m}`)).catch(() => {}); } catch (_) {} }
 function logE(m) { try { Promise.resolve(OmniBox.log('error', `${PREFIX} ${m}`)).catch(() => {}); } catch (_) {} }
 
-/* ==================== 域名池（只用主域 + 内置域名，不再从发布页拉取） ====================
- * 策略（2026-11-24 用户要求：取消发布页地址，浪费时间）：
- *   1) 只使用主域 HOST（默认 www.hjw01.com）+ 内置域名 BUILTIN_HOSTS + 环境变量 HJW_HOSTS；
- *   2) 不做定时刷新，也不在全部失败时去发布页拉新域名；
- *   3) 全部域名不可达时只在现有池内重试一轮；
- *   4) 成功域置顶持久化、连续失败 2 次软隔离到池尾（永不删空池）。
+/* ==================== 域名池（主域 + 内置 + 发布页自动发现） ====================
+ * 策略（2026-12-04 用户要求：即使主站能访问，也要从发布页拉最新地址）：
+ *   1) 主域 HOST + 内置 BUILTIN_HOSTS + 环境变量 HJW_HOSTS 作为兜底池；
+ *   2) 正常路径每次首拉前 ensureHostsFresh(false)：先读缓存恢复，超 6h 则联网发现；
+ *   3) 发布源：hjsqn.com 首页「最新地址」区 + GitHub/GitLab README + hjsq2.co 发布链；
+ *   4) 发现的域名先验同构（xqbj-list-rows / archives / haijiao_sns）再并入池，防止误并；
+ *   5) 全部域名不可达时 ensureHostsFresh(true) 忽略节流强制重新发现；
+ *   6) 发现结果缓存 30 天；成功域置顶、连续失败 2 次软隔离到池尾（永不删空池）。
+ *   关闭发现：HJW_NO_DISCOVER=1。
  * ==================================================================== */
 const HOSTS_CACHE_KEY = 'hjw:hosts:v1';
 const HOSTS_CACHE_TTL = 30 * 24 * 3600;
 const REQUEST_HARD_TIMEOUT = Math.max(3000, Number(process.env.HJW_REQUEST_TIMEOUT || 12000) || 12000);
+
+/* 发布页自动发现（即使主站可达也拉最新地址） */
+const DISCOVER_DISABLED = String(process.env.HJW_NO_DISCOVER || '') === '1';
+const DISCOVER_CACHE_KEY = 'hjw:discover:v1';
+const DISCOVER_INTERVAL = 6 * 3600 * 1000; // 6h 内不重复联网
+// 发布源：主站公告区、GitHub/GitLab README、中转发布页
+const PUBLISH_PAGES = [
+  'https://hjsqn.com/',
+  'https://hjsq2.co/',
+  'https://raw.githubusercontent.com/gekeleem096-cloud/hjsq/main/README.md',
+  'https://gitlab.com/hjsqn-com1/hjsqn-com/-/raw/main/README.md',
+];
+let hostsDiscoverAt = 0;
 
 /** 内置已知可用域名（无发布页，固定为兜底域名池） */
 const BUILTIN_HOSTS = String(process.env.HJW_NO_BUILTIN || '') === '1' ? [] : [
@@ -299,6 +315,8 @@ async function requestOnce(url, host) {
  */
 async function fetchHtml(url) {
   await restoreHostCache();
+  // 即使主站可达，首拉前也确保已从发布页获取最新地址（6h 节流）
+  try { await ensureHostsFresh(false); } catch (_) {}
   const target = url;
 
   const tryHosts = async (hosts) => {
@@ -334,8 +352,9 @@ async function fetchHtml(url) {
   try {
     return await tryHosts(ordered);
   } catch (firstErr) {
-    // 不再从发布页拉取新域名：全部失败时只在现有池内重试一次
-    logI('[hosts] 所有域名不可达，仅在内置域名池内重试一次（不再拉发布页）');
+    // 全部失败：强制从发布页重新发现最新地址，再用新池重试
+    logI('[hosts] 所有域名不可达，强制从发布页重新发现最新地址');
+    try { await ensureHostsFresh(true); } catch (_) {}
     try {
       return await tryHosts(orderPool());
     } catch (_) {
@@ -378,6 +397,117 @@ async function restoreHostCache() {
       logI(`[hosts] 恢复缓存池: ${HOST_POOL.length} 个，当前=${HOST}`);
     }
   } catch (_) {}
+}
+
+/* ---------------- 发布页自动发现（正常路径首拉前也执行） ---------------- */
+/** 从发布页/README 文本抽候选域名，真正的有效性由 verifyDiscoveredHost 同构校验把关 */
+function parseDiscoveredHosts(text) {
+  const s = String(text || '');
+  const found = [];
+  const push = (raw) => {
+    const clean = String(raw || '').replace(/[,，。、;；]+$/, '');
+    const h = normalizeOrigin(clean);
+    if (!h) return;
+    let host = '';
+    try { host = new URL(h).hostname.toLowerCase(); } catch (_) { return; }
+    // 明显非站点链接：社交/代码托管/邮件保护/CDN 常量
+    if (/^(www\.)?(github|gitlab|x|t|discord|telegram|schema|ogp|cloudflare|t1t1)\./i.test(host)) return;
+    if (/hjsq|haijiao|bu5du|bdpuodp|slaloxaq|rofanimu|hjw01/i.test(host) && !found.includes(h)) found.push(h);
+  };
+  // 公告区 <a href="...">...最新地址/永久地址...</a>
+  const reA = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = reA.exec(s)) !== null) {
+    if (/最新地址|永久地址|发布|入口|最新网址|备用/.test(m[2])) push(m[1]);
+  }
+  // README / 正文里所有绝对 URL
+  const reU = /https?:\/\/[^\s<>"')\]}]+/gi;
+  while ((m = reU.exec(s)) !== null) push(m[0]);
+  return found.slice(0, 16);
+}
+
+/** 同构校验：站点为 haijiao_sns 主题，页面含 xqbj-list-rows 与 /archives/ 链接 */
+async function verifyDiscoveredHost(host) {
+  try {
+    const body = await withHardTimeout(
+      requestOnce(`${host}/`, host),
+      Math.min(9000, REQUEST_HARD_TIMEOUT),
+      `verify ${host}`
+    );
+    if (!body || body.length < 1000) return false;
+    // 必须是真视频站首页：同时有列表容器和多个 /archives/ 链接。
+    // hjsq2.co 这类中转页只含 haijiao_sns(favicon) 而无 archives，必须排除，
+    // 否则会被置顶后让 home/category 全部解析到中转页。
+    const archives = (body.match(/\/archives\/\d+/g) || []).length;
+    return /xqbj-list-rows|haijiao_sns|haijiao3/.test(body) && archives >= 3;
+  } catch (_) { return false; }
+}
+
+/** 联网拉取发布源，验证后并入域名池；返回新增条数 */
+async function discoverHostsOnline() {
+  hostsDiscoverAt = Date.now();
+  const candidates = [];
+  for (const page of PUBLISH_PAGES) {
+    try {
+      const body = await withHardTimeout(
+        requestOnce(page, page),
+        Math.min(9000, REQUEST_HARD_TIMEOUT),
+        `publish ${page}`
+      );
+      const got = parseDiscoveredHosts(body);
+      if (got.length) logI(`[discover] ${new URL(page).hostname} 提取 ${got.length} 条候选`);
+      candidates.push(...got);
+    } catch (e) {
+      try { logI(`[discover] ${new URL(page).hostname} 拉取失败: ${e.message}`); } catch (_) {}
+    }
+  }
+  const uniq = Array.from(new Set(candidates))
+    .filter((h) => !HOST_POOL.includes(h))
+    .slice(0, 12);
+  if (!uniq.length) return 0;
+  const verified = [];
+  for (let i = 0; i < uniq.length; i += 3) {
+    const batch = uniq.slice(i, i + 3);
+    const results = await Promise.all(batch.map(verifyDiscoveredHost));
+    batch.forEach((h, j) => { if (results[j]) verified.push(h); });
+  }
+  if (!verified.length) return 0;
+  let added = 0;
+  for (const h of verified) {
+    if (HOST_POOL.includes(h)) continue;
+    // 插到主域之后、内置池之前：主站能访问仍优先主站，主站挂了立刻用最新地址，
+    // 不必撞完整圈已失效的内置域名（实测冷启动 120s+ → 数秒）。
+    const at = HOST_POOL.indexOf(HOST);
+    HOST_POOL.splice(at >= 0 ? at + 1 : 0, 0, h);
+    added++;
+  }
+  if (!added) return 0;
+  logI(`[discover] 验证通过 ${added} 条最新地址并并入域名池: ${verified.slice(0, 6).join(', ')}`);
+  schedulePersistHosts();
+  Promise.resolve(OmniBox.setCache(DISCOVER_CACHE_KEY, { at: Date.now(), hosts: verified }, HOSTS_CACHE_TTL)).catch(() => {});
+  return added;
+}
+
+/** 确保域名池新鲜：即使主站可达也执行；6h 节流、全挂 force 强制刷新 */
+async function ensureHostsFresh(force) {
+  if (DISCOVER_DISABLED) return 0;
+  if (!ensureHostsFresh.restored) {
+    ensureHostsFresh.restored = true;
+    try {
+      const cached = await OmniBox.getCache(DISCOVER_CACHE_KEY);
+      const obj = typeof cached === 'string' ? JSON.parse(cached) : cached;
+      const list = obj && Array.isArray(obj.hosts) ? obj.hosts : [];
+      if (list.length) {
+        for (const h of list) if (!HOST_POOL.includes(h)) HOST_POOL.push(h);
+        hostsDiscoverAt = Number(obj.at) || Date.now();
+        logI(`[discover] 从缓存恢复 ${list.length} 条发现地址`);
+      }
+    } catch (_) {}
+  }
+  if (force || Date.now() - hostsDiscoverAt > DISCOVER_INTERVAL) {
+    return discoverHostsOnline();
+  }
+  return 0;
 }
 
 let persistTimer = null;
@@ -634,7 +764,9 @@ function parseList(html) {
   const list = [];
   const seen = new Set();
   // 卡片：<a href="/archives/{id}/" title="..."> ... <h3>...</h3> ... <img z-image-loader-url="`url`">
-  const re = /<a\b[^>]*href="\/archives\/(\d+)\/"[^>]*>([\s\S]{0,1600}?)<\/a>/gi;
+  // 上限必须够装下整张卡片：新版 xqbj-list-rows 一张卡片含 3 张图 + 底部标签，
+  // 1600 装不下 → 只匹配到无 title 的底部小锚 → 解析 0 条（实测）。
+  const re = /<a\b[^>]*href="\/archives\/(\d+)\/"[^>]*>([\s\S]{0,6000}?)<\/a>/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
     const id = m[1];

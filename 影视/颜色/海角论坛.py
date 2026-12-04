@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # @name 海角社区
-# @version 1.4.1
+# @version 1.5.0
 # @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角论坛.py
-# 域名策略：只用主域 + 内置域名池轮换，不再从发布页拉取域名；成功置顶、连续失败软隔离。
+# 域名策略：主域 + 内置域名池轮换；【1.5.0】即使主站可达也从发布页拉最新地址：hjsqn.com 公告区 + GitHub/GitLab README + hjsq2.co 中转发布链，同构校验后并入池（6h 节流/30 天缓存/全挂强制刷新），成功置顶、连续失败软隔离。HJSQN_NO_DISCOVER=1 可关闭。
 
 import asyncio
 import base64
@@ -34,6 +34,18 @@ BACKUP_HOSTS = [
 #   active / hosts / dead 落 SDK 缓存，跨进程复用，避免死域名拖慢每轮请求。
 # ---------------------------------------------------------------------------
 _HOSTS_CACHE_KEY = "haijiao:py:hosts:v1"
+# 发布页自动发现（即使主站可达也拉最新地址）
+_DISCOVER_DISABLED = os.environ.get("HJSQN_NO_DISCOVER", "") == "1"
+_DISCOVER_CACHE_KEY = "haijiao:py:discover:v1"
+_DISCOVER_INTERVAL = 6 * 3600  # 秒，6h 内不重复联网
+_PUBLISH_PAGES = [
+    "https://hjsqn.com/",
+    "https://hjsq2.co/",
+    "https://raw.githubusercontent.com/gekeleem096-cloud/hjsq/main/README.md",
+    "https://gitlab.com/hjsqn-com1/hjsqn-com/-/raw/main/README.md",
+]
+_DISCOVER_AT = 0.0
+_DISCOVER_RESTORED = False
 # 单次请求硬超时（秒）：宿主 OmniBox.request 在网络卡住时会挂很久且无视自身超时，
 # 这里用 asyncio.wait_for 兜底，保证能轮到域名切换。
 _REQUEST_HARD_TIMEOUT = max(3.0, float(os.environ.get("HJSQN_REQUEST_TIMEOUT") or 12))
@@ -488,8 +500,152 @@ async def restore_hosts_cache():
         pass
 
 
+# 由发布页发现、经同构校验通过的最新地址（跨进程由 _DISCOVER_CACHE_KEY 缓存）
+_DISCOVERED_HOSTS = []
+
+
+def _fetch_publish_text(url):
+    """直连拉取发布页/README 正文，独立于 _request_ex 避免递归。"""
+    return asyncio.wait_for(
+        OmniBox.request(url, {"method": "GET", "headers": HEADERS}),
+        timeout=_REQUEST_HARD_TIMEOUT,
+    )
+
+
+def _normalize_host(raw):
+    """URL/裸域 -> origin，失败返回空串。"""
+    s = str(raw or "").strip().rstrip(",，。、;；")
+    if not s:
+        return ""
+    if "://" not in s:
+        s = "https://" + s
+    try:
+        parts = urlsplit(s)
+        if not parts.netloc:
+            return ""
+        return "%s://%s" % (parts.scheme, parts.netloc)
+    except Exception:
+        return ""
+
+
+def _parse_discovered_hosts(text):
+    """从公告区/README 抽候选域名，有效性由 _verify_discovered_host 同构校验把关。"""
+    s = str(text or "")
+    found = []
+
+    def push(raw):
+        h = _normalize_host(raw)
+        if not h:
+            return
+        host = urlsplit(h).netloc.lower().split(":")[0]
+        if re.match(r"^(www\.)?(github|gitlab|x|t|discord|telegram|schema|ogp|cloudflare|t1t1)\.", host):
+            return
+        if re.search(r"hjsq|haijiao|bu5du|bdpuodp|slaloxaq|rofanimu|hjw01", host, re.I) and h not in found:
+            found.append(h)
+
+    for m in re.finditer(r"<a\b[^>]*\bhref\s*=\s*['\"]([^'\"]+)['\"][^>]*>([\s\S]*?)</a>", s, re.I):
+        if re.search(r"最新地址|永久地址|发布|入口|最新网址|备用", m.group(2)):
+            push(m.group(1))
+    for m in re.finditer(r"https?://[^\s<>\"')\]}]+", s, re.I):
+        push(m.group(0))
+    return found[:16]
+
+
+async def _verify_discovered_host(host):
+    """同构校验：真视频站首页须含列表容器且 >=3 个 /archives/ 链接；中转页排除。"""
+    try:
+        body = await asyncio.wait_for(
+            _fetch_publish_text(host + "/"), timeout=min(9, _REQUEST_HARD_TIMEOUT)
+        )
+        if isinstance(body, dict):
+            body = body.get("body", "")
+        body = str(body or "")
+        if len(body) < 1000:
+            return False
+        archives = len(re.findall(r"/archives/\d+", body))
+        return bool(re.search(r"xqbj-list-rows|haijiao_sns|haijiao3", body)) and archives >= 3
+    except Exception:
+        return False
+
+
+async def _discover_hosts_online():
+    """联网拉取发布源，验证后并入 _DISCOVERED_HOSTS；返回新增条数。"""
+    global _DISCOVER_AT
+    _DISCOVER_AT = time.time()
+    candidates = []
+    for page in _PUBLISH_PAGES:
+        try:
+            body = await _fetch_publish_text(page)
+            if isinstance(body, dict):
+                body = body.get("body", "")
+            got = _parse_discovered_hosts(body)
+            if got:
+                await OmniBox.log("info", "[hjsq][discover] %s 提取 %d 条候选" % (urlsplit(page).netloc, len(got)))
+            candidates.extend(got)
+        except Exception as exc:
+            try:
+                await OmniBox.log("info", "[hjsq][discover] %s 拉取失败: %s" % (urlsplit(page).netloc, exc))
+            except Exception:
+                pass
+    uniq = [h for h in dict.fromkeys(candidates) if h not in _site_hosts()][:12]
+    if not uniq:
+        return 0
+    verified = []
+    for i in range(0, len(uniq), 3):
+        batch = uniq[i:i + 3]
+        results = await asyncio.gather(*[_verify_discovered_host(h) for h in batch])
+        for h, good in zip(batch, results):
+            if good:
+                verified.append(h)
+    if not verified:
+        return 0
+    added = 0
+    for h in verified:
+        if h in _DISCOVERED_HOSTS or h in (HOST,):
+            continue
+        # 插到最前：主站挂了立刻用最新地址，不必撞完整圈已失效的内置域名。
+        _DISCOVERED_HOSTS.insert(0, h)
+        added += 1
+    if not added:
+        return 0
+    await OmniBox.log("info", "[hjsq][discover] 验证通过 %d 条最新地址并并入域名池: %s" % (added, ", ".join(verified[:6])))
+    try:
+        await OmniBox.setCache(_DISCOVER_CACHE_KEY, {"at": time.time(), "hosts": verified}, 30 * 24 * 3600)
+    except Exception:
+        pass
+    return added
+
+
+async def _ensure_hosts_fresh(force=False):
+    """即使主站可达也执行；6h 节流、全挂 force 强制刷新。"""
+    global _DISCOVER_RESTORED, _DISCOVER_AT
+    if _DISCOVER_DISABLED:
+        return 0
+    if not _DISCOVER_RESTORED:
+        _DISCOVER_RESTORED = True
+        try:
+            saved = await OmniBox.getCache(_DISCOVER_CACHE_KEY)
+            if isinstance(saved, str):
+                try:
+                    saved = json.loads(saved)
+                except Exception:
+                    saved = None
+            if isinstance(saved, dict):
+                for h in (saved.get("hosts") or []):
+                    if isinstance(h, str) and h not in _DISCOVERED_HOSTS:
+                        _DISCOVERED_HOSTS.append(h)
+                _DISCOVER_AT = float(saved.get("at") or 0)
+                if _DISCOVERED_HOSTS:
+                    await OmniBox.log("info", "[hjsq][discover] 从缓存恢复 %d 条发现地址" % len(_DISCOVERED_HOSTS))
+        except Exception:
+            pass
+    if force or (time.time() - _DISCOVER_AT) > _DISCOVER_INTERVAL:
+        return await _discover_hosts_online()
+    return 0
+
+
 def _site_hosts():
-    """候选域名：上次成功域置顶、已判死的域软隔离剔除。域名只来自主域 + HJSQN_HOSTS + BACKUP_HOSTS，不再从发布页拉取。"""
+    """候选域名：成功域置顶、判死剔除。来源 = 主域 + HJSQN_HOSTS + BACKUP_HOSTS + 发布页发现地址。"""
     raw = [HOST]
     for item in str(os.environ.get("HJSQN_HOSTS") or "").split(","):
         item = item.strip().rstrip("/")
@@ -498,6 +654,10 @@ def _site_hosts():
     for item in BACKUP_HOSTS:
         if item not in raw:
             raw.append(item)
+    # 发现地址插到主域之后、内置备用之前（主站可达仍优先主站，挂了立刻切最新地址）
+    for item in reversed(_DISCOVERED_HOSTS):
+        if item not in raw:
+            raw.insert(1, item)
 
     # 剔除判死的域（但如果全死光了，就保留全部，避免彻底不可用）
     alive = [h for h in raw if h not in _DEAD_HOSTS]
@@ -587,8 +747,12 @@ def _candidate_urls(url):
 
 
 async def _request_ex(url, attempts=2):
-    """遍历主域 + 内置域名池请求；全部失败时仅在池内重试，不再从发布页拉取。"""
+    """遍历主域 + 内置域名池请求；即使主站可达，首拉前也从发布页拉最新地址。"""
     await restore_hosts_cache()
+    try:
+        await _ensure_hosts_fresh(False)
+    except Exception:
+        pass
     last_error = None
 
     async def _try_all():
@@ -638,8 +802,12 @@ async def _request_ex(url, attempts=2):
     if hit:
         return hit
 
-    # 所有已知域名都失败 → 不再从发布页拉取，仅在现有域名池内重试一次
-    await OmniBox.log("warn", "[hjsq][request] 所有域名不可达，仅在内置域名池内重试一次（不再拉发布页）")
+    # 所有已知域名都失败 → 强制从发布页重新发现最新地址，再用新池重试
+    await OmniBox.log("warn", "[hjsq][request] 所有域名不可达，强制从发布页重新发现最新地址")
+    try:
+        await _ensure_hosts_fresh(True)
+    except Exception:
+        pass
     hit = await _try_all()
     if hit:
         return hit
