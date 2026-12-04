@@ -1,7 +1,7 @@
 // @name 黑料网
 // @author 宝宝巴士
-// @description 黑料网(heiliao.com) 采集源：官网同款二级菜单（6 分组 30 子分类）；首页/分类/搜索/详情；封面 qnlycc/biacea AES 解密内联；DPlayer config 直取 m3u8 多线路；多域名轮换（发布页 hlwi9.com 给的 3 条线路）
-// @version 1.0.1
+// @description 黑料网(heiliao.com) 采集源：官网同款二级菜单（6 分组 30 子分类）；首页/分类/搜索/详情；封面 qnlycc/biacea AES 解密内联；DPlayer config 直取 m3u8 多线路；域名策略：默认访问主站，主站不可达时才从发布页 hlwi9.com 拉取最新线路（懒发现+缓存+自动重定向跟随）
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黑料网.js
 // @dependencies axios,cheerio,crypto
 /**
@@ -24,8 +24,20 @@ const runner = require('spider_runner');
 const PREFIX = '[hlw]';
 const UA = String(process.env.HLW_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const HOSTS = String(process.env.HLW_HOSTS || 'https://fyd4t.dfewgvwi.cc,https://sv8zj.czalhmpo.cc,https://d1vpyad429lawp.cloudfront.net,https://heiliao.com')
-  .split(',').map((x) => x.trim().replace(/\/+$/, '')).filter(Boolean);
+// 【1.0.2 域名策略】默认只访问主站；主站不可达时才从发布页拉取最新线路（懒发现）。
+// MAIN_HOSTS 首项必须是主站 heiliao.com；HLW_HOSTS 环境变量可强制追加自定义域名。
+const MAIN_HOSTS = Array.from(new Set([
+  'https://heiliao.com',
+  'https://www.heiliao.com',
+  ...String(process.env.HLW_HOSTS || '').split(',').map((x) => x.trim().replace(/\/+$/, '')).filter(Boolean),
+]));
+const PUBLISH_PAGE = String(process.env.HLW_PUBLISH_PAGE || 'https://hlwi9.com/');
+const HOSTS_CACHE_KEY = 'hlw:hosts:v1';
+const HOSTS_CACHE_TTL = 12 * 3600 * 1000; // 12h
+const DISCOVER_DISABLED = String(process.env.HLW_NO_DISCOVER || '') === '1';
+// HOSTS 会被发布页发现结果动态替换（主站始终排最前，保证「默认访问主站」）
+let HOSTS = MAIN_HOSTS.slice();
+let hostsDiscovered = false; // 本进程内是否已经从发布页发现过
 const TIMEOUT = Math.max(5000, Number(process.env.HLW_TIMEOUT || 15000) || 15000);
 const COVER_INLINE = process.env.HLW_COVER_INLINE !== '0';
 const COVER_KEY = Buffer.from(String(process.env.HLW_COVER_KEY || 'f5d965df75336270'), 'latin1');
@@ -90,19 +102,128 @@ function decodeHtml(s) {
 }
 function absUrl(href, base) { try { return new URL(String(href || '').trim(), base).href; } catch (_) { return ''; } }
 
-/** 带域名轮换的页面请求 */
+/**
+ * 原生 http/https GET：跟随 3xx（站点 301 迁移到新域，如 sv8zj→cbkkfckl、cloudfront 换域）。
+ * 用于发布页抓取；axios 默认会跟，但这里显式处理 maxRedirect 便于诊断日志。
+ */
+function httpGetText(urlStr, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const mod = u.protocol === 'http:' ? require('http') : require('https');
+    const req = mod.get(urlStr, {
+      timeout: TIMEOUT,
+      headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept': 'text/html,*/*' },
+    }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location && redirects < 5) {
+        res.resume();
+        return resolve(httpGetText(new URL(res.headers.location, urlStr).href, redirects + 1));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if (code === 200) resolve(Buffer.concat(chunks).toString('utf8'));
+        else reject(new Error(`HTTP ${code}`));
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+
+/** 从发布页 HTML 里提取 <a class="tz-line" href="..."> 的线路（含 tz-line-name 标注） */
+function parsePublishHosts(html) {
+  const out = [];
+  const re = /<a[^>]*class="tz-line"[^>]*href="([^"]+)"[\s\S]*?tz-line-name">([^<]*)/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const href = m[1].trim();
+    const name = String(m[2] || '').trim();
+    // 跳过 APP 下载 / 导航 / 海外永久线路（非同构视频站）
+    if (/APP|客户端|导航|永久|邮箱|telegram/i.test(name)) continue;
+    if (!/^https?:\/\//i.test(href)) continue;
+    let host;
+    try { host = new URL(href).origin; } catch (_) { continue; }
+    if (!out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
+/** 校验候选域名是否是同构的视频站（含 video-item + /archives/） */
+async function verifyHost(host) {
+  try {
+    const html = await httpGetText(`${host}/`);
+    if (html && /video-item/.test(html) && /\/archives\/\d+/.test(html)) return host;
+  } catch (_) {}
+  return null;
+}
+
+/** 从发布页发现最新线路（主站不可达时调用）：先读缓存，缓存空/过期再联网；发现结果写缓存 */
+async function discoverHostsFromPublish() {
+  if (DISCOVER_DISABLED) return [];
+  // 1) 读缓存
+  try {
+    const cached = await OmniBox.getCache(HOSTS_CACHE_KEY);
+    if (cached) {
+      const obj = typeof cached === 'string' ? JSON.parse(cached) : cached;
+      if (obj && Array.isArray(obj.hosts) && obj.hosts.length && Date.now() - (obj.at || 0) < HOSTS_CACHE_TTL) {
+        log('info', `发布页缓存命中 ${obj.hosts.length} 条: ${obj.hosts.join(', ')}`);
+        return obj.hosts;
+      }
+    }
+  } catch (_) {}
+  // 2) 联网拉发布页
+  let html;
+  try { html = await httpGetText(PUBLISH_PAGE); }
+  catch (e) { log('warn', `发布页拉取失败: ${e.message}`); return []; }
+  const candidates = parsePublishHosts(html);
+  log('info', `发布页提取 ${candidates.length} 条候选: ${candidates.join(', ')}`);
+  // 3) 并发校验同构
+  const verified = (await Promise.all(candidates.map(verifyHost))).filter(Boolean);
+  if (!verified.length) { log('warn', '发布页候选均校验失败'); return []; }
+  log('info', `发布页校验通过 ${verified.length} 条: ${verified.join(', ')}`);
+  try { Promise.resolve(OmniBox.setCache(HOSTS_CACHE_KEY, { at: Date.now(), hosts: verified }, HOSTS_CACHE_TTL)).catch(() => {}); } catch (_) {}
+  return verified;
+}
+
+/**
+ * 带域名轮换的页面请求：【1.0.2】默认只试主站；主站全挂时才懒发现发布页最新线路。
+ */
 async function fetchHtml(path) {
   const fullPath = path.startsWith('/') ? path : `/${path}`;
   let lastErr = null;
+  // 第一轮：当前 HOSTS（默认只有主站）
   for (const host of HOSTS) {
     try {
       const res = await axios.get(`${host}${fullPath}`, {
-        timeout: TIMEOUT, validateStatus: () => true,
+        timeout: TIMEOUT, validateStatus: () => true, maxRedirects: 5,
         headers: { 'User-Agent': UA, Referer: `${host}/`, 'Accept-Language': 'zh-CN,zh;q=0.9' },
       });
       if (res.status === 200 && res.data) return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
       throw new Error(`HTTP ${res.status}`);
     } catch (e) { lastErr = e; }
+  }
+  // 第二轮：主站全挂 → 从发布页拉取最新线路（每进程只发现一次）
+  if (!hostsDiscovered && !DISCOVER_DISABLED) {
+    hostsDiscovered = true;
+    log('warn', `主站不可达 (${(lastErr && lastErr.message) || '未知'})，从发布页获取最新地址`);
+    const found = await discoverHostsFromPublish();
+    if (found.length) {
+      HOSTS = MAIN_HOSTS.concat(found.filter((h) => !MAIN_HOSTS.includes(h)));
+      for (const host of found) {
+        try {
+          const res = await axios.get(`${host}${fullPath}`, {
+            timeout: TIMEOUT, validateStatus: () => true, maxRedirects: 5,
+            headers: { 'User-Agent': UA, Referer: `${host}/`, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+          });
+          if (res.status === 200 && res.data) {
+            log('info', `发布页线路 ${host} 命中`);
+            return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+          }
+        } catch (e) { lastErr = e; }
+      }
+    }
   }
   throw lastErr || new Error('请求失败');
 }
@@ -220,22 +341,35 @@ async function search(params) {
     body.append('word', keyword);
     body.append('page', String(page));
     body.append('oauth_type', 'web');
+    const postSearch = async (host) => {
+      const res = await axios.post(`${host}/index/search_article`, body.toString(), {
+        timeout: TIMEOUT, validateStatus: () => true,
+        headers: {
+          'User-Agent': UA, Referer: `${host}/index/search?wd=${encodeURIComponent(keyword)}`,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      if (res.status === 200 && res.data) {
+        return typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+      }
+      return null;
+    };
     let json = null;
     for (const host of HOSTS) {
-      try {
-        const res = await axios.post(`${host}/index/search_article`, body.toString(), {
-          timeout: TIMEOUT, validateStatus: () => true,
-          headers: {
-            'User-Agent': UA, Referer: `${host}/index/search?wd=${encodeURIComponent(keyword)}`,
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-        });
-        if (res.status === 200 && res.data) {
-          json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-          break;
+      try { json = await postSearch(host); if (json) break; } catch (_) {}
+    }
+    // 主站全挂：从发布页获取最新线路后重试（与 fetchHtml 同一懒发现机制）
+    if (!json && !hostsDiscovered && !DISCOVER_DISABLED) {
+      hostsDiscovered = true;
+      log('warn', `search 主站不可达，从发布页获取最新地址`);
+      const found = await discoverHostsFromPublish();
+      if (found.length) {
+        HOSTS = MAIN_HOSTS.concat(found.filter((h) => !MAIN_HOSTS.includes(h)));
+        for (const host of found) {
+          try { json = await postSearch(host); if (json) break; } catch (_) {}
         }
-      } catch (_) {}
+      }
     }
     const data = (json && json.data) || {};
     const rows = Array.isArray(data.list) ? data.list : [];
