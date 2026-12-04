@@ -1,7 +1,7 @@
 // @name 91porna
-// @version 1.1.0
+// @version 1.1.1
 // @author omnibox-spider
-// @description 91porna 分流站采集源：5 个内置镜像域名健康度轮换；【1.1.0】恢复发布页自动发现——主站不可达时从永久发布页 dizhi9193.github.io/pages.dev 的 publish.js（var urls × 大学子域）+ 站内 links 页提取最新入口，同构校验后并入域名池（6h 节流/30 天缓存/全挂强制刷新）；【关键】所有入口域名均 301 跳真实站，SDK 请求统一显式跟随 3xx；/comic/index/detail?video_key= 详情，POST /api/videos/{id}/playback 取 streams.main 正片 m3u8；分类/搜索/分页、短 TTL 缓存、最高档直出
+// @description 91porna 分流站采集源：5 个内置镜像域名健康度轮换；【1.1.0】恢复发布页自动发现——主站不可达时从永久发布页 dizhi9193.github.io/pages.dev 的 publish.js（var urls × 大学子域）+ 站内 links 页提取最新入口，同构校验后并入域名池（6h 节流/30 天缓存/全挂强制刷新）；【1.1.1】修复主页/详情封面——死域名 expose.eisees.com 映射到 pic.qnlycc.cn + 去时效签名，二进制内联 data URI；【关键】所有入口域名均 301 跳真实站，SDK 请求统一显式跟随 3xx；/comic/index/detail?video_key= 详情，POST /api/videos/{id}/playback 取 streams.main 正片 m3u8；分类/搜索/分页、短 TTL 缓存、最高档直出
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91porna.js
 // @dependencies cheerio
 
@@ -65,6 +65,9 @@
  */
 
 const crypto = require("crypto");
+const http = require("http");
+const https = require("https");
+const zlib = require("zlib");
 
 let cheerio = null;
 try { cheerio = require("cheerio"); } catch (_) { cheerio = null; }
@@ -158,6 +161,141 @@ function log(level, message) {
     }
   } catch (_) {}
   try { process.stderr.write(`${line}\n`); } catch (_) {}
+}
+
+// ---------------------------------------------------------------------------
+// 封面修复：死域名映射 + 去时效签名 + 二进制内联 data URI
+// ---------------------------------------------------------------------------
+// 详情页 og:image 用 expose.eisees.com（DNS 已死），首页封面 data-src 带 auth_key
+// 时效签名（宿主加载时可能已过期）。实测同一张图在 pic.qnlycc.cn 裸取 200，
+// 且不校验签名 → 统一归一化域名 + 去掉 query，再内联成 data URI 绕开宿主网络。
+const COVER_DISABLED = ["1", "true", "yes", "on"].includes(String(process.env.PORNA_COVER_DISABLE || "").trim().toLowerCase());
+const COVER_CONCURRENCY = (() => {
+  const raw = String(process.env.PORNA_COVER_CONCURRENCY || "").trim();
+  const n = raw === "" ? 6 : Number(raw);
+  return Math.max(1, Math.min(16, Number.isFinite(n) ? n : 6));
+})();
+const COVER_TIMEOUT = (() => {
+  const raw = String(process.env.PORNA_COVER_TIMEOUT || "").trim();
+  const n = raw === "" ? 8000 : Number(raw);
+  return Math.max(1000, Number.isFinite(n) ? n : 8000);
+})();
+// 死域名 → 活 CDN 映射（同路径同图）
+const COVER_HOST_MAP = {
+  "expose.eisees.com": "pic.qnlycc.cn",
+};
+// 该系 CDN 封面是 AES-128-CBC 加密的（与兄弟站同密钥），解密后才是真图
+const COVER_AES_KEY = Buffer.from("f5d965df75336270", "latin1");
+const COVER_AES_IV = Buffer.from("97b60394abc2fbe1", "latin1");
+function decryptCoverBytes(raw) {
+  const mime = sniffImageType(raw);
+  if (mime) return { mime, body: raw };
+  try {
+    const d = crypto.createDecipheriv("aes-128-cbc", COVER_AES_KEY, COVER_AES_IV);
+    const out = Buffer.concat([d.update(raw), d.final()]);
+    const m = sniffImageType(out);
+    if (m) return { mime: m, body: out };
+  } catch (_) {}
+  return null;
+}
+const coverCache = new Map();
+const COVER_CACHE_MAX = 400;
+
+function normalizeCover(raw) {
+  let s = decodeHTML(String(raw || "")).trim();
+  if (!s) return "";
+  if (/^data:/i.test(s)) return s;
+  if (/^\/\//.test(s)) s = `https:${s}`;
+  let u;
+  try { u = new URL(s); } catch (_) { return ""; }
+  if (COVER_HOST_MAP[u.hostname.toLowerCase()]) u.hostname = COVER_HOST_MAP[u.hostname.toLowerCase()];
+  // pic.qnlycc.cn 不校验签名；去掉 auth/auth_key/expire 等时效参数，避免过期
+  u.search = "";
+  u.hash = "";
+  return u.toString();
+}
+
+function sniffImageType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return "";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf.slice(0, 3).toString("ascii") === "GIF") return "image/gif";
+  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "AVI ") return "";
+  return "";
+}
+
+function fetchCoverBinary(urlStr, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 4) return reject(new Error("封面重定向过多"));
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const client = u.protocol === "https:" ? https : http;
+    const req = client.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: u.pathname + u.search,
+      method: "GET",
+      headers: {
+        "User-Agent": UA,
+        Referer: `${u.origin}/`,
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+      },
+      timeout: COVER_TIMEOUT,
+    }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        return resolve(fetchCoverBinary(new URL(res.headers.location, u.href).href, redirectCount + 1));
+      }
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        const enc = String(res.headers["content-encoding"] || "").toLowerCase();
+        const finish = (buf) => resolve(buf);
+        if (enc === "gzip") zlib.gunzip(raw, (e, x) => finish(e ? raw : x));
+        else if (enc === "deflate") zlib.inflate(raw, (e, x) => finish(e ? raw : x));
+        else if (enc === "br") zlib.brotliDecompress(raw, (e, x) => finish(e ? raw : x));
+        else finish(raw);
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("封面请求超时")));
+    req.end();
+  });
+}
+
+async function resolveCover(raw) {
+  const normalized = normalizeCover(raw);
+  if (!normalized || COVER_DISABLED) return normalized;
+  if (/^data:/i.test(normalized)) return normalized;
+  if (coverCache.has(normalized)) return coverCache.get(normalized);
+  let out = normalized; // 失败回退到归一化后的直链（已去死域名/时效签名）
+  try {
+    const buf = await fetchCoverBinary(normalized);
+    const dec = decryptCoverBytes(buf);
+    if (dec && dec.body.length < 2 * 1024 * 1024) out = `data:${dec.mime};base64,${dec.body.toString("base64")}`;
+  } catch (_) {}
+  if (coverCache.size >= COVER_CACHE_MAX) coverCache.delete(coverCache.keys().next().value);
+  coverCache.set(normalized, out);
+  return out;
+}
+
+async function resolveCovers(list) {
+  if (!Array.isArray(list) || !list.length || COVER_DISABLED) return list;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(COVER_CONCURRENCY, list.length) }, () => (async () => {
+    while (cursor < list.length) {
+      const i = cursor++;
+      const item = list[i];
+      if (!item || typeof item !== "object" || !item.vod_pic) continue;
+      item.vod_pic = await resolveCover(item.vod_pic);
+    }
+  })());
+  await Promise.all(workers);
+  return list;
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +692,7 @@ async function home(params, context) {
   try {
     log("info", `[home] from=${context?.from || "web"}, hosts=${HOSTS.length}`);
     const html = await fetchHtml("/", HOME_TTL, "/");
-    const list = parseList(html, "home");
+    const list = await resolveCovers(parseList(html, "home"));
     const filters = {};
     for (const c of CLASS_LIST) filters[c.type_id] = [];
     log("info", `[home] 返回分类=${CLASS_LIST.length}, 推荐=${list.length}`);
@@ -582,7 +720,7 @@ async function category(params, context) {
     log("info", `[category] typeId=${typeId}, page=${page}, from=${context?.from || "web"}`);
     log("info", `[category] 请求 ${path}`);
     const html = await fetchHtml(path, CATEGORY_TTL, path);
-    const list = parseList(html, "category");
+    const list = await resolveCovers(parseList(html, "category"));
     const pagecount = parsePageCount(html);
     log("info", `[category] 返回 list=${list.length}, pagecount=${pagecount}`);
     return pageResult(list, page, pagecount);
@@ -602,7 +740,7 @@ async function search(params, context) {
     log("info", `[search] keyword=${keyword}, page=${page}, from=${context?.from || "web"}`);
     log("info", `[search] 请求 ${path}`);
     const html = await fetchHtml(path, SEARCH_TTL, path);
-    const list = parseList(html, "search");
+    const list = await resolveCovers(parseList(html, "search"));
     const pagecount = parsePageCount(html);
     log("info", `[search] 返回 list=${list.length}, pagecount=${pagecount}`);
     return pageResult(list, page, pagecount);
@@ -698,11 +836,12 @@ async function detail(params, context) {
     }];
 
     log("info", `[detail] title=${title.slice(0, 40)}, 线路=${sources.length}`);
+    const inlinePic = await resolveCover(pic);
     return {
       list: [{
         vod_id: id,
         vod_name: title,
-        vod_pic: pic,
+        vod_pic: inlinePic,
         vod_content: desc,
         vod_remarks: "高清正片",
         vod_tag: "video",
