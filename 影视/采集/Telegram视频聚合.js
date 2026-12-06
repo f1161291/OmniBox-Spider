@@ -1,7 +1,7 @@
 // @name Telegram视频聚合
 // @author 宝宝巴士
 // @description Telegram 公开频道视频聚合源：多频道分类切换，抓 t.me/s/{频道} 预览页的 mp4 直链（无需 token/API）；首页聚合各频道最新视频、分类按频道翻页、搜索本地过滤、播放直链 parse=0
-// @version 1.0.2
+// @version 1.0.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/Telegram视频聚合.js
 // @dependencies axios,cheerio
 /**
@@ -31,6 +31,8 @@ const PAGE_SIZE = 20;
 
 // 预设视频类公开频道（可在 TG_CHANNELS 覆盖：名称:频道,名称:频道）
 const DEFAULT_CHANNELS = [
+  ['动漫', 'txdm1800'],         // NO.1 国漫（用户提供）
+  ['热门短剧', 'djufx123'],      // 热门短剧每日分享（用户提供）
   ['热门视频', 'videos'],
   ['搞笑视频', 'memes'],
   ['游戏精选', 'ClashRoyale'],
