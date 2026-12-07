@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance，支持 XGSHORT_PROXY 走代理绕 Cloudflare 地区封禁。
-// @version 1.2.0
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.1 修代理 TLS 报错）。
+// @version 1.2.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -34,6 +34,11 @@
 
 const OmniBox = require("omnibox_sdk");
 const runner = require("spider_runner");
+const http = require("http");
+const https = require("https");
+const net = require("net");
+const tls = require("tls");
+const zlib = require("zlib");
 let axios = null;
 try { axios = require("axios"); } catch (_) { axios = null; }
 
@@ -100,16 +105,23 @@ function absUrl(u, base) {
   try { return new URL(s, base || `${HOST}/`).href; } catch (_) { return ""; }
 }
 
-/** 解析代理串，供 axios 使用；socks5 交给 axios 的 socks 代理（需 axios 支持） */
+/**
+ * 解析代理串。
+ * 【重要】Clash/V2Ray 的 mixed 端口（7893/8096 等）是 **HTTP 代理**，即便写成 https:// 也不能当真 TLS 代理用，
+ * 否则 OpenSSL 报 `wrong version number`（向明文端口发 ClientHello）。所以除 socks5/socks4 外一律按 http 代理。
+ */
 function parseProxy(raw) {
   const s = text(raw);
   if (!s) return null;
   try {
     const u = new URL(/^[a-z0-9+.-]+:\/\//i.test(s) ? s : `http://${s}`);
+    const scheme = u.protocol.replace(":", "").toLowerCase();
+    const isSocks = scheme === "socks5" || scheme === "socks5h" || scheme === "socks4";
     return {
-      protocol: u.protocol.replace(":", ""),
+      // 非 socks 一律走 http 代理，避免明文端口被当成 TLS
+      protocol: isSocks ? scheme : "http",
       host: u.hostname,
-      port: Number(u.port) || (u.protocol === "socks5:" || u.protocol === "socks4:" ? 1080 : 8080),
+      port: Number(u.port) || (isSocks ? 1080 : 7890),
       auth: u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : undefined,
     };
   } catch (_) { return null; }
@@ -139,36 +151,158 @@ function buildHeaders(extra) {
 
 /* ---------------- 请求层 ---------------- */
 
-/** axios 直连/走代理请求 */
-async function axiosGet(url) {
-  if (!axios) throw new Error("axios 不可用");
-  const cfg = {
-    url,
-    method: "GET",
-    headers: buildHeaders(),
-    timeout: TIMEOUT,
-    validateStatus: () => true,
-    responseType: "text",
-    transformResponse: [(d) => d],
-    maxRedirects: 5,
-    decompress: true,
-  };
+/**
+ * 手工 CONNECT 隧道（最可靠的 HTTPS-over-HTTP-Proxy 方式）。
+ * 不走 axios 的 proxy 配置——Clash/V2Ray mixed 端口用 axios.proxy 常报
+ * `wrong version number`（把明文端口当 TLS）或 `socket disconnected before secure TLS`。
+ */
+function proxyTunnelGet(url, proxy) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === "https:";
+    const port = Number(u.port) || (isHttps ? 443 : 80);
+    const host = u.hostname;
+    const authHeader = proxy.auth
+      ? `Proxy-Authorization: Basic ${Buffer.from(`${proxy.auth.username}:${proxy.auth.password}`).toString("base64")}\r\n`
+      : "";
+    const socket = net.connect({ host: proxy.host, port: proxy.port });
+    socket.setTimeout(TIMEOUT);
+    let settled = false;
+    const fail = (e) => { if (settled) return; settled = true; try { socket.destroy(); } catch (_) {} reject(e); };
+    const done = (v) => { if (settled) return; settled = true; resolve(v); };
+
+    socket.on("timeout", () => fail(new Error(`代理连接超时 ${proxy.host}:${proxy.port}`)));
+    socket.on("error", (e) => fail(new Error(`代理连接失败 ${proxy.host}:${proxy.port}: ${e.message}`)));
+    socket.once("connect", () => {
+      if (!isHttps) {
+        // http 目标：直接明文请求
+        const req = `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nConnection: close\r\n${authHeader}${Object.entries(buildHeaders()).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`;
+        socket.write(req);
+        return collectRaw(socket, done, fail);
+      }
+      socket.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${authHeader}Connection: keep-alive\r\n\r\n`);
+      let buf = Buffer.alloc(0);
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx < 0) return;
+        const head = buf.slice(0, idx).toString("latin1");
+        const status = parseInt((head.match(/^HTTP\/\d\.\d\s+(\d+)/) || [])[1] || "0", 10);
+        if (status !== 200) {
+          socket.removeListener("data", onData);
+          return fail(new Error(`代理 CONNECT 失败 status=${status} ${head.split("\r\n")[0]}`));
+        }
+        socket.removeListener("data", onData);
+        const rest = buf.slice(idx + 4);
+        const tlsSock = tls.connect({ socket, servername: host, rejectUnauthorized: false }, () => {
+          const req = `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nConnection: close\r\nAccept-Encoding: gzip, deflate, br\r\n${Object.entries(buildHeaders()).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`;
+          tlsSock.write(req);
+          if (rest.length) collectRaw(tlsSock, done, fail, rest);
+          else collectRaw(tlsSock, done, fail);
+        });
+        tlsSock.on("error", (e) => fail(new Error(`TLS 失败: ${e.message}`)));
+        tlsSock.setTimeout(TIMEOUT, () => fail(new Error("TLS 请求超时")));
+      };
+      socket.on("data", onData);
+    });
+  });
+}
+
+/** 收集原始 HTTP 响应，解 chunked + gzip/deflate/br */
+function collectRaw(sock, done, fail, initial) {
+  const chunks = initial ? [initial] : [];
+  sock.on("data", (c) => chunks.push(c));
+  sock.on("end", () => {
+    try {
+      const raw = Buffer.concat(chunks);
+      const idx = raw.indexOf("\r\n\r\n");
+      if (idx < 0) return fail(new Error("响应无 header 结束符"));
+      const head = raw.slice(0, idx).toString("latin1");
+      const status = parseInt((head.match(/^HTTP\/\d\.\d\s+(\d+)/) || [])[1] || "0", 10);
+      let body = raw.slice(idx + 4);
+      const enc = ((head.match(/content-encoding:\s*([^\r\n]+)/i) || [])[1] || "").trim().toLowerCase();
+      const isChunked = /transfer-encoding:\s*chunked/i.test(head);
+      if (isChunked) body = dechunk(body);
+      if (enc === "gzip") { try { body = zlib.gunzipSync(body); } catch (_) {} }
+      else if (enc === "deflate") { try { body = zlib.inflateSync(body); } catch (_) { try { body = zlib.inflateRawSync(body); } catch (_) {} } }
+      else if (enc === "br") { try { body = zlib.brotliDecompressSync(body); } catch (_) {} }
+      done({ statusCode: status, body: body.toString("utf8") });
+    } catch (e) { fail(e); }
+  });
+  sock.on("error", (e) => fail(e));
+}
+
+function dechunk(buf) {
+  const out = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf("\r\n", pos);
+    if (nl < 0) break;
+    const size = parseInt(buf.slice(pos, nl).toString("latin1").trim(), 16);
+    if (!size || Number.isNaN(size)) break;
+    out.push(buf.slice(nl + 2, nl + 2 + size));
+    pos = nl + 2 + size + 2;
+  }
+  return out.length ? Buffer.concat(out) : buf;
+}
+
+/** 直连（无代理）用原生 https/http，避免宿主 axios 环境差异 */
+function directGet(url) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const lib = u.protocol === "https:" ? https : http;
+    const req = lib.request({
+      hostname: u.hostname,
+      port: Number(u.port) || (u.protocol === "https:" ? 443 : 80),
+      path: `${u.pathname}${u.search}`,
+      method: "GET",
+      headers: buildHeaders(),
+      timeout: TIMEOUT,
+      rejectUnauthorized: false,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ statusCode: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", reject);
+    });
+    req.on("timeout", () => { req.destroy(new Error("请求超时")); });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** 统一网络出口：有代理走 CONNECT 隧道，否则直连 */
+async function netGet(url) {
   if (PROXY_CONF) {
-    if (PROXY_CONF.protocol === "socks5" || PROXY_CONF.protocol === "socks5h") {
-      // axios 需 socks-proxy-agent 才支持 socks；缺依赖时退化为 http 代理写法
+    if (PROXY_CONF.protocol === "socks5" || PROXY_CONF.protocol === "socks5h" || PROXY_CONF.protocol === "socks4") {
       try {
         const SocksProxyAgent = require("socks-proxy-agent");
-        cfg.httpsAgent = new SocksProxyAgent(`socks5://${PROXY_CONF.host}:${PROXY_CONF.port}`);
-        cfg.proxy = false;
-      } catch (_) {
-        cfg.proxy = { host: PROXY_CONF.host, port: PROXY_CONF.port, protocol: "http" };
-      }
-    } else {
-      cfg.proxy = { host: PROXY_CONF.host, port: PROXY_CONF.port, protocol: PROXY_CONF.protocol === "https" ? "https" : "http" };
+        const agent = new SocksProxyAgent(`${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}`);
+        return await new Promise((resolve, reject) => {
+          const u = new URL(url);
+          const req = https.request({
+            hostname: u.hostname, port: Number(u.port) || 443, path: `${u.pathname}${u.search}`,
+            method: "GET", headers: buildHeaders(), agent, timeout: TIMEOUT, rejectUnauthorized: false,
+          }, (res) => {
+            const cs = [];
+            res.on("data", (c) => cs.push(c));
+            res.on("end", () => resolve({ statusCode: res.statusCode || 0, body: Buffer.concat(cs).toString("utf8") }));
+          });
+          req.on("timeout", () => req.destroy(new Error("超时")));
+          req.on("error", reject);
+          req.end();
+        });
+      } catch (_) { /* 缺 socks 依赖则退化为 http 隧道 */ }
     }
+    return proxyTunnelGet(url, { ...PROXY_CONF, protocol: "http" });
   }
-  const res = await axios(cfg);
-  return { statusCode: Number(res.status) || 0, body: text(res.data) };
+  return directGet(url);
+}
+
+async function axiosGet(url) {
+  return netGet(url);
 }
 
 /** 宿主 SDK 请求（无 axios 或代理不可用时兜底） */
@@ -187,43 +321,47 @@ async function flareGet(url) {
   return { statusCode: 200, body: text(d.solution.response) };
 }
 
-/** 打印出口 IP/colo，用于判断是否被 CF 按地区拦截 */
+/** 打印出口 IP/colo，用于判断是否被 CF 按地区拦截（必须走同一条代理链路，否则看到的是宿主 IP） */
 async function logTrace() {
   try {
-    const r = await sdkGet(`${HOST}/cdn-cgi/trace`);
+    const r = await netGet(`${HOST}/cdn-cgi/trace`);
     if (r.statusCode === 200 && r.body) {
       const pick = (k) => (String(r.body).match(new RegExp(`^${k}=(.*)$`, "m")) || [])[1] || "";
       await log("info", `[trace] ip=${pick("ip")} loc=${pick("loc")} colo=${pick("colo")} warp=${pick("warp")}`);
     }
-  } catch (_) {}
+  } catch (e) {
+    await log("warn", `[trace] 获取失败: ${(e && e.message) || e}`);
+  }
 }
 
-/** 统一 GET：按 直连/代理 → 宿主SDK → FlareSolverr 顺序尝试 */
+/** 统一 GET：配了代理只用代理链路（SDK 不走代理，混用只会刷 403 噪音） */
 async function apiGet(path) {
   const p = path.startsWith("/") ? path : `/${path}`;
   let lastErr = null;
+  const chain = PROXY_CONF ? [netGet, flareGet] : [netGet, sdkGet, flareGet];
   for (const host of HOST_LIST) {
     const url = `${host}${p}`;
-    await log("info", `[request] ${url}${PROXY_CONF ? ` via ${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : ""}`);
-    for (const fn of [axiosGet, sdkGet, flareGet]) {
+    await log("info", `[request] ${url}${PROXY_CONF ? ` via ${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : " (direct)"}`);
+    for (const fn of chain) {
+      const label = fn === netGet ? (PROXY_CONF ? "proxy" : "direct") : fn.name;
       try {
         const r = await fn(url);
         if (r.statusCode === 200 && r.body && !isBlocked(r.statusCode, r.body)) return r.body;
         if (isBlocked(r.statusCode, r.body)) {
           lastErr = new Error(`CF blocked status=${r.statusCode}`);
-          await log("warn", `[request] ${fn.name} CF 拦截 status=${r.statusCode}`);
+          await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode}`);
           continue;
         }
         if (r.statusCode === 401 || /登录信息无效或已过期/.test(r.body)) {
           lastErr = new Error("401 登录态失效");
-          await log("warn", `[request] ${fn.name} 401 登录信息无效或已过期（请更新 XGSHORT_TOKEN / XGSHORT_COOKIE）`);
+          await log("warn", `[request] ${label} 401 登录信息无效或已过期（请更新 XGSHORT_TOKEN / XGSHORT_COOKIE）`);
           continue;
         }
         lastErr = new Error(`HTTP ${r.statusCode}`);
-        await log("warn", `[request] ${fn.name} HTTP ${r.statusCode} len=${r.body.length}`);
+        await log("warn", `[request] ${label} HTTP ${r.statusCode} len=${r.body.length}`);
       } catch (e) {
         lastErr = e;
-        await log("warn", `[request] ${fn.name} 异常: ${(e && e.message) || e}`);
+        await log("warn", `[request] ${label} 异常: ${(e && e.message) || e}`);
       }
     }
   }
