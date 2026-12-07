@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.3 修宿主 json cannot unmarshal string：stdout 消毒 + 并发闸门 403 退避重试）。
-// @version 1.2.3
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.4 守卫前置到 require 之前 + CF 403 诊断）。
+// @version 1.2.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -32,16 +32,6 @@
  * 【stdout 纪律】宿主通过 stdout 读 handler 返回的 JSON，脚本绝不向 stdout 写日志。
  */
 
-const OmniBox = require("omnibox_sdk");
-const runner = require("spider_runner");
-const http = require("http");
-const https = require("https");
-const net = require("net");
-const tls = require("tls");
-const zlib = require("zlib");
-let axios = null;
-try { axios = require("axios"); } catch (_) { axios = null; }
-
 /* ------------------------------------------------------------------ *
  * stdout 消毒：宿主用 stdout 读 handler 返回的 JSON 对象。
  * 但部分宿主版本的 omnibox_sdk.log 会把日志以 JSON.stringify 字符串写进
@@ -51,6 +41,8 @@ try { axios = require("axios"); } catch (_) { axios = null; }
  * 规则：完整 JSON 且为 string/number/boolean/null、或纯文本行 -> 改走 stderr；
  *       完整 JSON 且为 object/array -> 放行（runner 的响应）。
  * ------------------------------------------------------------------ */
+/* 必须在 require("omnibox_sdk") 之前安装：若 SDK 在 require 时就把
+ * process.stdout.write 绑定成常量，装晚了守卫永远拦不到它。 */
 (function installStdoutGuard() {
   try {
     if (!process || !process.stdout || process.stdout.__xgsGuard) return;
@@ -95,6 +87,16 @@ try { axios = require("axios"); } catch (_) { axios = null; }
   } catch (_) {}
 })();
 
+const OmniBox = require("omnibox_sdk");
+const runner = require("spider_runner");
+const http = require("http");
+const https = require("https");
+const net = require("net");
+const tls = require("tls");
+const zlib = require("zlib");
+let axios = null;
+try { axios = require("axios"); } catch (_) { axios = null; }
+
 const PREFIX = "[西瓜短剧]";
 const HOST = String(process.env.XGSHORT_HOST || "https://www.xgshort.com").replace(/\/+$/, "");
 const HOST_LIST = Array.from(new Set([HOST, "https://www.xgshort.com", "https://m.xgshort.com"].filter(Boolean)));
@@ -128,7 +130,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.3";
+const SCRIPT_VERSION = "1.2.4";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -380,11 +382,21 @@ async function flareGet(url) {
 /** 打印出口 IP/colo，用于判断是否被 CF 按地区拦截（必须走同一条代理链路，否则看到的是宿主 IP） */
 async function logTrace() {
   try {
-    const r = await netGet(`${HOST}/cdn-cgi/trace`);
-    if (r.statusCode === 200 && r.body) {
-      const pick = (k) => (String(r.body).match(new RegExp(`^${k}=(.*)$`, "m")) || [])[1] || "";
-      await log("info", `[trace] ip=${pick("ip")} loc=${pick("loc")} colo=${pick("colo")} warp=${pick("warp")}`);
+    const pick = (body, k) => (String(body).match(new RegExp(`^${k}=(.*)$`, "m")) || [])[1] || "";
+    const ips = [];
+    let last = null;
+    // 连打两次：出口 IP 若变化，说明代理是轮换池，cf_clearance 永远绑定不上 -> 必然 403
+    for (let i = 0; i < 2; i++) {
+      const r = await netGet(`${HOST}/cdn-cgi/trace`);
+      if (r.statusCode !== 200 || !r.body) break;
+      const ip = pick(r.body, "ip");
+      ips.push(ip);
+      last = r.body;
     }
+    if (!last) return;
+    const stable = ips.length >= 2 && ips[0] === ips[1];
+    await log("info", `[trace] ip=${pick(last, "ip")} loc=${pick(last, "loc")} colo=${pick(last, "colo")} warp=${pick(last, "warp")}`
+      + (ips.length >= 2 ? ` 出口${stable ? "稳定" : `会变(${ips.join(" -> ")})，cf_clearance 绑 IP 必然失效`}` : ""));
   } catch (e) {
     await log("warn", `[trace] 获取失败: ${(e && e.message) || e}`);
   }
@@ -413,6 +425,23 @@ function withGate(fn) {
 }
 
 /** 单次请求：按链路依次尝试，返回 {ok, body} 或抛错 */
+/** 从 CF 403 页面里提取诊断线索：是「IP/地区被封」还是「challenge/clearance 过期」 */
+function cfDiagnose(status, body) {
+  const b = String(body || "");
+  const bits = [];
+  const ray = (b.match(/cf-ray[^0-9a-z]*([0-9a-f]{8,}-[A-Z]{3})/i) || [])[1];
+  if (ray) bits.push(`ray=${ray}`);
+  const errCode = (b.match(/error code:\s*(\d{3})/i) || [])[1];
+  if (/Sorry, you have been blocked/i.test(b)) bits.push("判定=WAF硬封(IP/地区)");
+  else if (/Just a moment|Enable JavaScript and cookies|cf_chl_|challenge-platform/i.test(b)) bits.push("判定=JS挑战(clearance过期或UA不匹配)");
+  else if (errCode) bits.push(`判定=CF错误码 ${errCode}`);
+  else bits.push("判定=未知");
+  const title = (b.match(/<title[^>]*>([\s\S]{0,80}?)<\/title>/i) || [])[1];
+  if (title) bits.push(`title=${title.trim().replace(/\s+/g, " ")}`);
+  bits.push(`len=${b.length}`);
+  return bits.join(" ");
+}
+
 async function tryOnce(url, label0) {
   let lastErr = null;
   const chain = PROXY_CONF ? [netGet, flareGet] : [netGet, sdkGet, flareGet];
@@ -423,7 +452,7 @@ async function tryOnce(url, label0) {
       if (r.statusCode === 200 && r.body && !isBlocked(r.statusCode, r.body)) return { ok: true, body: r.body };
       if (isBlocked(r.statusCode, r.body)) {
         lastErr = new Error(`CF blocked status=${r.statusCode}`);
-        await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode}${label0 ? ` (${label0})` : ""}`);
+        await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode} ${cfDiagnose(r.statusCode, r.body)}${label0 ? ` (${label0})` : ""}`);
         continue;
       }
       if (r.statusCode === 401 || /登录信息无效或已过期/.test(r.body)) {
@@ -432,7 +461,7 @@ async function tryOnce(url, label0) {
         continue;
       }
       lastErr = new Error(`HTTP ${r.statusCode}`);
-      await log("warn", `[request] ${label} HTTP ${r.statusCode} len=${r.body.length}`);
+      await log("warn", `[request] ${label} HTTP ${r.statusCode} len=${r.body.length} ${text(r.body).slice(0, 160).replace(/\s+/g, " ")}`);
     } catch (e) {
       lastErr = e;
       await log("warn", `[request] ${label} 异常: ${(e && e.message) || e}`);
