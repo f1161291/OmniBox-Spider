@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.6 对齐 Chrome TLS 指纹 JA3：修同出口 IP 下浏览器 200、Node 403 WAF硬封）。
-// @version 1.2.6
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.7 修详情页没有播放按钮：选集接口失败仍给播放入口 + 递归提取分集 + play 页面兜底）。
+// @version 1.2.7
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -152,7 +152,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.6";
+const SCRIPT_VERSION = "1.2.7";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -688,9 +688,24 @@ async function category(params) {
 }
 
 /** 选集接口：/api/video/episodes?seriesShortId=X&page=1&size=5000（实抓确认） */
+/** 从任意对象里挑出「看起来像分集」的数组：元素含播放地址字段 */
+function findEpisodeArrays(root, depth = 0, out = [], seen = new Set()) {
+  if (!root || typeof root !== "object" || depth > 6 || seen.has(root)) return out;
+  seen.add(root);
+  if (Array.isArray(root)) {
+    if (root.length && root.some((x) => x && typeof x === "object" && EP_URL_KEYS.some((k) => x[k]))) out.push(root);
+    for (const it of root) findEpisodeArrays(it, depth + 1, out, seen);
+    return out;
+  }
+  for (const k of Object.keys(root)) findEpisodeArrays(root[k], depth + 1, out, seen);
+  return out;
+}
+
+const EP_URL_KEYS = ["playUrl", "videoUrl", "url", "m3u8", "mp4", "downloadUrl", "src", "video_url", "play_url", "fileUrl", "link"];
+
 function mapEpisodes(obj) {
   const data = obj && obj.data !== undefined ? obj.data : obj;
-  const arr = firstArray(
+  let arr = firstArray(
     data && data.list,
     data && data.episodes,
     data && data.episodeList,
@@ -698,10 +713,15 @@ function mapEpisodes(obj) {
     data && data.videos,
     Array.isArray(data) ? data : []
   );
+  // 结构兜底：已知位置都空时，递归找任意含播放地址字段的对象数组
+  if (!arr.length) {
+    const found = findEpisodeArrays(obj);
+    if (found.length) arr = found.sort((a, b) => b.length - a.length)[0];
+  }
   return arr.map((ep, i) => {
     const e = ep || {};
-    const url = text(pick(e, ["playUrl", "videoUrl", "url", "m3u8", "mp4", "downloadUrl", "src", "video_url", "play_url"]));
-    const name = text(pick(e, ["title", "name", "episodeTitle", "episodeName"])) || `第${i + 1}集`;
+    const url = text(pick(e, EP_URL_KEYS));
+    const name = text(pick(e, ["title", "name", "episodeTitle", "episodeName", "epName", "sort"])) || `第${i + 1}集`;
     return { name, url: absUrl(url) || url };
   }).filter((x) => x.url);
 }
@@ -710,33 +730,86 @@ async function detail(params) {
   const p = (typeof params === "string") ? { videoId: params } : (params || {});
   const id = text(p.videoId || p.vod_id || p.id);
   if (!id) return { list: [] };
+  // 先用首页缓存补元数据（选集接口挂了也能显示封面/简介）
+  const cached = await findInHomeCache(id);
+  let obj = null;
+  let eps = [];
   try {
-    const obj = await getJson(`/api/video/episodes?seriesShortId=${encodeURIComponent(id)}&page=1&size=${EP_SIZE}`);
-    const data = obj && obj.data !== undefined ? obj.data : obj;
-    const meta = (data && (data.series || data.seriesInfo || data.info)) || data || {};
-    const eps = mapEpisodes(obj);
-    const title = text(pick(meta, ["title", "name", "seriesName"])) || `西瓜短剧 ${id}`;
-    const pic = absUrl(pick(meta, ["coverUrl", "cover", "image", "poster"]));
-    const sources = eps.length
-      ? [{ name: "西瓜短剧", episodes: eps.map((e) => ({ name: e.name, playId: e.url })) }]
-      : [];
-    await log("info", `detail id=${id} title=${title.slice(0, 30)} episodes=${eps.length}`);
-    return {
-      list: [{
-        vod_id: id,
-        vod_name: title,
-        vod_pic: pic,
-        vod_content: text(pick(meta, ["description", "desc", "intro"])),
-        vod_remarks: eps.length ? `共${eps.length}集` : "",
-        vod_play_sources: sources,
-        vod_play_from: sources.length ? "西瓜短剧" : "",
-        vod_play_url: eps.length ? eps.map((e) => `${e.name}$${e.url}`).join("#") : "",
-      }],
-    };
+    obj = await getJson(`/api/video/episodes?seriesShortId=${encodeURIComponent(id)}&page=1&size=${EP_SIZE}`);
+    eps = mapEpisodes(obj);
+    // 诊断：把响应骨架打出来，便于判断选集藏在哪一层
+    const shape = describeShape(obj);
+    await log("info", `detail id=${id} episodes=${eps.length} resp=${shape}`);
+    if (!eps.length) {
+      await log("warn", `detail id=${id} 选集解析为空，响应片段: ${text(JSON.stringify(obj)).slice(0, 300)}`);
+    }
   } catch (e) {
-    await log("error", `detail ${(e && e.message) || e}`);
-    return { list: [] };
+    await log("warn", `detail id=${id} 选集接口失败: ${(e && e.message) || e}`);
   }
+  const data = obj && obj.data !== undefined ? obj.data : obj;
+  const meta = (data && (data.series || data.seriesInfo || data.info)) || data || {};
+  const title = text(pick(meta, ["title", "name", "seriesName"]))
+    || text(pick(cached || {}, ["vod_name"])) || `西瓜短剧 ${id}`;
+  const pic = absUrl(pick(meta, ["coverUrl", "cover", "image", "poster"]))
+    || text(pick(cached || {}, ["vod_pic"])) || "";
+  const intro = text(pick(meta, ["description", "desc", "intro"]))
+    || text(pick(cached || {}, ["vod_content"])) || "";
+
+  // 关键兜底：选集拿不到时，仍然给一个播放入口（playId=剧集ID），
+  // play() 会再尝试取选集，避免「详情页没有播放按钮」。
+  const episodes = eps.length
+    ? eps.map((e) => ({ name: e.name, playId: e.url }))
+    : [{ name: "播放", playId: id }];
+  const sources = [{ name: "西瓜短剧", episodes }];
+  const playUrl = eps.length
+    ? eps.map((e) => `${e.name}$${e.url}`).join("#")
+    : `播放$${id}`;
+
+  await log("info", `detail id=${id} title=${title.slice(0, 30)} episodes=${eps.length} fallback=${eps.length ? "no" : "yes"}`);
+  return {
+    list: [{
+      vod_id: id,
+      vod_name: title,
+      vod_pic: pic,
+      vod_content: intro,
+      vod_remarks: eps.length ? `共${eps.length}集` : (text(pick(cached || {}, ["vod_remarks"])) || "点击播放获取分集"),
+      vod_play_sources: sources,
+      vod_play_from: "西瓜短剧",
+      vod_play_url: playUrl,
+    }],
+  };
+}
+
+/** 描述 JSON 骨架：便于判断分集数据藏在哪一层 */
+function describeShape(v, depth = 0, maxDepth = 3) {
+  if (v === null || v === undefined) return String(v);
+  if (Array.isArray(v)) {
+    return depth >= maxDepth ? `[${v.length}]` : `[${v.length}]${v.length ? "(" + describeShape(v[0], depth + 1, maxDepth) + ")" : ""}`;
+  }
+  if (typeof v === "object") {
+    if (depth >= maxDepth) return "{...}";
+    const keys = Object.keys(v);
+    const show = keys.slice(0, 12);
+    return "{" + show.map((k) => `${k}:${describeShape(v[k], depth + 1, maxDepth)}`).join(",") + (keys.length > 12 ? ",..." : "") + "}";
+  }
+  const t = typeof v;
+  if (t === "string") return v.length > 24 ? `"${v.slice(0, 24)}…"` : `"${v}"`;
+  return String(v);
+}
+
+/** 在首页/分类缓存里找这部剧（detail 兜底元数据用） */
+const HOME_CACHE = { at: 0, items: [] };
+const HOME_CACHE_TTL = 5 * 60 * 1000;
+
+async function findInHomeCache(id) {
+  try {
+    if (Date.now() - HOME_CACHE.at > HOME_CACHE_TTL || !HOME_CACHE.items.length) {
+      const obj = await getJson(`/api/home/gethomemodules?channeid=${encodeURIComponent(CHANNEL)}`);
+      HOME_CACHE.items = moduleVideos(extractModules(obj));
+      HOME_CACHE.at = Date.now();
+    }
+    return HOME_CACHE.items.find((v) => v.vod_id === id) || null;
+  } catch (_) { return null; }
 }
 
 async function search(params) {
@@ -783,35 +856,65 @@ async function search(params) {
   }
 }
 
+const MEDIA_RE = /\.(m3u8|mp4|flv|mkv|ts|mov|webm)(\?|#|$)/i;
+function looksMedia(u) { return MEDIA_RE.test(String(u || "")); }
+
+function playResult(urls) {
+  return {
+    urls: urls.map((u) => (typeof u === "string" ? { name: "西瓜短剧", url: u } : u)),
+    flag: "西瓜短剧",
+    header: { "User-Agent": UA, Referer: `${HOST}/` },
+    parse: 0,
+  };
+}
+
 async function play(params) {
   const p = (typeof params === "string") ? { playId: params } : (params || {});
   const pid = text(p.playId || p.url || p.id);
-  if (!pid) return { urls: [], flag: "西瓜短剧", header: {}, parse: 0 };
-  // playId 已是媒体直链
-  if (/^https?:\/\//i.test(pid)) {
+  if (!pid) return playResult([]);
+
+  // 1) 媒体直链：直接透传
+  if (/^https?:\/\//i.test(pid) && looksMedia(pid)) {
     await log("info", `play 直链 ${pid.slice(0, 90)}`);
-    return {
-      urls: [{ name: "西瓜短剧", url: pid }],
-      flag: "西瓜短剧",
-      header: { "User-Agent": UA, Referer: `${HOST}/` },
-      parse: 0,
-    };
+    return playResult([pid]);
   }
-  // playId 是剧集 shortId：现取选集拿第一集
-  try {
-    const obj = await getJson(`/api/video/episodes?seriesShortId=${encodeURIComponent(pid)}&page=1&size=${EP_SIZE}`);
-    const eps = mapEpisodes(obj);
-    if (eps.length) {
-      await log("info", `play series=${pid} 取首集 ${eps[0].url.slice(0, 90)}`);
-      return {
-        urls: eps.map((e) => ({ name: e.name, url: e.url })),
-        flag: "西瓜短剧",
-        header: { "User-Agent": UA, Referer: `${HOST}/` },
-        parse: 0,
-      };
+
+  // 2) 剧集 ID（或剧集页 URL）→ 选集接口
+  const seriesId = /^https?:\/\//i.test(pid)
+    ? (pid.match(/\/series\/([A-Za-z0-9]+)/) || [])[1] || ""
+    : pid;
+
+  if (seriesId) {
+    try {
+      const obj = await getJson(`/api/video/episodes?seriesShortId=${encodeURIComponent(seriesId)}&page=1&size=${EP_SIZE}`);
+      const eps = mapEpisodes(obj);
+      await log("info", `play series=${seriesId} episodes=${eps.length}`);
+      if (eps.length) return playResult(eps.map((e) => ({ name: e.name, url: e.url })));
+    } catch (e) {
+      await log("warn", `play 选集接口失败: ${(e && e.message) || e}`);
     }
-  } catch (e) {
-    await log("error", `play ${(e && e.message) || e}`);
+    // 3) 兜底：抓剧集页 HTML，从内联 JSON / 脚本里正则找媒体地址
+    try {
+      const html = await apiGet(`/series/${encodeURIComponent(seriesId)}`);
+      const found = Array.from(new Set(
+        (String(html).match(/https?:\/\/[^"'\s\\<>]+?\.(?:m3u8|mp4)(?:\?[^"'\s\\<>]*)?/gi) || [])
+          .map((u) => u.replace(/\\\//g, "/"))
+      ));
+      if (found.length) {
+        await log("info", `play series=${seriesId} 页面提取 ${found.length} 条`);
+        return playResult(found);
+      }
+      await log("warn", `play series=${seriesId} 页面无可提取媒体地址`);
+    } catch (e) {
+      await log("warn", `play 页面兜底失败: ${(e && e.message) || e}`);
+    }
   }
-  return { urls: [], flag: "西瓜短剧", header: {}, parse: 0 };
+
+  // 4) 非媒体 URL 交给宿主嗅探
+  if (/^https?:\/\//i.test(pid)) {
+    await log("info", `play 交给宿主嗅探 ${pid.slice(0, 90)}`);
+    return { urls: [{ name: "西瓜短剧", url: pid }], flag: "西瓜短剧", header: { "User-Agent": UA, Referer: `${HOST}/` }, parse: 1 };
+  }
+  await log("warn", `play 无法解析 ${pid}`);
+  return playResult([]);
 }
