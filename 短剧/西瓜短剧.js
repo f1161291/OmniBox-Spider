@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.5 fd 级 stdout 重定向：修 SDK 用 fs.writeSync(1) 绕过 stdout.write 导致 json cannot unmarshal string）。
-// @version 1.2.5
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.6 对齐 Chrome TLS 指纹 JA3：修同出口 IP 下浏览器 200、Node 403 WAF硬封）。
+// @version 1.2.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -152,7 +152,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.5";
+const SCRIPT_VERSION = "1.2.6";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -275,7 +275,7 @@ function proxyTunnelGet(url, proxy) {
         }
         socket.removeListener("data", onData);
         const rest = buf.slice(idx + 4);
-        const tlsSock = tls.connect({ socket, servername: host, rejectUnauthorized: false }, () => {
+        const tlsSock = tls.connect({ socket, servername: host, rejectUnauthorized: false, ...CHROME_TLS }, () => {
           const req = `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nConnection: close\r\nAccept-Encoding: gzip, deflate, br\r\n${Object.entries(buildHeaders()).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`;
           tlsSock.write(req);
           if (rest.length) collectRaw(tlsSock, done, fail, rest);
@@ -328,6 +328,53 @@ function dechunk(buf) {
 }
 
 /** 直连（无代理）用原生 https/http，避免宿主 axios 环境差异 */
+/**
+ * 浏览器 TLS 指纹对齐（关键）。
+ * Node 的 ClientHello（cipher 顺序、扩展集合、椭圆曲线偏好）与 Chrome 差异极大，
+ * Cloudflare 对 API 端点做 JA3/JA4 指纹识别，Node 默认指纹直接被判成机器人，
+ * 表现为「同一个出口 IP，浏览器 200、Node 403 WAF硬封」。
+ * 这里把 tls.connect 的参数对齐到 Chrome 134 的典型集合。
+ */
+const CHROME_TLS = {
+  // 与 Chrome 134 一致的 cipher 顺序（TLS1.3 在前，TLS1.2 ECDHE 组在后）
+  ciphers: [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    "ECDHE-RSA-AES128-SHA",
+    "ECDHE-RSA-AES256-SHA",
+    "AES128-GCM-SHA256",
+    "AES256-GCM-SHA384",
+    "AES128-SHA",
+    "AES256-SHA",
+  ].join(":"),
+  // Chrome 支持的组顺序：X25519 优先，然后 P-256，最后 P-384
+  ecdhCurve: "X25519:P-256:P-384",
+  // TLS1.2 的签名算法顺序（Chrome 把 RSA-PSS 放最前）
+  sigalgs: [
+    "rsa_pss_rsae_sha256",
+    "rsa_pss_rsae_sha384",
+    "rsa_pss_rsae_sha512",
+    "ecdsa_secp256r1_sha256",
+    "rsa_pkcs1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "rsa_pkcs1_sha384",
+    "rsa_pkcs1_sha512",
+  ].join(":"),
+  minVersion: "TLSv1.2",
+  maxVersion: "TLSv1.3",
+  // 只协商 http/1.1：本脚本用原始文本发 HTTP/1.1 请求，
+  // 若 ALPN 谈成 h2 会拿到 HTTP/2 帧而解析失败。JA3 指纹主要看
+  // cipher/扩展/曲线，ALPN 影响很小，这里优先保证请求能跑通。
+  ALPNProtocols: ["http/1.1"],
+};
+
 function directGet(url) {
   return new Promise((resolve, reject) => {
     let u;
@@ -338,6 +385,7 @@ function directGet(url) {
       port: Number(u.port) || (u.protocol === "https:" ? 443 : 80),
       path: `${u.pathname}${u.search}`,
       method: "GET",
+      ...(u.protocol === "https:" ? CHROME_TLS : {}),
       headers: buildHeaders(),
       timeout: TIMEOUT,
       rejectUnauthorized: false,
