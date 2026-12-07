@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.4 守卫前置到 require 之前 + CF 403 诊断）。
-// @version 1.2.4
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.5 fd 级 stdout 重定向：修 SDK 用 fs.writeSync(1) 绕过 stdout.write 导致 json cannot unmarshal string）。
+// @version 1.2.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -47,6 +47,24 @@
   try {
     if (!process || !process.stdout || process.stdout.__xgsGuard) return;
     process.stdout.__xgsGuard = true;
+    /* 第二道闸：SDK 可能用 fs.writeSync(1, ...) 直接写 fd 1，绕过 stdout.write。
+     * 把 fs.writeSync/write 对 fd 1 的写入重定向到 fd 2（stderr）。 */
+    try {
+      const fs = require("fs");
+      if (!fs.__xgsFdGuard) {
+        fs.__xgsFdGuard = true;
+        const origWriteSync = fs.writeSync.bind(fs);
+        const origWrite = fs.write.bind(fs);
+        fs.writeSync = function (fd, ...rest) {
+          if (fd === 1) fd = 2;
+          return origWriteSync(fd, ...rest);
+        };
+        fs.write = function (fd, ...rest) {
+          if (fd === 1) fd = 2;
+          return origWrite(fd, ...rest);
+        };
+      }
+    } catch (_) {}
     const origOut = process.stdout.write.bind(process.stdout);
     const origErr = process.stderr.write.bind(process.stderr);
     const state = { inJson: false, pending: "" };
@@ -55,6 +73,9 @@
     };
     const parseOk = (t) => { try { JSON.parse(t); return true; } catch (_) { return false; } };
     const looksJson = (t) => /^\s*\{/.test(t) || /^\s*\[\s*(?:\{|-?\d|"|true|false|null|\])/.test(t);
+    // JSON 标量行（"..." / 123 / true / null）：SDK 把日志 JSON.stringify 成字符串时就是这种，
+    // 一定不是响应对象，直接转 stderr。
+    const looksScalar = (t) => /^\s*"/.test(t) || /^\s*(?:-?\d+(?:\.\d+)?|true|false|null)\s*$/.test(t);
     // 识别 SDK 日志信封：{level,message,...} / {time,level,msg} 之类，一律不算响应
     const LOG_KEYS = new Set(["level", "message", "msg", "time", "timestamp", "ts", "logger", "caller", "error", "stack"]);
     const isLogEnvelope = (v) => {
@@ -71,6 +92,7 @@
         if (parseOk(state.pending)) { state.inJson = false; state.pending = ""; }
         return origOut(chunk, encoding, cb);
       }
+      if (looksScalar(text)) return toErr(chunk, encoding, cb);
       if (looksJson(text)) {
         if (parseOk(text)) {
           let v;
@@ -130,7 +152,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.4";
+const SCRIPT_VERSION = "1.2.5";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
