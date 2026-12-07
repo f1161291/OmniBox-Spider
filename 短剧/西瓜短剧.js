@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.1 修代理 TLS 报错）。
-// @version 1.2.1
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.2 修代理 TLS 报错 + 版本自报日志）。
+// @version 1.2.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -73,6 +73,9 @@ module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
 
 /* ---------------- 基础工具 ---------------- */
+
+/** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
+const SCRIPT_VERSION = "1.2.2";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -339,6 +342,7 @@ async function apiGet(path) {
   const p = path.startsWith("/") ? path : `/${path}`;
   let lastErr = null;
   const chain = PROXY_CONF ? [netGet, flareGet] : [netGet, sdkGet, flareGet];
+  await log("info", `[v${SCRIPT_VERSION}] proxy=${PROXY_CONF ? `${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : "none"} token=${TOKEN ? "yes" : "no"} cookie=${COOKIE ? "yes" : "no"}`);
   for (const host of HOST_LIST) {
     const url = `${host}${p}`;
     await log("info", `[request] ${url}${PROXY_CONF ? ` via ${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : " (direct)"}`);
