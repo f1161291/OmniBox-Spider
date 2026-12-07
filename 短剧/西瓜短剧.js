@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.2 修代理 TLS 报错 + 版本自报日志）。
-// @version 1.2.2
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.3 修宿主 json cannot unmarshal string：stdout 消毒 + 并发闸门 403 退避重试）。
+// @version 1.2.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -42,6 +42,59 @@ const zlib = require("zlib");
 let axios = null;
 try { axios = require("axios"); } catch (_) { axios = null; }
 
+/* ------------------------------------------------------------------ *
+ * stdout 消毒：宿主用 stdout 读 handler 返回的 JSON 对象。
+ * 但部分宿主版本的 omnibox_sdk.log 会把日志以 JSON.stringify 字符串写进
+ * 同一个 stdout，Go 侧先读到字符串就报：
+ *   json: cannot unmarshal string into Go value of type
+ *   models.SpiderHomeResponse / models.SpiderCategoryResponse
+ * 规则：完整 JSON 且为 string/number/boolean/null、或纯文本行 -> 改走 stderr；
+ *       完整 JSON 且为 object/array -> 放行（runner 的响应）。
+ * ------------------------------------------------------------------ */
+(function installStdoutGuard() {
+  try {
+    if (!process || !process.stdout || process.stdout.__xgsGuard) return;
+    process.stdout.__xgsGuard = true;
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    const state = { inJson: false, pending: "" };
+    const toErr = (chunk, encoding, cb) => {
+      try { return origErr(chunk, encoding, cb); } catch (_) { return true; }
+    };
+    const parseOk = (t) => { try { JSON.parse(t); return true; } catch (_) { return false; } };
+    const looksJson = (t) => /^\s*\{/.test(t) || /^\s*\[\s*(?:\{|-?\d|"|true|false|null|\])/.test(t);
+    // 识别 SDK 日志信封：{level,message,...} / {time,level,msg} 之类，一律不算响应
+    const LOG_KEYS = new Set(["level", "message", "msg", "time", "timestamp", "ts", "logger", "caller", "error", "stack"]);
+    const isLogEnvelope = (v) => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      const keys = Object.keys(v);
+      if (!keys.length) return false;
+      if (!keys.every((k) => LOG_KEYS.has(k))) return false;
+      return keys.includes("level") || keys.includes("message") || keys.includes("msg");
+    };
+    process.stdout.write = function (chunk, encoding, cb) {
+      const text = String(chunk == null ? "" : chunk);
+      if (state.inJson) {
+        state.pending += text;
+        if (parseOk(state.pending)) { state.inJson = false; state.pending = ""; }
+        return origOut(chunk, encoding, cb);
+      }
+      if (looksJson(text)) {
+        if (parseOk(text)) {
+          let v;
+          try { v = JSON.parse(text); } catch (_) { v = undefined; }
+          if (v !== null && typeof v === "object" && !isLogEnvelope(v)) return origOut(chunk, encoding, cb);
+          return toErr(chunk, encoding, cb);
+        }
+        state.inJson = true;
+        state.pending = text;
+        return origOut(chunk, encoding, cb);
+      }
+      return toErr(chunk, encoding, cb);
+    };
+  } catch (_) {}
+})();
+
 const PREFIX = "[西瓜短剧]";
 const HOST = String(process.env.XGSHORT_HOST || "https://www.xgshort.com").replace(/\/+$/, "");
 const HOST_LIST = Array.from(new Set([HOST, "https://www.xgshort.com", "https://m.xgshort.com"].filter(Boolean)));
@@ -75,7 +128,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.2";
+const SCRIPT_VERSION = "1.2.3";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -338,35 +391,74 @@ async function logTrace() {
 }
 
 /** 统一 GET：配了代理只用代理链路（SDK 不走代理，混用只会刷 403 噪音） */
-async function apiGet(path) {
-  const p = path.startsWith("/") ? path : `/${path}`;
+/* 串行闸门 + 最小间隔：宿主会并发调用 category(1/2/3/4)，
+ * Cloudflare 对同 IP 突发请求直接返 403，必须排队错峰。 */
+const REQ_MIN_GAP = Math.max(0, parseInt(process.env.XGSHORT_MIN_GAP || "700", 10) || 700);
+const REQ_MAX_RETRY = Math.max(1, parseInt(process.env.XGSHORT_RETRY || "3", 10) || 3);
+let reqChain = Promise.resolve();
+let lastReqAt = 0;
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+/** 全局串行：同一时刻只有一个请求在飞，且相邻请求至少间隔 REQ_MIN_GAP 毫秒 */
+function withGate(fn) {
+  const run = async () => {
+    const wait = REQ_MIN_GAP - (Date.now() - lastReqAt);
+    if (wait > 0) await sleep(wait);
+    try { return await fn(); } finally { lastReqAt = Date.now(); }
+  };
+  const p = reqChain.then(run, run);
+  reqChain = p.catch(() => {});
+  return p;
+}
+
+/** 单次请求：按链路依次尝试，返回 {ok, body} 或抛错 */
+async function tryOnce(url, label0) {
   let lastErr = null;
   const chain = PROXY_CONF ? [netGet, flareGet] : [netGet, sdkGet, flareGet];
+  for (const fn of chain) {
+    const label = fn === netGet ? (PROXY_CONF ? "proxy" : "direct") : fn.name;
+    try {
+      const r = await fn(url);
+      if (r.statusCode === 200 && r.body && !isBlocked(r.statusCode, r.body)) return { ok: true, body: r.body };
+      if (isBlocked(r.statusCode, r.body)) {
+        lastErr = new Error(`CF blocked status=${r.statusCode}`);
+        await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode}${label0 ? ` (${label0})` : ""}`);
+        continue;
+      }
+      if (r.statusCode === 401 || /登录信息无效或已过期/.test(r.body)) {
+        lastErr = new Error("401 登录态失效");
+        await log("warn", `[request] ${label} 401 登录信息无效或已过期（请更新 XGSHORT_TOKEN / XGSHORT_COOKIE）`);
+        continue;
+      }
+      lastErr = new Error(`HTTP ${r.statusCode}`);
+      await log("warn", `[request] ${label} HTTP ${r.statusCode} len=${r.body.length}`);
+    } catch (e) {
+      lastErr = e;
+      await log("warn", `[request] ${label} 异常: ${(e && e.message) || e}`);
+    }
+  }
+  return { ok: false, err: lastErr };
+}
+
+async function apiGet(path) {
+  const p = path.startsWith("/") ? path : `/${path}`;
   await log("info", `[v${SCRIPT_VERSION}] proxy=${PROXY_CONF ? `${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : "none"} token=${TOKEN ? "yes" : "no"} cookie=${COOKIE ? "yes" : "no"}`);
+  let lastErr = null;
   for (const host of HOST_LIST) {
     const url = `${host}${p}`;
-    await log("info", `[request] ${url}${PROXY_CONF ? ` via ${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : " (direct)"}`);
-    for (const fn of chain) {
-      const label = fn === netGet ? (PROXY_CONF ? "proxy" : "direct") : fn.name;
-      try {
-        const r = await fn(url);
-        if (r.statusCode === 200 && r.body && !isBlocked(r.statusCode, r.body)) return r.body;
-        if (isBlocked(r.statusCode, r.body)) {
-          lastErr = new Error(`CF blocked status=${r.statusCode}`);
-          await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode}`);
-          continue;
-        }
-        if (r.statusCode === 401 || /登录信息无效或已过期/.test(r.body)) {
-          lastErr = new Error("401 登录态失效");
-          await log("warn", `[request] ${label} 401 登录信息无效或已过期（请更新 XGSHORT_TOKEN / XGSHORT_COOKIE）`);
-          continue;
-        }
-        lastErr = new Error(`HTTP ${r.statusCode}`);
-        await log("warn", `[request] ${label} HTTP ${r.statusCode} len=${r.body.length}`);
-      } catch (e) {
-        lastErr = e;
-        await log("warn", `[request] ${label} 异常: ${(e && e.message) || e}`);
-      }
+    for (let attempt = 1; attempt <= REQ_MAX_RETRY; attempt++) {
+      await log("info", `[request] ${url}${PROXY_CONF ? ` via ${PROXY_CONF.protocol}://${PROXY_CONF.host}:${PROXY_CONF.port}` : " (direct)"}${attempt > 1 ? ` 第${attempt}次` : ""}`);
+      const r = await withGate(() => tryOnce(url, attempt > 1 ? `retry#${attempt}` : ""));
+      if (r.ok) return r.body;
+      lastErr = r.err;
+      // 只有 CF 拦截/网络异常才退避重试；401/其它 4xx 是确定性的，重试无意义
+      const msg = String((r.err && r.err.message) || "");
+      const retryable = /CF blocked|ECONNRESET|ETIMEDOUT|socket hang up|EPIPE|HTTP 5\d\d/i.test(msg);
+      if (!retryable || attempt === REQ_MAX_RETRY) break;
+      const backoff = 1200 * attempt;
+      await log("info", `[request] ${backoff}ms 退避后重试（${msg}）`);
+      await sleep(backoff);
     }
   }
   await logTrace();
