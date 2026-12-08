@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.8 修真网 88 集只有 shortId 无 URL 导致 episodes=0：分集用 shortId 作 playId + mediaUrl 白名单 + stdout 完整缓冲修 unmarshal string）。
-// @version 1.2.8
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.9 修播放链路：分集 shortId 走 episodeShortId 端点换取地址 + 全文正则捞 .m3u8/.mp4 地址兜底）。
+// @version 1.2.9
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -188,7 +188,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.8";
+const SCRIPT_VERSION = "1.2.9";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -936,6 +936,27 @@ function playResult(urls) {
   };
 }
 
+/**
+ * 从任意响应对象全文提取媒体地址——不依赖字段名。
+ * 把整个对象 JSON.stringify 后正则捞 http(s) 的 .m3u8/.mp4/.flv 地址，
+ * 处理 JSON 里的 \/ 转义。字段名未知时这是最稳的兜底。
+ */
+function extractMediaUrls(obj) {
+  let raw;
+  try { raw = typeof obj === "string" ? obj : JSON.stringify(obj); } catch (_) { return []; }
+  if (!raw) return [];
+  raw = raw.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+  const re = /https?:\/\/[^"'\s<>\\]+?\.(?:m3u8|mp4|flv|mkv|ts|mov|webm)(?:\?[^"'\s<>]*)?/gi;
+  const out = [];
+  const seen = new Set();
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const u = m[0].replace(/[,}\\]+$/, "");
+    if (!seen.has(u)) { seen.add(u); out.push(u); }
+  }
+  return out;
+}
+
 async function play(params) {
   const p = (typeof params === "string") ? { playId: params } : (params || {});
   const pid = text(p.playId || p.url || p.id);
@@ -947,32 +968,47 @@ async function play(params) {
     return playResult([pid]);
   }
 
-  // 2) 剧集 ID（或剧集页 URL）→ 选集接口
+  // 2) 剧集页 URL → 抽 ID
   const seriesId = /^https?:\/\//i.test(pid)
-    ? (pid.match(/\/series\/([A-Za-z0-9]+)/) || [])[1] || ""
+    ? ((pid.match(/\/series\/([A-Za-z0-9]+)/) || [])[1] || "")
     : pid;
 
   if (seriesId) {
-    try {
-      const obj = await getJson(`/api/video/episodes?seriesShortId=${encodeURIComponent(seriesId)}&page=1&size=${EP_SIZE}`);
-      const eps = mapEpisodes(obj);
-      await log("info", `play series=${seriesId} episodes=${eps.length}`);
-      if (eps.length) return playResult(eps.map((e) => ({ name: e.name, url: e.url })));
-    } catch (e) {
-      await log("warn", `play 选集接口失败: ${(e && e.message) || e}`);
+    // 候选请求：pid 可能是分集 shortId（用户点某一集），也可能是剧集 shortId。
+    // 两种参数名都试，取第一个能捞出地址的。
+    const candidates = [
+      `/api/video/episodes?episodeShortId=${encodeURIComponent(seriesId)}&page=1&size=${EP_SIZE}`,
+      `/api/video/episodes?seriesShortId=${encodeURIComponent(seriesId)}&page=1&size=${EP_SIZE}`,
+    ];
+    for (const path of candidates) {
+      try {
+        const obj = await getJson(path);
+        // a) 全文正则捞地址（字段名未知时最稳）
+        const found = extractMediaUrls(obj);
+        if (found.length) {
+          await log("info", `play ${seriesId} ${path.split("?")[0]} 全文提取 ${found.length} 条: ${found[0].slice(0, 90)}`);
+          return playResult(found);
+        }
+        // b) 结构化解析：只取带 URL 的分集
+        const eps = mapEpisodes(obj).filter((e) => e.url);
+        if (eps.length) {
+          await log("info", `play ${seriesId} ${path.split("?")[0]} 结构化 ${eps.length} 集`);
+          return playResult(eps.map((e) => ({ name: e.name, url: e.url })));
+        }
+        await log("warn", `play ${seriesId} ${path.split("?")[0]} 无地址`);
+      } catch (e) {
+        await log("warn", `play ${path.split("?")[0]} 失败: ${(e && e.message) || e}`);
+      }
     }
-    // 3) 兜底：抓剧集页 HTML，从内联 JSON / 脚本里正则找媒体地址
+    // 3) 兜底：抓剧集页 HTML，正则找媒体地址
     try {
       const html = await apiGet(`/series/${encodeURIComponent(seriesId)}`);
-      const found = Array.from(new Set(
-        (String(html).match(/https?:\/\/[^"'\s\\<>]+?\.(?:m3u8|mp4)(?:\?[^"'\s\\<>]*)?/gi) || [])
-          .map((u) => u.replace(/\\\//g, "/"))
-      ));
+      const found = extractMediaUrls(html);
       if (found.length) {
-        await log("info", `play series=${seriesId} 页面提取 ${found.length} 条`);
+        await log("info", `play ${seriesId} 页面提取 ${found.length} 条`);
         return playResult(found);
       }
-      await log("warn", `play series=${seriesId} 页面无可提取媒体地址`);
+      await log("warn", `play ${seriesId} 页面无可提取媒体地址`);
     } catch (e) {
       await log("warn", `play 页面兜底失败: ${(e && e.message) || e}`);
     }
