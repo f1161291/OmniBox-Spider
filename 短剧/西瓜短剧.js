@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
-// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.7 修详情页没有播放按钮：选集接口失败仍给播放入口 + 递归提取分集 + play 页面兜底）。
-// @version 1.2.7
+// @description 西瓜短剧 xgshort.com（Vue SPA + Express API）：首页模块/分类/搜索/详情选集/播放。接口需 Bearer token + cf_clearance；XGSHORT_PROXY 走手工 CONNECT 隧道绕 Cloudflare 地区封禁（v1.2.8 修真网 88 集只有 shortId 无 URL 导致 episodes=0：分集用 shortId 作 playId + mediaUrl 白名单 + stdout 完整缓冲修 unmarshal string）。
+// @version 1.2.8
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/西瓜短剧.js
 // @dependencies axios
 
@@ -85,12 +85,40 @@
       if (!keys.every((k) => LOG_KEYS.has(k))) return false;
       return keys.includes("level") || keys.includes("message") || keys.includes("msg");
     };
+    /* 关键：不完整的 JSON 分片【绝不能】先写 stdout 再等后续。
+     * 之前那版一遇到 parse 失败就 state.inJson=true 并立刻 origOut(chunk)，
+     * 于是「多行日志拼在同一个 chunk」这种情况被原样写进 stdout，宿主读到的
+     * 第一段就成了字符串 → json: cannot unmarshal string。
+     * 现在改成：先缓冲到 pending，只有整段能 JSON.parse 且不是日志信封才放行到
+     * stdout；超过 MAX_PENDING 或明显不是 JSON 的一律转 stderr。 */
+    const MAX_PENDING = 4 * 1024 * 1024;
+    const flushPending = () => {
+      if (!state.pending) return;
+      const text = state.pending;
+      state.pending = "";
+      if (parseOk(text)) {
+        let v;
+        try { v = JSON.parse(text); } catch (_) { v = undefined; }
+        if (v !== null && typeof v === "object" && !isLogEnvelope(v)) {
+          origOut(text);
+          return;
+        }
+      }
+      toErr(text);
+    };
     process.stdout.write = function (chunk, encoding, cb) {
       const text = String(chunk == null ? "" : chunk);
+      // 已经在攒分片：继续攒，攒到能解析再决定去处
       if (state.inJson) {
         state.pending += text;
-        if (parseOk(state.pending)) { state.inJson = false; state.pending = ""; }
-        return origOut(chunk, encoding, cb);
+        if (parseOk(state.pending)) {
+          state.inJson = false;
+          flushPending();
+        } else if (state.pending.length > MAX_PENDING) {
+          state.inJson = false;
+          flushPending();
+        }
+        return true;
       }
       if (looksScalar(text)) return toErr(chunk, encoding, cb);
       if (looksJson(text)) {
@@ -100,12 +128,20 @@
           if (v !== null && typeof v === "object" && !isLogEnvelope(v)) return origOut(chunk, encoding, cb);
           return toErr(chunk, encoding, cb);
         }
+        // 可能是 JSON 分片，也可能是多行日志：先攒着，不要急着写 stdout
         state.inJson = true;
         state.pending = text;
-        return origOut(chunk, encoding, cb);
+        return true;
       }
       return toErr(chunk, encoding, cb);
     };
+    // 进程退出前把没落地的缓冲决定掉，避免响应被吞
+    process.on("exit", () => {
+      if (state.inJson && state.pending) {
+        state.inJson = false;
+        flushPending();
+      }
+    });
   } catch (_) {}
 })();
 
@@ -152,7 +188,7 @@ runner.run(module.exports);
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "1.2.7";
+const SCRIPT_VERSION = "1.2.8";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -693,7 +729,11 @@ function findEpisodeArrays(root, depth = 0, out = [], seen = new Set()) {
   if (!root || typeof root !== "object" || depth > 6 || seen.has(root)) return out;
   seen.add(root);
   if (Array.isArray(root)) {
-    if (root.length && root.some((x) => x && typeof x === "object" && EP_URL_KEYS.some((k) => x[k]))) out.push(root);
+    // 判据放宽：元素带地址字段【或】带分集 shortId 都算分集数组。
+    // xgshort 的分集只有 shortId，只有按地址字段找会全部漏掉。
+    const isEpList = root.length && root.some((x) => x && typeof x === "object"
+      && (EP_URL_KEYS.some((k) => x[k]) || EP_ID_KEYS.some((k) => x[k])));
+    if (isEpList) out.push(root);
     for (const it of root) findEpisodeArrays(it, depth + 1, out, seen);
     return out;
   }
@@ -701,9 +741,20 @@ function findEpisodeArrays(root, depth = 0, out = [], seen = new Set()) {
   return out;
 }
 
-const EP_URL_KEYS = ["playUrl", "videoUrl", "url", "m3u8", "mp4", "downloadUrl", "src", "video_url", "play_url", "fileUrl", "link"];
+// 地址字段白名单。mediaUrl 必须放在最前：xgshort 的 seriesInfo 就用这个 key
+// （`mediaUrl:""`），分集对象极可能同构，之前漏了它才导致 episodes=0。
+const EP_URL_KEYS = [
+  "mediaUrl", "media_url", "playUrl", "play_url", "videoUrl", "video_url",
+  "url", "m3u8", "mp4", "downloadUrl", "download_url", "src", "fileUrl",
+  "filePath", "videoPath", "path", "link", "playAddr", "play_addr",
+];
+// 分集短 ID 字段：xgshort 的选集接口只给每集的 shortId（如 QtEusPH4gXk），
+// 播放地址要另外按这一集的 shortId 去换，所以这里必须把它当 playId 保留下来。
+const EP_ID_KEYS = ["shortId", "episodeShortId", "epShortId", "seriesShortId", "episodeId", "epId", "id", "vid"];
+const EP_NAME_KEYS = ["title", "name", "episodeTitle", "episodeName", "epName", "episode", "sort", "order", "index", "episodeNo", "num"];
 
-function mapEpisodes(obj) {
+/** 取分集列表（原始对象数组） */
+function episodeArray(obj) {
   const data = obj && obj.data !== undefined ? obj.data : obj;
   let arr = firstArray(
     data && data.list,
@@ -713,17 +764,28 @@ function mapEpisodes(obj) {
     data && data.videos,
     Array.isArray(data) ? data : []
   );
-  // 结构兜底：已知位置都空时，递归找任意含播放地址字段的对象数组
+  // 结构兜底：已知位置都空时，递归找任意含播放地址/分集 ID 字段的对象数组
   if (!arr.length) {
     const found = findEpisodeArrays(obj);
     if (found.length) arr = found.sort((a, b) => b.length - a.length)[0];
   }
+  return arr;
+}
+
+/**
+ * 把分集数组映射成 { name, url, epId }。
+ * url 可能为空——那说明这一集只给了 shortId，播放地址要在 play() 里换。
+ */
+function mapEpisodes(obj) {
+  const arr = episodeArray(obj);
   return arr.map((ep, i) => {
     const e = ep || {};
-    const url = text(pick(e, EP_URL_KEYS));
-    const name = text(pick(e, ["title", "name", "episodeTitle", "episodeName", "epName", "sort"])) || `第${i + 1}集`;
-    return { name, url: absUrl(url) || url };
-  }).filter((x) => x.url);
+    const rawUrl = text(pick(e, EP_URL_KEYS));
+    const epId = text(pick(e, EP_ID_KEYS));
+    const rawName = text(pick(e, EP_NAME_KEYS));
+    const name = rawName || `第${i + 1}集`;
+    return { name, url: absUrl(rawUrl) || rawUrl, epId };
+  }).filter((x) => x.url || x.epId);
 }
 
 async function detail(params) {
@@ -739,7 +801,12 @@ async function detail(params) {
     eps = mapEpisodes(obj);
     // 诊断：把响应骨架打出来，便于判断选集藏在哪一层
     const shape = describeShape(obj);
+    // 把第一集的实际字段名打出来——分集地址/ID 藏在哪个 key 全靠它
+    const rawArr = episodeArray(obj);
+    const epKeys = rawArr.length ? Object.keys(rawArr[0] || {}).join(",") : "";
+    const epSample = rawArr.length ? JSON.stringify(rawArr[0]).slice(0, 400) : "";
     await log("info", `detail id=${id} episodes=${eps.length} resp=${shape}`);
+    if (epKeys) await log("info", `detail id=${id} epKeys=[${epKeys}] ep0=${epSample}`);
     if (!eps.length) {
       await log("warn", `detail id=${id} 选集解析为空，响应片段: ${text(JSON.stringify(obj)).slice(0, 300)}`);
     }
@@ -755,17 +822,18 @@ async function detail(params) {
   const intro = text(pick(meta, ["description", "desc", "intro"]))
     || text(pick(cached || {}, ["vod_content"])) || "";
 
-  // 关键兜底：选集拿不到时，仍然给一个播放入口（playId=剧集ID），
-  // play() 会再尝试取选集，避免「详情页没有播放按钮」。
+  // 关键：分集条目可能只有 shortId 没有播放地址（xgshort 就是这种），
+  // playId 要优先给 shortId，play() 再按它换出真实地址。
+  // 选集完全拿不到时兜底一个 playId=剧集ID 的入口，避免「详情页没有播放按钮」。
+  const toPlayId = (e) => e.url || e.epId || "";
   const episodes = eps.length
-    ? eps.map((e) => ({ name: e.name, playId: e.url }))
+    ? eps.map((e) => ({ name: e.name, playId: toPlayId(e) })).filter((e) => e.playId)
     : [{ name: "播放", playId: id }];
   const sources = [{ name: "西瓜短剧", episodes }];
-  const playUrl = eps.length
-    ? eps.map((e) => `${e.name}$${e.url}`).join("#")
-    : `播放$${id}`;
+  const playUrl = episodes.map((e) => `${e.name}$${e.playId}`).join("#");
 
-  await log("info", `detail id=${id} title=${title.slice(0, 30)} episodes=${eps.length} fallback=${eps.length ? "no" : "yes"}`);
+  const withUrl = eps.filter((e) => e.url).length;
+  await log("info", `detail id=${id} title=${title.slice(0, 30)} episodes=${eps.length} url=${withUrl} epId=${eps.length - withUrl} fallback=${eps.length ? "no" : "yes"}`);
   return {
     list: [{
       vod_id: id,
