@@ -1,5 +1,5 @@
 // @name 🔞麻豆社
-// @version 1.2.2
+// @version 1.2.3
 // @author omnibox-spider
 // @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/麻豆社.js
@@ -280,18 +280,20 @@ async function getHtml(url, ttl = CACHE_TTL) {
  * WordPress/Mirages 命名：xxx-240x180.jpg → xxx.jpg
  */
 function upgradeCover(url) {
-  // 【2026-12 实测】madou.club 只提供 -240x180 缩略图，去掉尺寸后缀的"原图"URL
-  // 实际不可访问（返回 000/404），所以不再做后缀变换，直接用站点给的原始图片 URL。
-  return String(url || '').trim();
+  const u = String(url || "").trim();
+  if (!u) return u;
+  // 去掉 /covers/ 路径下的 -WxH 缩略后缀取原图（实测原图 24/24 可 200 取到，1500x843）。
+  // 纯字符串变换，零网络成本；只有 /covers/ 路径参与，避免误伤其它图。
+  return u.replace(/(\/covers\/[^?#]*?)-\d{2,4}x\d{2,4}(\.(?:jpg|jpeg|png|webp))/i, "$1$2");
 }
 
-/** 原图探测结果缓存：url -> 'ok' | 'fallback' */
 /**
- * 【2026-12 实测】不再探测"去后缀原图"：该站原图 URL 不存在，
- * 探测只会白等 6s 再回退，拖慢列表且易触发超时。直接返回站点原始 URL。
+ * 【2026-12】不做 HTTP 探测：nativeHttpGet 的 timeout 是 socket 空闲超时而非总时长，
+ * maxBytes 也只是不缓存（仍读完整个响应体），实测 20 张封面探测实传 589KB、
+ * 慢速 origin 下 home() 会拖到 60s。原图本身可正常取到，故只做纯字符串变换。
  */
 async function resolveCoverBest(thumbUrl) {
-  return String(thumbUrl || '').trim();
+  return upgradeCover(thumbUrl);
 }
 
 /** 批量把列表封面的缩略图升级为原图（探测失败自动回退），并发 4 */
@@ -589,9 +591,17 @@ async function detail(params, context) {
     const shareId = (shareUrl.match(/\/share\/([A-Za-z0-9]+)/) || [])[1] || "";
     const poster = shareId ? `${DASH}/videos/${shareId}/poster.jpg` : "";
     const ogPic = str((html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || [])[1] || "");
+    // 【重要】该站没有 og:image（恒为空），真实封面在页面尾部 window.TBUI.shareimage，
+    // 且它本身就是原图（不带 -WxH 后缀）。
+    const shareImg = str((html.match(/shareimage\s*:\s*['"]([^'"]+)['"]/i) || [])[1] || "");
     const coverPic = str((html.match(/<img[^>]+(?:data-src|src)=["']([^"']*\/covers\/[^"']+)["']/i) || [])[1] || "");
-    // 封面优先用站点 og:image / covers 原图（去 -WxH 缩略后缀）；dash poster 只是兜底（偏糊/偏透明）
-    const pic = await resolveCoverBest(ogPic ? absUrl(ogPic) : (coverPic ? absUrl(coverPic) : (poster || "")));
+    // 【重要】详情页正文 0 张 img，coverPic 正则实际取到的是"相关推荐"区第一张图
+    // → 每篇文章封面都会显示成同一张错图。所以 coverPic 必须放最后兜底。
+    // 优先级：og:image > TBUI.shareimage(本片真实封面) > dash poster(每片唯一) > 页面首张 covers(兜底)
+    const pic = (ogPic ? upgradeCover(absUrl(ogPic)) : "")
+      || (shareImg ? upgradeCover(absUrl(shareImg)) : "")
+      || (poster || "")
+      || (coverPic ? upgradeCover(absUrl(coverPic)) : "");
     const catM = html.match(/<span[^>]*class=["'][^"']*item-3[^"']*["'][^>]*>[\s\S]*?<a[^>]*>([^<]+)<\/a>/i);
     const tags = [...html.matchAll(/<a[^>]+href=["'][^"']*\/tag\/[^"']+["'][^>]*>([^<]+)<\/a>/gi)].map((m) => cleanText(m[1])).filter(Boolean);
     const descM = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i);
