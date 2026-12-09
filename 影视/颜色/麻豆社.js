@@ -1,5 +1,5 @@
 // @name 🔞麻豆社
-// @version 1.2.1
+// @version 1.2.2
 // @author omnibox-spider
 // @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/麻豆社.js
@@ -72,7 +72,21 @@ const HOSTNAME = new URL(SITE).hostname;
 const UA = String(process.env.MADOU_UA || process.env.SITE_UA || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36").trim();
 const TIMEOUT = Math.max(3000, Number(process.env.MADOU_TIMEOUT || 15000) || 15000);
 const CACHE_TTL = Math.max(30, Number(process.env.MADOU_CACHE_TTL || 300) || 300);
-const TOKEN_TTL = Math.max(20, Math.min(90, Number(process.env.MADOU_TOKEN_TTL || 70) || 70));
+const TOKEN_TTL = Math.max(5, Math.min(120, Number(process.env.MADOU_TOKEN_TTL ?? 70) || 70));
+
+/** 从 JWT payload 读 exp，返回剩余秒数；非 JWT / 解析失败返回 null */
+function tokenRemainSec(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const s = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const pad = s + "=".repeat((4 - (s.length % 4)) % 4);
+    const exp = Number(JSON.parse(Buffer.from(pad, "base64").toString("utf8")).exp);
+    return Number.isFinite(exp) ? (exp * 1000 - Date.now()) / 1000 : null;
+  } catch (_) { return null; }
+}
+/** 必须留出的开播安全余量（秒） */
+const TOKEN_SAFETY_SEC = Number(process.env.MADOU_TOKEN_SAFETY || 20) || 20;
 
 function logWarnIfAny(m) { try { process.stderr.write(`[info] ${PREFIX} ${m}\n`); } catch (_) {} }
 function logI(message) { try { process.stderr.write(`[info] ${PREFIX} ${message}\n`); } catch (_) {} }
@@ -473,20 +487,32 @@ function parseSharePage(html) {
   if (!m3u8M) return null;
   return {
     token: tokenM ? tokenM[1] : "",
-    m3u8Path: m3u8M[1],
+    m3u8Path: m3u8M[1].replace(/\\\//g, "/").replace(/\/{2,}/g, "/"),
   };
 }
 function buildMediaUrl(m3u8Path, token) {
   let u = absUrl(m3u8Path, DASH);
   if (!u) return "";
-  if (token) u += (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
-  return u;
+  if (!token) return u;
+  // 先删掉页面里可能已内嵌的旧 token，再设新 token：
+  // 否则会拼出 ?token=旧&token=新，服务端取第一个 → 403（与过期现象完全一样，极难排查）
+  try {
+    const parsed = new URL(u);
+    parsed.searchParams.delete("token");
+    parsed.searchParams.set("token", token);
+    return parsed.href;
+  } catch (_) {
+    return u + (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+  }
 }
 async function resolvePlayUrl(shareUrl, opts) {
   const force = !!(opts && opts.force);
   const key = `madou:share:${sha1(shareUrl)}`;
   const cached = await cacheGet(key);
-  if (!force && cached && cached.url && cached.expireAt && Date.now() < cached.expireAt) return cached;
+  // 命中判断必须留安全余量：裸比 expireAt 会在"只剩几秒"时把 URL 交出去，
+  // 用户从点播到真正起播经常超时 → ExoPlayer 收到 403
+  if (!force && cached && cached.url && cached.expireAt &&
+      Date.now() < cached.expireAt - TOKEN_SAFETY_SEC * 1000) return cached;
   const res = await httpGet(shareUrl, { timeout: TIMEOUT });
   if (res.statusCode !== 200 || !res.body) {
     throw new Error(`share 页 HTTP ${res.statusCode} ${res.error || ""}`);
@@ -495,8 +521,14 @@ async function resolvePlayUrl(shareUrl, opts) {
   if (!share) throw new Error("share 页未找到 m3u8 变量");
   const url = buildMediaUrl(share.m3u8Path, share.token);
   if (!url) throw new Error("share 页 m3u8 地址为空");
-  const rec = { url, token: share.token, expireAt: Date.now() + TOKEN_TTL * 1000 };
-  memCache.set(key, { value: rec, expire: Date.now() + TOKEN_TTL * 1000 });
+  // 安全 TTL：min(上限, token 真实剩余 - 安全余量)；token 不是 JWT 时退回 TOKEN_TTL
+  const remain = tokenRemainSec(share.token);
+  const ttl = remain == null
+    ? TOKEN_TTL
+    : Math.max(0, Math.min(TOKEN_TTL, Math.floor(remain - TOKEN_SAFETY_SEC)));
+  const rec = { url, token: share.token, expireAt: Date.now() + ttl * 1000, remain };
+  memCache.set(key, { value: rec, expire: Date.now() + Math.max(1, ttl) * 1000 });
+  if (remain != null) logI(`[play] token 剩余 ${Math.round(remain)}s → 缓存 TTL ${ttl}s`);
   return rec;
 }
 
@@ -633,6 +665,22 @@ async function play(params, context) {
       resolved = await resolvePlayUrl(shareUrl);
     }
     logI(`[play] m3u8=${resolved.url.slice(0, 140)}`);
+    // 轻量探针：只读前 2KB 看状态码。ExoPlayer 的 IO_BAD_HTTP_STATUS 不区分
+    // 403(token/防盗链) / 451(地区) / 404(路径变更)，这里把真实码落日志便于定位。
+    // 注意：只探入口清单，不对分片做 Range 预检（会把好链路打成 403）。
+    try {
+      const probe = await nativeHttpGet(resolved.url, { timeout: 6000, maxBytes: 2048 });
+      const head = String(probe.body || "").slice(0, 120);
+      const isM3u8 = /^#EXTM3U/.test(head);
+      logI(`[play] m3u8 探针 status=${probe.statusCode} isM3u8=${isM3u8} bytes=${probe.bytes || 0}`);
+      if (probe.statusCode !== 200) {
+        logE(`[play] m3u8 被拒 status=${probe.statusCode}（403=token/防盗链 451=地区封锁 404=路径变更）`);
+      } else if (!isM3u8) {
+        logE(`[play] 返回的不是 m3u8（可能被 302 到验证页）first=${head.split("\n")[0]}`);
+      }
+    } catch (pe) {
+      logI(`[play] m3u8 探针跳过: ${pe.message || pe}`);
+    }
     return {
       urls: [{ name: flag, url: resolved.url }],
       url: resolved.url,
