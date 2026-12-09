@@ -1,7 +1,7 @@
 // @name 图图短剧
 // @author omnibox-spider
 // @description 图图短剧(tutudj.cc) 采集源：MacCMS 风格 SSR 短剧站；9 个分类（犯罪/奇幻/灾难/悬疑/动作/科幻/爱情/恐怖/全部）；详情页列出全部分集，播放地址取 #play-box[data-play]；★ 站点分类筛选是空壳（各分类返回同一批内容），脚本改为按分类名本地过滤；★ 封面域 fffgood.com 已失效，自动映射到 pic.feifeixiang.com
-// @version 1.0.2
+// @version 1.0.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/图图短剧.js
 // @dependencies axios,cheerio
 
@@ -46,7 +46,12 @@
  *            data-limit="12" data-next="/play/18924-1-2.html" ...>
  *     → data-play 就是 m3u8 直链。实测 index.m3u8 是**清晰度索引**，
  *       内含 #EXT-X-STREAM-INF 指向 2000k/hls/mixed.m3u8（二级清单），
- *       二级清单里的 .ts 分片 200 可播（约 1.1MB/片）。播放器直接吃 index.m3u8 即可。
+ *       二级清单里的 .ts 分片 200 可播（约 1.1MB/片，H.264+AAC）。
+ *       ⚠️ 宿主实测「直接吃 index.m3u8」会**加载不出来**（用户 19882/19881 实测），
+ *          而 index.m3u8 的子 URI 是相对路径（2000k/hls/mixed.m3u8）、里面没有
+ *          #EXTINF —— 只认 media 清单/不做相对解析的播放器直接判加载失败。
+ *          v1.0.3 起脚本自己解析 master → media 清单（resolveMediaUrl），
+ *          返回带 #EXTINF 的 mixed.m3u8；解析失败则原样回退。
  *
  *  6) 分集：详情页 /video/{id}.html 的 section.video_list 里列出**全部分集**链接
  *     <a href="/play/18924-1-1.html" class="btn-default txt-ov">第001集</a>
@@ -532,6 +537,53 @@ async function detail(params) {
   }
 }
 
+/* ---------------- 播放清单解析（master → media） ---------------- */
+/** 从 master 清单（#EXT-X-STREAM-INF）挑出带宽最高的变体 URI（可能是相对路径）。 */
+function pickBestVariant(body) {
+  const lines = String(body || '').split(/\r?\n/);
+  let best = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^#EXT-X-STREAM-INF/i.test(lines[i].trim())) continue;
+    const bw = Number((lines[i].match(/BANDWIDTH=(\d+)/i) || [])[1] || 0);
+    let j = i + 1;
+    while (j < lines.length && (!lines[j].trim() || lines[j].trim().charAt(0) === '#')) j++;
+    const uri = (lines[j] || '').trim();
+    if (!uri) continue;
+    if (!best || bw >= best.bandwidth) best = { bandwidth: bw, uri };
+  }
+  return best;
+}
+/** 若地址是 master 清单（如 index.m3u8），解析成真正的 media 清单（mixed.m3u8）再返回。
+ *  相对子 URI 按清单自身目录解析。非 m3u8 / 解析失败 → 原样返回，行为不劣于旧版。
+ *  ffzy 系 CDN 偶发节点 RST（同 91短剧 HOST_POOL 教训），取清单带 2 次重试。 */
+async function resolveMediaUrl(url) {
+  const u = String(url || '').trim();
+  if (!/\.m3u8(\?|#|$)/i.test(u)) return u;
+  let body = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      body = await fetchHtml(u);
+      break;
+    } catch (e) {
+      if (attempt === 2) {
+        log('warn', `play 清单解析失败，保留原地址: ${e.message}`);
+        return u;
+      }
+    }
+  }
+  try {
+    if (!/#EXT-X-STREAM-INF/i.test(body)) return u;   // 已是 media 清单，直接用
+    const v = pickBestVariant(body);
+    const abs = v ? absUrl(v.uri, u) : '';
+    if (!abs) return u;
+    log('info', `play master 清单已解析 → ${abs.slice(0, 110)}`);
+    return abs;
+  } catch (e) {
+    log('warn', `play 清单解析失败，保留原地址: ${e.message}`);
+    return u;
+  }
+}
+
 async function play(params) {
   const p = (typeof params === 'string') ? { playId: params } : (params || {});
   const playId = String(p.playId || p.url || p.id || '').trim();
@@ -548,8 +600,9 @@ async function play(params) {
   try {
     // 1) 已经是 m3u8/mp4 直链
     if (/^https?:\/\//i.test(playId) && /\.(m3u8|mp4|flv|mkv|ts|webm)(\?|#|$)/i.test(playId)) {
-      log('info', `play 直链 ${playId.slice(0, 110)}`);
-      return { urls: [{ name: '正片', url: playId }], flag: 'default', header, parse: 0, danmaku: '' };
+      const directUrl = await resolveMediaUrl(playId);
+      log('info', `play 直链 ${directUrl.slice(0, 110)}`);
+      return { urls: [{ name: '正片', url: directUrl }], flag: 'default', header, parse: 0, danmaku: '' };
     }
     // 2) 播放页路径 /play/{id}-{sid}-{n}.html → 取 #play-box[data-play]
     const pm = playId.match(/\/play\/(\d+)-(\d+)-(\d+)\.html/);
@@ -561,8 +614,9 @@ async function play(params) {
       const url = text(box.attr('data-play'));
       const epTitle = text(box.attr('data-title'));
       if (url) {
-        log('info', `play ${rel} → ${epTitle || ''} ${url.slice(0, 100)}`);
-        return { urls: [{ name: epTitle || '正片', url }], flag: 'default', header, parse: 0, danmaku: '' };
+        const playUrl = await resolveMediaUrl(url);
+        log('info', `play ${rel} → ${epTitle || ''} ${playUrl.slice(0, 100)}`);
+        return { urls: [{ name: epTitle || '正片', url: playUrl }], flag: 'default', header, parse: 0, danmaku: '' };
       }
       log('warn', `play ${rel} 未取到 data-play`);
       return { urls: [], flag: 'default', header, parse: 1, danmaku: '' };
@@ -579,8 +633,9 @@ async function play(params) {
         const p$ = cheerio.load(phtml, { decodeEntities: false });
         const url = text(p$('#play-box').first().attr('data-play'));
         if (url) {
-          log('info', `play id=${vid} 首集 ${first.name} → ${url.slice(0, 100)}`);
-          return { urls: [{ name: first.name, url }], flag: 'default', header, parse: 0, danmaku: '' };
+          const playUrl = await resolveMediaUrl(url);
+          log('info', `play id=${vid} 首集 ${first.name} → ${playUrl.slice(0, 100)}`);
+          return { urls: [{ name: first.name, url: playUrl }], flag: 'default', header, parse: 0, danmaku: '' };
         }
       }
       // 兜底：交给宿主嗅探详情页
