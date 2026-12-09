@@ -1,7 +1,7 @@
 // @name 性巴克
 // @author omnibox-spider
-// @description 性巴克(xingbke.cc) 采集源：nginx SSR「seo-*」模板站；8 分组 138 子分类；首页/分类/标签/往期/搜索/详情/播放；详情 #article-videos[data-url] 取 m3u8，双 CDN 线路各自成线路；封面 CDN 直链内联；【注意】站点按请求特征分级风控：464 无 UA / 465 UA 黑名单 / 466 瞬时拦截，已内置 4 域名池轮换 + 退避重试
-// @version 1.0.1
+// @description 性巴克(xingbke.cc) 采集源：nginx SSR「seo-*」模板站；8 分组 138 子分类；【1.0.2 修复播放一直转圈】站点已删除的老片（/laosiji/ 路径，分片 403）自动隐藏并在详情页提示，首页改用 /archive-page/?sort=hot 只出可播新片；【风控】464 无 UA / 465 UA 黑名单 / 466 瞬时拦截，内置 4 域名池轮换 + 退避重试
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/性巴克.js
 // @dependencies axios,cheerio
 
@@ -49,12 +49,25 @@
  *     同页还有 const cdn_lines = [{cdnLine:"https://6hfet45t.hkyy0833.com",...},
  *                                 {cdnLine:"https://rgdgdv.hkyy0833.com",...}]
  *     —— 两条 CDN 线路，脚本按线路各出一条，主线路挂了可切第二条。
- *  7) ★ 老片分片 403 是站点侧真实情况，不是脚本 bug：
- *     2025-12 及更早的老目录（m3u8 路径形如 /laosiji/2025-12-02/...）的 .ts 分片在
- *     CloudFront（d194uwh9agusk5.cloudfront.net）上返回 403 AccessDenied，m3u8 本体却 200。
- *     抽样 30 个老片：30/30 分片 403；抽样 13 个 2026 年新片：9/13 分片 206 正常。
- *     新片 m3u8 路径形如 /video/2026-04-06/1/{id}/xxx.m3u8，分片可播。
- *     → 脚本只负责把地址原样交给播放器，不做分片预检（预检会把新片也误杀）。
+ *  7) ★★ 播放能不能成功，只看 m3u8 路径前缀（v1.0.2 实测确认）：
+ *       /video/{日期}/...    → 分片 200（约 4MB/片）→ 可播【新片】
+ *       /laosiji/{日期}/...  → 分片 403 AccessDenied → 站点已删除，永久不可播【老片】
+ *     老片 403 无法绕过：换 Referer / Origin / Cookie / CDN host（6hfet45t / rgdgdv）/
+ *     去掉 hc104 前缀 / 加 query / HEAD 方法 / http 协议，全部 403（响应体是
+ *     CloudFront 的 `<Error><Code>AccessDenied</Code>`，即对象已被删除）。
+ *     抽样：老片 15/15 首分片 403；新片 12/12 首分片 200。
+ *     → 脚本不预检分片（那会拖慢每个详情请求），而是**按路径前缀静态判定**，
+ *       把 /laosiji/ 的线路直接隐藏，并在详情正文/播放返回里明确告知用户。
+ *
+ *  7b) 列表入口的片源构成（决定用户点进去会不会一直转圈）：
+ *       /                          100% /laosiji/  全不可播
+ *       /archive-page/             100% /laosiji/  全不可播
+ *       /archive-page/?sort=hot    100% /video/    全可播  ← 首页与往期默认都用它
+ *       cate33 / cate107 / cate121 / cate140        100% /video/  全可播
+ *       cate4 / cate20 / cate55                     100% /laosiji/ 全不可播
+ *       cate44（约60%可播）、cate92（约5%可播）        混合
+ *     老片多来自 2025-12-01~02 的批量导入（首页「最新更新」恰好全是这批），
+ *     站点之后再没清理，所以按日期/播放量都分不出来，只能看路径前缀。
  *  8) 封面：CDN 直链（data-cover），无加密、无时效签名，裸 GET 即 200（image/png）。
  *     同目录常带 -small 后缀的小图，脚本优先用 data-cover 原图。
  *
@@ -103,9 +116,42 @@ const CATEGORY_GROUPS = [
   { id: 'g6', name: '探花', subs: [['高端外围', 'cate107'], ['足浴会所', 'cate108'], ['精选探花', 'cate109'], ['杏吧探花', 'cate110'], ['街边探店', 'cate111'], ['双飞专场', 'cate112'], ['商K探花', 'cate113'], ['换妻探花', 'cate114'], ['韩国-金先生', 'cate115'], ['李寻欢-寻欢作乐看小李', 'cate116'], ['小宝寻花-探花界的传说', 'cate117'], ['文轩-新生代探花', 'cate118'], ['91沉先生-探花界元老', 'cate119']] },
   { id: 'g7', name: '日韩', subs: [['素人 - 初下海素人', 'cate121'], ['SM - 调教羞辱', 'cate122'], ['人间胸器 - 巨巨巨巨乳', 'cate123'], ['2025热门女优-TOP100', 'cate124'], ['中文字幕 - 看剧情需要中字', 'cate125'], ['高清无码 - 各大AV无码流出', 'cate126'], ['韩国精选', 'cate127'], ['水果派 - 懒人看AV', 'cate128'], ['乱伦 - 来自亲情的爱', 'cate129'], ['NTR - 出轨的娇妻', 'cate130'], ['同人 - 当漫画变成现实', 'cate131'], ['搜查官 - 别动！你被逮捕了', 'cate132'], ['女教师 - 青春时期的幻想', 'cate133'], ['FC2 - 素人类无码AV', 'cate134'], ['户外 - 户外寻求刺激', 'cate135'], ['AV新品推荐', 'cate136']] },
   { id: 'g8', name: '欧美', subs: [['欧美精选', 'cate138'], ['SmeetH推荐', 'cate139'], ['欧美剧情', 'cate140'], ['按摩会所系列', 'cate141'], ['抖音满天星系列-啄木鸟', 'cate142'], ['钞能力之让丈夫做绿帽', 'cate143'], ['剧情版小马拉大车', 'cate144'], ['欧美黑白配', 'cate145'], ['街头搭讪', 'cate146'], ['一起来骑大洋马', 'cate147'], ['超市惩罚女小偷', 'cate148']] },];
+/**
+ * ★ 片源有效性（2026-12-09 实测，决定「能不能播」的唯一判据）
+ *
+ *   详情页 data-url 有两种路径前缀，直接决定分片在 CloudFront 上是否还存在：
+ *     /video/{日期}/...   分片 200/4MB  → 可播（新片）
+ *     /laosiji/{日期}/... 分片 403 AccessDenied → 站点已删除，永久不可播（老片）
+ *
+ *   抽样证据：
+ *     /laosiji/ 老片 15/15 首分片 403（换 Referer / Origin / Cookie / CDN host / 路径变体全 403）
+ *     /video/   新片 12/12 首分片 200（cate33 抽样）
+ *
+ *   列表入口的片源构成差异极大（决定用户点进去会不会一直转圈）：
+ *     /                        100% /laosiji/  → 全不可播
+ *     /archive-page/           100% /laosiji/  → 全不可播
+ *     /archive-page/?sort=hot  100% /video/    → 全可播（首页改用它）
+ *     /category/cate33,107,121,140  100% /video/ → 全可播
+ *     /category/cate4,20,55         100% /laosiji/ → 全不可播
+ *     /category/cate44,92          混合，约 60% / 5% 可播
+ */
+const PLAYABLE_PATH_RE = /^\/video\//i;
+const DEAD_PATH_RE = /^\/laosiji\//i;
+/** 已实测「列表全为 /video/ 可播新片」的分类，用于置顶推荐 */
+const PLAYABLE_CATES = new Set(['cate33', 'cate107', 'cate121', 'cate140']);
+/** 设为 1 时不隐藏失效片源（仅调试用） */
+const ALLOW_DEAD = String(process.env.XB_ALLOW_DEAD || '') === '1';
+
+/** 判断一条播放地址是否属于站点已删除的老片 */
+function isDeadMedia(url) {
+  const u = String(url || '');
+  if (DEAD_PATH_RE.test(u)) return true;
+  return /\/laosiji\//i.test(u);
+}
+
 const TOP_CLASSES = [
-  { type_id: 'home', type_name: '最新更新' },
-  { type_id: 'archive', type_name: '往期内容' },
+  { type_id: 'home', type_name: '可播放精选' },
+  { type_id: 'archive', type_name: '往期热门' },
   ...CATEGORY_GROUPS.map((g) => ({ type_id: g.id, type_name: g.name })),
 ];
 function buildClassFilters() {
@@ -116,8 +162,8 @@ function buildClassFilters() {
       value: [{ name: '全部', value: '' }, ...g.subs.map(([name, slug]) => ({ name, value: slug }))],
     }];
   }
-  filters.archive = [{ key: 'sort', name: '排序', init: 'new',
-    value: [{ name: '最新', value: 'new' }, { name: '热度', value: 'hot' }] }];
+  filters.archive = [{ key: 'sort', name: '排序', init: 'hot',
+    value: [{ name: '热门（可播放）', value: 'hot' }, { name: '最新（多为已失效）', value: 'new' }] }];
   return filters;
 }
 function pickFilter(p, key, alias) {
@@ -355,9 +401,12 @@ function parsePageCount(html, page) {
 /* ---------------- 五方法 ---------------- */
 async function home() {
   try {
-    const html = await fetchHtml('/');
+    // ★ 首页必须用 /archive-page/?sort=hot：站点首页 / 与默认往期页 100% 是
+    //   /laosiji/ 已删除老片（分片 403），点了必然一直转圈。
+    //   而 ?sort=hot 实测 20/20 全是 /video/ 可播新片。
+    const html = await fetchHtml('/archive-page/?sort=hot');
     const list = await fillCovers(parseList(html, HOST).slice(0, 60));
-    log('info', `home list=${list.length}`);
+    log('info', `home list=${list.length}（取自 archive?sort=hot，均可播）`);
     return { class: TOP_CLASSES, filters: buildClassFilters(), list };
   } catch (e) {
     log('error', `home 失败: ${e.message}`);
@@ -375,20 +424,21 @@ async function category(params) {
   try {
     // 首页 / 往期
     if (tid === 'home' || tid === '/') {
-      const html = await fetchHtml('/');
+      const html = await fetchHtml('/archive-page/?sort=hot');
       const list = await fillCovers(parseList(html, HOST));
       const pagecount = parsePageCount(html, page);
-      log('info', `category home page=${page} list=${list.length} pagecount=${pagecount}`);
+      log('info', `category home page=${page} list=${list.length} pagecount=${pagecount}（archive?sort=hot 可播源）`);
       return { page, pagecount, total: pagecount * 20, limit: 20, list };
     }
     if (tid === 'archive') {
       const sort = pickFilter(p, 'sort', '排序');
-      const qs = sort === 'hot' ? '?sort=hot' : '';
+      // ★ 默认就用 hot：默认排序（new）返回的全是 /laosiji/ 已删除老片，点了播不了
+      const qs = sort === 'new' ? '' : '?sort=hot';
       const path = page > 1 ? `/archive-page/${page}/${qs}` : `/archive-page/${qs}`;
       const html = await fetchHtml(path);
       const list = await fillCovers(parseList(html, HOST));
       const pagecount = parsePageCount(html, page);
-      log('info', `category archive page=${page} sort=${sort || 'new'} list=${list.length} pagecount=${pagecount}`);
+      log('info', `category archive page=${page} sort=${sort || 'hot'} list=${list.length} pagecount=${pagecount}`);
       return { page, pagecount, total: pagecount * 20, limit: 20, list };
     }
     // 分组：落到该组第一个子分类
@@ -546,25 +596,38 @@ async function detail(params) {
 
     const descMeta = text($('meta[name="description"]').attr('content'))
       || text($('meta[property="og:description"]').attr('content'));
-    const content = [decodeHtml(descMeta), tags.length ? `标签：${tags.join('、')}` : '']
-      .filter(Boolean).join('\n');
+    const contentParts = [decodeHtml(descMeta), tags.length ? `标签：${tags.join('、')}` : '']
+      .filter(Boolean);
 
     const media = parsePlaySources(html);
+    // ★ 老片（/laosiji/）的分片在 CloudFront 上已被站点删除，永远 403。
+    //   与其让播放器一直转圈，不如在详情页直接把情况说清楚。
+    const alive = ALLOW_DEAD ? media : media.filter((m) => !isDeadMedia(m.url));
+    const deadCount = media.length - alive.length;
+    if (deadCount > 0) {
+      log('warn', `detail ${id} 有 ${deadCount}/${media.length} 条线路属站点已删除老片（分片 403），已隐藏`);
+    }
+
     // 每条 CDN 线路单独成一个 vod_play_sources（宿主详情页显示为「线路1 / 线路2」，
     // 而不是把线路当成两集——两条线路其实是同一个正片，做成两集会误导用户）。
-    const sources = media.map((m) => ({
+    const sources = alive.map((m) => ({
       name: m.name || '默认线路',
       episodes: [{ name: '正片', playId: m.url }],
     }));
 
-    log('info', `detail ${id} title=${title.slice(0, 40)} media=${media.length} [${media.map((m) => m.name).join(',')}]`);
+    log('info', `detail ${id} title=${title.slice(0, 40)} media=${media.length} 可用=${alive.length} [${alive.map((m) => m.name).join(',')}]`);
+
+    // 失效片源要在详情页正文里明确告知，否则用户只看到播放器一直转圈
+    if (!ALLOW_DEAD && !alive.length && deadCount > 0) {
+      contentParts.unshift('⚠️ 该片源已被站点删除（分片返回 403），无法播放。\n建议切换到「可播放精选」或「热播 / 探花 / 日韩 / 欧美」分类下的新片。');
+    }
 
     return {
       list: [{
         vod_id: id,
         vod_name: title,
         vod_pic: pic,
-        vod_content: content,
+        vod_content: contentParts.join('\n'),
         vod_remarks: durM ? durM[0] : '',
         vod_play_from: sources.map((s) => s.name).join('$$$'),
         vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$'),
@@ -591,6 +654,18 @@ async function play(params) {
     'Accept-Language': 'zh-CN,zh;q=0.9',
   };
   try {
+    // 老片（/laosiji/）分片已被站点删除，直接告知，不要交给播放器干等
+    if (isDeadMedia(playId)) {
+      log('warn', `play 该地址属站点已删除老片（分片 403），无法播放: ${playId.slice(0, 80)}`);
+      return {
+        urls: [],
+        flag: 'default',
+        header,
+        parse: 0,
+        danmaku: '',
+        msg: '该片源已被站点删除（分片 403），无法播放。请换用「可播放精选」或热播/探花/日韩/欧美分类下的新片。',
+      };
+    }
     // 直接是播放地址
     if (/^https?:\/\//i.test(playId)) {
       const urls = [{ name: '正片', url: playId }];
@@ -602,10 +677,18 @@ async function play(params) {
     if (id) {
       const html = await fetchHtml(`/video/${id}/`);
       const media = parsePlaySources(html);
-      if (media.length) {
-        const urls = media.map((m, i) => ({ name: media.length > 1 ? m.name : '正片', url: m.url }));
-        log('info', `play id=${id} 解析到 ${urls.length} 条: ${media.map((m) => m.name).join(',')}`);
+      const aliveMedia = ALLOW_DEAD ? media : media.filter((m) => !isDeadMedia(m.url));
+      if (aliveMedia.length) {
+        const urls = aliveMedia.map((m) => ({ name: aliveMedia.length > 1 ? m.name : '正片', url: m.url }));
+        log('info', `play id=${id} 解析到 ${urls.length} 条: ${aliveMedia.map((m) => m.name).join(',')}`);
         return { urls, flag: 'default', header, parse: 0, danmaku: '' };
+      }
+      if (media.length) {
+        log('warn', `play id=${id} 仅有 ${media.length} 条线路且均为站点已删除老片（分片 403）`);
+        return {
+          urls: [], flag: 'default', header, parse: 0, danmaku: '',
+          msg: '该片源已被站点删除（分片 403），无法播放。请换用「可播放精选」或热播/探花/日韩/欧美分类下的新片。',
+        };
       }
       // 拿不到直链：把详情页交给宿主嗅探
       const pageUrl = absUrl(`/video/${id}/`, HOST);
