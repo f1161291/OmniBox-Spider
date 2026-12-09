@@ -1,7 +1,7 @@
 // @name 性巴克
 // @author omnibox-spider
-// @description 性巴克(tv.xingbke.cc) 采集源：nginx SSR「seo-*」模板站；8 分组 138 子分类；首页/分类/标签/往期/搜索/详情/播放；详情 #article-videos[data-url] 取 m3u8，双 CDN 线路（6hfet45t / rgdgdv）各自成线路；封面 CDN 直链；【注意】站点按 UA 分流，无浏览器 UA 直接返回 465
-// @version 1.0.0
+// @description 性巴克(xingbke.cc) 采集源：nginx SSR「seo-*」模板站；8 分组 138 子分类；首页/分类/标签/往期/搜索/详情/播放；详情 #article-videos[data-url] 取 m3u8，双 CDN 线路各自成线路；封面 CDN 直链内联；【注意】站点按请求特征分级风控：464 无 UA / 465 UA 黑名单 / 466 瞬时拦截，已内置 4 域名池轮换 + 退避重试
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/性巴克.js
 // @dependencies axios,cheerio
 
@@ -11,10 +11,18 @@
  * 【站点事实（2026-12-09 实测，改代码前先读这段）】
  *  1) 程序：自研 nginx SSR，模板类名统一 seo-*（seo-media-card / seo-card-cover /
  *     seo-player-frame / seo-pagination）。不是 MacCMS，没有 /vodshow、/index.php。
- *  2) ★ UA 分流（最容易踩的坑）：**不带浏览器 UA 的请求直接返回 HTTP 465 + 空 body**
- *     （curl 默认 UA 就是 465，浏览器 UA 才是 200/61KB）。所有请求必须带 UA。
- *     www.xingbke.cc 与裸域 xingbke.cc 恒 465，只有 tv.xingbke.cc 是正站。
- *  3) 路由：
+ *  2) ★ 风控分级（最容易踩的坑，2026-12-09 实测）：
+ *       464  请求没带 User-Agent
+ *       465  UA 在黑名单（curl / python-requests / Go-http-client / okhttp 均命中）
+ *       466  第三级风控，宿主侧偶发；实测连打 3 次 466 后第 4 次就 200，属可重试的瞬时判定
+ *     200  带浏览器 UA 的正常请求
+ *     → 脚本必须带浏览器 UA，且对 466 做「换域名 + 退避重试」，不能一次失败就放弃。
+ *  3) 域名池（四个域名完全同构，实测首页均 45 卡片、cate4 均 200）：
+ *       https://tv.xingbke.cc    156.247.54.x
+ *       https://xingbke.cc       156.247.54.x（裸域）
+ *       https://m.xingbke.cc     156.247.54.x
+ *       https://www.xingbke.cc   23.248.229.x  ← 不同 IP 段，换域即换 IP
+ *  4) 路由：
  *       首页        /
  *       分类        /category/cate{n}/         分页 /category/cate{n}/{page}/
  *       分类排序    /category/cate{n}/?sort=hot （?sort=new|like|score 实测与默认一致）
@@ -25,7 +33,7 @@
  *       详情        /video/{数字id}/
  *     ⚠️ 搜索页 /search-page/ 只是「搜索面板」，?s= / ?q= / ?keyword= 全部无效（返回 0 条），
  *        真正能出结果的是路径式 /search/{kw}/。
- *  4) 列表卡片：
+ *  5) 列表卡片：
  *       <article class="seo-media-card">
  *         <a class="seo-card-cover" href="/video/{id}/" title="标题">
  *           <img data-cover="https://{cdn}/..." data-id="{id}" src="/assets/statics/images/loading.jpg">
@@ -33,7 +41,7 @@
  *         <h3><a href="/video/{id}/">标题</a></h3>
  *         <p><span>标签</span><i></i><span>57.8K 次播放</span></p>
  *       ⚠️ img[src] 是 loading.jpg 占位图，真实封面在 **data-cover**，不能取 src。
- *  5) 【播放·核心】详情页没有裸 m3u8 文本，地址挂在元素属性上：
+ *  6) 【播放·核心】详情页没有裸 m3u8 文本，地址挂在元素属性上：
  *       <div id="article-videos" data-url="/laosiji/2025-12-02/.../xxx.m3u8"
  *            data-cdnline="https://6hfet45t.hkyy0833.com"></div>
  *     前端 JS 用 App.replaceCdn(url) 把 data-url 的 host 换成 cdnLine 再喂 DPlayer。
@@ -41,13 +49,13 @@
  *     同页还有 const cdn_lines = [{cdnLine:"https://6hfet45t.hkyy0833.com",...},
  *                                 {cdnLine:"https://rgdgdv.hkyy0833.com",...}]
  *     —— 两条 CDN 线路，脚本按线路各出一条，主线路挂了可切第二条。
- *  6) ★ 老片分片 403 是站点侧真实情况，不是脚本 bug：
+ *  7) ★ 老片分片 403 是站点侧真实情况，不是脚本 bug：
  *     2025-12 及更早的老目录（m3u8 路径形如 /laosiji/2025-12-02/...）的 .ts 分片在
  *     CloudFront（d194uwh9agusk5.cloudfront.net）上返回 403 AccessDenied，m3u8 本体却 200。
  *     抽样 30 个老片：30/30 分片 403；抽样 13 个 2026 年新片：9/13 分片 206 正常。
  *     新片 m3u8 路径形如 /video/2026-04-06/1/{id}/xxx.m3u8，分片可播。
  *     → 脚本只负责把地址原样交给播放器，不做分片预检（预检会把新片也误杀）。
- *  7) 封面：CDN 直链（data-cover），无加密、无时效签名，裸 GET 即 200（image/png）。
+ *  8) 封面：CDN 直链（data-cover），无加密、无时效签名，裸 GET 即 200（image/png）。
  *     同目录常带 -small 后缀的小图，脚本优先用 data-cover 原图。
  *
  * 【环境变量】
@@ -64,7 +72,21 @@ const OmniBox = require('omnibox_sdk');
 const runner = require('spider_runner');
 
 const PREFIX = '[xb]';
-const HOST = String(process.env.XB_HOST || 'https://tv.xingbke.cc').replace(/\/+$/, '');
+/**
+ * 域名池。四个域名实测完全同构（首页 45 卡片、cate4 分类页一致），
+ * 但解析到两个不同 IP 段：tv/裸域/m → 156.247.54.x，www → 23.248.229.x。
+ * 站点风控按请求特征分级返回 464（无 UA）/465（UA 在黑名单）/466（第三级，可重试恢复），
+ * 换域名即换 IP 段，是绕过瞬时风控最直接的手段。
+ */
+const HOST_POOL = Array.from(new Set([
+  String(process.env.XB_HOST || '').replace(/\/+$/, ''),
+  'https://tv.xingbke.cc',
+  'https://xingbke.cc',
+  'https://www.xingbke.cc',
+  'https://m.xingbke.cc',
+].filter(Boolean)));
+let HOST = HOST_POOL[0];
+const hostHealth = new Map();
 const UA = String(process.env.XB_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const TIMEOUT = Math.max(5000, Number(process.env.XB_TIMEOUT || 15000) || 15000);
@@ -135,8 +157,10 @@ function absUrl(href, base) {
  * 页面请求。★ 必须带浏览器 UA —— 无 UA 站点直接 465 + 空 body。
  * 跟随 3xx（axios maxRedirects），4xx/5xx 也拿回 body 便于打日志。
  */
-async function fetchHtml(pathOrUrl) {
-  const url = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `${HOST}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+/**
+ * 单次请求。返回 { code, body }，不抛状态码错误，交给上层决定是否换域/重试。
+ */
+async function requestOnce(url) {
   const res = await axios.get(url, {
     timeout: TIMEOUT,
     responseType: 'text',
@@ -147,15 +171,80 @@ async function fetchHtml(pathOrUrl) {
       'User-Agent': UA,
       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Accept-Encoding': 'gzip, deflate, br',
       'Referer': `${HOST}/`,
     },
   });
   const code = res.status || 0;
   const body = typeof res.data === 'string' ? res.data : String(res.data || '');
-  if (code === 465) throw new Error('HTTP 465（站点按 UA 分流，请确认 UA 是浏览器 UA）');
-  if (code !== 200) throw new Error(`HTTP ${code}`);
-  if (!body) throw new Error('空响应');
-  return body;
+  return { code, body };
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 风控状态码分类（实测 2026-12-09）：
+ *   464 = 请求没带 UA
+ *   465 = UA 在黑名单（curl / python-requests / Go-http-client / okhttp）
+ *   466 = 第三级风控，宿主侧偶发；连打 3 次 466 后第 4 次就 200，属**可重试瞬时判定**
+ * 处理策略：466 / 5xx / 网络异常 → 换域名 + 退避重试；464/465 是 UA 问题，重试无意义。
+ */
+const RETRYABLE = (code) => code === 466 || code === 429 || (code >= 500 && code <= 599) || code === 0;
+
+async function fetchHtml(pathOrUrl) {
+  const path = /^https?:\/\//i.test(pathOrUrl) ? null : `${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+  // 显式绝对地址（如 CDN）不参与域名轮换
+  const absolute = path ? null : String(pathOrUrl);
+  const order = HOST_POOL.slice();
+  const start = order.indexOf(HOST);
+  if (start > 0) order.splice(0, start, ...order.slice(start), ...order.slice(0, start));
+
+  let lastErr = null;
+  // 每个域名各试一次，不重复打同一个域名（避免无意义的第 5 次）
+  const maxTry = absolute ? 1 : order.length;
+  for (let attempt = 0; attempt < maxTry; attempt++) {
+    const host = absolute ? '' : order[attempt % order.length];
+    const url = absolute || `${host}${path}`;
+    let res;
+    try {
+      res = await requestOnce(url);
+    } catch (e) {
+      lastErr = new Error(`网络异常: ${e.code || e.message}`);
+      hostHealth.set(host, (hostHealth.get(host) || 0) + 1);
+      if (attempt < maxTry - 1) { await sleep(300 * (attempt + 1)); continue; }
+      throw lastErr;
+    }
+    if (res.code === 200 && res.body) {
+      if (host && host !== HOST) {
+        log('warn', `域名切换 ${HOST} -> ${host}（原域名风控）`);
+        HOST = host;
+      }
+      hostHealth.delete(host);
+      return res.body;
+    }
+    if (res.code === 465 || res.code === 464) {
+      throw new Error(`HTTP ${res.code}（站点按 UA 分流，无浏览器 UA / UA 在黑名单；当前 UA 前缀 ${UA.slice(0, 40)}）`);
+    }
+    if (res.code === 466) {
+      lastErr = new Error(`HTTP 466（站点风控拦截，已尝试 ${attempt + 1} 个域名）`);
+      if (host) hostHealth.set(host, (hostHealth.get(host) || 0) + 1);
+      if (attempt < maxTry - 1) {
+        log('warn', `${url} 返回 466，换域名重试（第 ${attempt + 1} 次）`);
+        await sleep(400 * (attempt + 1));
+        continue;
+      }
+      throw lastErr;
+    }
+    if (RETRYABLE(res.code)) {
+      lastErr = new Error(`HTTP ${res.code}`);
+      if (attempt < maxTry - 1) { await sleep(400 * (attempt + 1)); continue; }
+      throw lastErr;
+    }
+    throw new Error(`HTTP ${res.code}`);
+  }
+  throw lastErr || new Error('请求失败');
 }
 
 /* ---------------- 封面内联 ---------------- */
