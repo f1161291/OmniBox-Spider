@@ -1,5 +1,5 @@
 // @name 🔞麻豆社
-// @version 1.1.3
+// @version 1.2.1
 // @author omnibox-spider
 // @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/麻豆社.js
@@ -74,6 +74,7 @@ const TIMEOUT = Math.max(3000, Number(process.env.MADOU_TIMEOUT || 15000) || 150
 const CACHE_TTL = Math.max(30, Number(process.env.MADOU_CACHE_TTL || 300) || 300);
 const TOKEN_TTL = Math.max(20, Math.min(90, Number(process.env.MADOU_TOKEN_TTL || 70) || 70));
 
+function logWarnIfAny(m) { try { process.stderr.write(`[info] ${PREFIX} ${m}\n`); } catch (_) {} }
 function logI(message) { try { process.stderr.write(`[info] ${PREFIX} ${message}\n`); } catch (_) {} }
 function logE(message) { try { process.stderr.write(`[error] ${PREFIX} ${message}\n`); } catch (_) {} }
 
@@ -265,36 +266,18 @@ async function getHtml(url, ttl = CACHE_TTL) {
  * WordPress/Mirages 命名：xxx-240x180.jpg → xxx.jpg
  */
 function upgradeCover(url) {
-  const u = String(url || '').trim();
-  if (!u) return u;
-  // 只处理 /covers/ 路径下的 -WxH 后缀（避免误伤其它图）
-  return u.replace(/(\/covers\/[^?#]*?)-\d{2,4}x\d{2,4}(\.(?:jpg|jpeg|png|webp))/i, '$1$2');
+  // 【2026-12 实测】madou.club 只提供 -240x180 缩略图，去掉尺寸后缀的"原图"URL
+  // 实际不可访问（返回 000/404），所以不再做后缀变换，直接用站点给的原始图片 URL。
+  return String(url || '').trim();
 }
 
 /** 原图探测结果缓存：url -> 'ok' | 'fallback' */
-const _coverProbeCache = new Map();
 /**
- * 尝试原图：探测原图 URL 是否真的返回图片；否则回退到传入的缩略图 URL。
- * @param {string} thumbUrl 站点给的（可能是 -240x180 缩略图）
+ * 【2026-12 实测】不再探测"去后缀原图"：该站原图 URL 不存在，
+ * 探测只会白等 6s 再回退，拖慢列表且易触发超时。直接返回站点原始 URL。
  */
 async function resolveCoverBest(thumbUrl) {
-  const thumb = String(thumbUrl || '').trim();
-  if (!thumb) return '';
-  const original = upgradeCover(thumb);
-  if (original === thumb) return thumb; // 没有尺寸后缀，无需探测
-  if (_coverProbeCache.has(original)) {
-    return _coverProbeCache.get(original) === 'ok' ? original : thumb;
-  }
-  try {
-    const res = await nativeHttpGet(original, { timeout: 6000, maxBytes: 2048, method: 'GET' });
-    const ct = String((res.headers && (res.headers['content-type'] || res.headers['Content-Type'])) || '');
-    const ok = res.statusCode === 200 && /^image\//i.test(ct);
-    _coverProbeCache.set(original, ok ? 'ok' : 'fallback');
-    return ok ? original : thumb;
-  } catch (_) {
-    _coverProbeCache.set(original, 'fallback');
-    return thumb;
-  }
+  return String(thumbUrl || '').trim();
 }
 
 /** 批量把列表封面的缩略图升级为原图（探测失败自动回退），并发 4 */
@@ -499,10 +482,11 @@ function buildMediaUrl(m3u8Path, token) {
   if (token) u += (u.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
   return u;
 }
-async function resolvePlayUrl(shareUrl) {
+async function resolvePlayUrl(shareUrl, opts) {
+  const force = !!(opts && opts.force);
   const key = `madou:share:${sha1(shareUrl)}`;
   const cached = await cacheGet(key);
-  if (cached && cached.url && cached.expireAt && Date.now() < cached.expireAt) return cached;
+  if (!force && cached && cached.url && cached.expireAt && Date.now() < cached.expireAt) return cached;
   const res = await httpGet(shareUrl, { timeout: TIMEOUT });
   if (res.statusCode !== 200 || !res.body) {
     throw new Error(`share 页 HTTP ${res.statusCode} ${res.error || ""}`);
@@ -638,16 +622,27 @@ async function play(params, context) {
     logI(`[play] 入口 playId=${raw.slice(0, 120)} flag=${flag}`);
     const shareUrl = absUrl(raw.split("|||")[0]);
     if (!shareUrl) throw new Error("share 地址为空");
-    const resolved = await resolvePlayUrl(shareUrl);
+    // 【2026-12】每次 play 都重新解析 share 页拿最新 token：
+    // 旧逻辑缓存 70s，用户从详情页点播到真正起播常超过 70s，
+    // 返回过期 token 会让 ExoPlayer 收到 403（IO_BAD_HTTP_STATUS）。
+    let resolved = null;
+    try {
+      resolved = await resolvePlayUrl(shareUrl, { force: true });
+    } catch (e1) {
+      logWarnIfAny(`[play] 强制刷新 token 失败，尝试缓存: ${e1.message || e1}`);
+      resolved = await resolvePlayUrl(shareUrl);
+    }
     logI(`[play] m3u8=${resolved.url.slice(0, 140)}`);
     return {
       urls: [{ name: flag, url: resolved.url }],
       url: resolved.url,
       flag,
+      // 【2026-12】去掉 Origin：Origin 是浏览器 CORS 概念，原生播放器（ExoPlayer/IJK）
+      // 带上它反而可能被 CDN 判为异常来源返回 403 → ERROR_CODE_IO_BAD_HTTP_STATUS。
+      // 只保留 UA + Referer（站点/CDN 常规校验项）。
       header: {
         "User-Agent": UA,
         "Referer": SITE + "/",
-        "Origin": SITE,
       },
       parse: 0,
     };
