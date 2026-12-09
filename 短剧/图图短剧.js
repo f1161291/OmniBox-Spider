@@ -1,7 +1,7 @@
 // @name 图图短剧
 // @author omnibox-spider
 // @description 图图短剧(tutudj.cc) 采集源：MacCMS 风格 SSR 短剧站；9 个分类（犯罪/奇幻/灾难/悬疑/动作/科幻/爱情/恐怖/全部）；详情页列出全部分集，播放地址取 #play-box[data-play]；★ 站点分类筛选是空壳（各分类返回同一批内容），脚本改为按分类名本地过滤；★ 封面域 fffgood.com 已失效，自动映射到 pic.feifeixiang.com
-// @version 1.0.1
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/图图短剧.js
 // @dependencies axios,cheerio
 
@@ -54,9 +54,12 @@
  *     只有 1 个播放源（sid 恒为 1），所以每个分集都是独立播放入口。
  *
  *  7) ★ 封面域失效：data-original 里的 fffgood.com 已整体挂掉（curl 返回 000，
- *     两个 IP 162.209.128.126 / 23.225.140.69 都不通），占列表封面约 90%。
- *     但**同一路径**换到 pic.feifeixiang.com 就能取到（抽样 10/10 全部 200）。
+ *     两个 IP 162.209.128.126 / 23.225.140.69 都不通），占列表封面约 97%（29/30）。
+ *     但**同一路径**换到 pic.feifeixiang.com 就能取到（实测 29/29 全部 200）。
  *     → 脚本做域名映射：fffgood.com → pic.feifeixiang.com。
+ *     ⚠️ 映射后仍是原图，首页 29 张合计 10MB（单张 12KB~1.5MB），
+ *        base64 内联会让宿主响应 JSON 涨到 13MB —— 故设 TT_COVER_MAX（默认 200KB）
+ *        超过就退回直链（映射后的域可直连，播放器/宿主能正常取图）。
  *
  *  8) 其它：详情页有主角、分类、状态、简介；封面在 detail-pic 的 <img src>。
  *     详情页分类字段恒为「短剧」，与 type 页的分类名不一致 —— 因此本地过滤
@@ -68,6 +71,7 @@
  *   TT_TIMEOUT     单请求超时毫秒，默认 15000
  *   TT_COVER       设为 0 关闭封面内联（默认内联成 data:image）
  *   TT_COVER_CONC  封面内联并发，默认 6
+ *   TT_COVER_MAX   单张封面内联体积上限字节，默认 204800（200KB）；超过则用直链
  *   TT_CAT_FILTER  设为 0 关闭分类本地过滤（默认开启）
  *   TT_CAT_POOL    分类过滤时一次翻多少页扩大候选池，默认 4（1~8）
  */
@@ -84,6 +88,8 @@ const UA = String(process.env.TT_UA || '').trim()
 const TIMEOUT = Math.max(5000, Number(process.env.TT_TIMEOUT || 15000) || 15000);
 const COVER_INLINE = String(process.env.TT_COVER || '') !== '0';
 const COVER_CONC = Math.max(1, Math.min(12, Number(process.env.TT_COVER_CONC || 6) || 6));
+/** 单张封面内联体积上限（字节），超过就退回直链 */
+const COVER_MAX_BYTES = Math.max(64 * 1024, Number(process.env.TT_COVER_MAX || 200 * 1024) || 200 * 1024);
 const CAT_FILTER = String(process.env.TT_CAT_FILTER || '') !== '0';
 
 /** 站内分类（typeId + 名称 + 过滤关键词） */
@@ -131,12 +137,17 @@ function absUrl(href, base) {
   try { return new URL(s, base || HOST).href; } catch (_) { return ''; }
 }
 /** 封面域映射：fffgood.com 已挂，换成 pic.feifeixiang.com */
+const mappedHostNotice = new Set();
 function mapCoverHost(url) {
   const u = String(url || '').trim();
   if (!u) return '';
   for (const [dead, live] of Object.entries(COVER_HOST_MAP)) {
     if (u.includes(`//${dead}/`)) {
-      log('info', `封面域 ${dead} 已失效，映射到 ${live}`);
+      // 每个失效域名只提示一次，否则 30 条列表会刷 30 行同样的日志
+      if (!mappedHostNotice.has(dead)) {
+        mappedHostNotice.add(dead);
+        log('info', `封面域 ${dead} 已失效，已映射到 ${live}`);
+      }
       return u.replace(`//${dead}/`, `//${live}/`);
     }
   }
@@ -168,6 +179,8 @@ async function fetchHtml(pathOrUrl) {
 
 /* ---------------- 封面内联 ---------------- */
 const coverCache = new Map();
+/** 超限未内联的封面统计（只在收尾汇总打一行，避免刷屏） */
+const coverOversize = { count: 0, bytes: 0 };
 function sniffImageType(buf) {
   if (!buf || buf.length < 12) return '';
   if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
@@ -199,7 +212,14 @@ async function resolveCover(url) {
     const buf = await fetchCoverBinary(abs);
     if (buf) {
       const mime = sniffImageType(buf);
-      if (mime) out = `data:${mime};base64,${buf.toString('base64')}`;
+      // ★ 超大图不再内联：本站首页 29 张封面原图合计 10MB，base64 后 13MB，
+      //   整个塞进宿主响应 JSON 会让首页加载极慢。超过上限就退回直链（映射后的域可直连）。
+      if (mime && buf.length <= COVER_MAX_BYTES) {
+        out = `data:${mime};base64,${buf.toString('base64')}`;
+      } else if (mime) {
+        coverOversize.count++;
+        coverOversize.bytes += buf.length;
+      }
     }
   } catch (_) {}
   if (coverCache.size > 400) coverCache.clear();
@@ -271,6 +291,7 @@ async function home() {
   try {
     const html = await fetchHtml('/type/1.html');
     const list = await fillCovers(parseList(html, HOST));
+    logCoverOversize();
     log('info', `home list=${list.length}`);
     return {
       class: CATEGORIES.map((c) => ({ type_id: c.type_id, type_name: c.type_name })),
@@ -285,6 +306,14 @@ async function home() {
       list: [],
     };
   }
+}
+
+/** 超限封面只在列表收尾汇总一行（避免每张图打一行日志） */
+function logCoverOversize() {
+  if (!coverOversize.count) return;
+  log('info', `封面 ${coverOversize.count} 张超过 ${(COVER_MAX_BYTES / 1024).toFixed(0)}KB 内联上限（共 ${(coverOversize.bytes / 1024 / 1024).toFixed(1)}MB），已改用直链`);
+  coverOversize.count = 0;
+  coverOversize.bytes = 0;
 }
 
 function buildFilters() {
@@ -345,6 +374,7 @@ async function category(params) {
       }
     }
     list = await fillCovers(list);
+    logCoverOversize();
     log('info', `category ${tid} page=${page} list=${list.length} pagecount=${pagecount}`);
     return { page, pagecount, total: pagecount * 30, limit: 30, list };
   } catch (e) {
@@ -391,6 +421,7 @@ async function search(params) {
       }
     }
     const list = await fillCovers(merged);
+    logCoverOversize();
     log('info', `search "${keyword}" page=${page} list=${list.length} pagecount=${pagecount}`);
     return { page, pagecount, total: pagecount * 30, limit: 30, list };
   } catch (e) {
@@ -444,11 +475,22 @@ async function detail(params) {
     pic = await resolveCover(pic);
 
     // 主角 / 分类 / 状态
+    // ⚠️ 主角字段有两种形态：有演员时是 <dd class="txt-ov"><a>徐宇轩</a>…，
+    //    没录入时是纯文本「未录入」。两种都要处理，否则 actors 永远是 0。
     const actors = [];
     $('.nyzhuy dd a').each((_, el) => {
       const t = text($(el).text());
-      if (t && !actors.includes(t)) actors.push(t);
+      if (t && t !== '未录入' && !actors.includes(t)) actors.push(t);
     });
+    if (!actors.length) {
+      // 纯文本形态：<dt>主角：</dt><dd class="txt-ov">未录入</dd>
+      const raw = text($('.nyzhuy dd').first().text());
+      const names = raw
+        .split(/[,，、\/|&\s]+/)
+        .map((s) => s.trim())
+        .filter((s) => s && s !== '未录入' && s !== '未知' && s.length <= 12);
+      for (const n of names) if (!actors.includes(n)) actors.push(n);
+    }
     const catName = text($('.detail-info dl dd a').first().text());
     let status = '';
     $('.detail-info dl').each((_, el) => {
@@ -469,7 +511,7 @@ async function detail(params) {
       ? [{ name: '正片', episodes: eps.map((e) => ({ name: e.name, playId: e.playId })) }]
       : [];
 
-    log('info', `detail ${id} title=${title.slice(0, 30)} eps=${eps.length} actors=${actors.length}`);
+    log('info', `detail ${id} title=${title.slice(0, 30)} eps=${eps.length} actors=${actors.length}${actors.length ? `(${actors.slice(0, 3).join('、')})` : '(未录入)'}`);
 
     return {
       list: [{
@@ -477,6 +519,7 @@ async function detail(params) {
         vod_name: title,
         vod_pic: pic,
         vod_content: content,
+        vod_actor: actors.join(','),
         vod_remarks: eps.length ? `${eps.length}集` : '',
         vod_play_from: sources.map((s) => s.name).join('$$$'),
         vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$'),
