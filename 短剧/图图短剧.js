@@ -1,7 +1,7 @@
 // @name 图图短剧
 // @author omnibox-spider
 // @description 图图短剧(tutudj.cc) 采集源：MacCMS 风格 SSR 短剧站；9 个分类（犯罪/奇幻/灾难/悬疑/动作/科幻/爱情/恐怖/全部）；详情页列出全部分集，播放地址取 #play-box[data-play]；★ 站点分类筛选是空壳（各分类返回同一批内容），脚本改为按分类名本地过滤；★ 封面域 fffgood.com 已失效，自动映射到 pic.feifeixiang.com
-// @version 1.0.3
+// @version 1.0.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/图图短剧.js
 // @dependencies axios,cheerio
 
@@ -591,12 +591,10 @@ async function play(params) {
     log('warn', 'play 缺少 playId');
     return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
   }
-  const header = {
-    'User-Agent': UA,
-    'Referer': `${HOST}/`,
-    'Accept': '*/*',
-    'Accept-Language': 'zh-CN,zh;q=0.9',
-  };
+  // 【重要】ffzy 系 CDN 不支持 OPTIONS 预检（实测 OPTIONS/HEAD 一律 502），
+  // 而网页端 hls.js 只要请求带自定义头就会先发预检 → 502 → 一直转圈。
+  // 返回空 header 让浏览器发"简单请求"(simple request)，不触发预检，GET 才能正常 200/206。
+  const header = {};
   try {
     // 1) 已经是 m3u8/mp4 直链
     if (/^https?:\/\//i.test(playId) && /\.(m3u8|mp4|flv|mkv|ts|webm)(\?|#|$)/i.test(playId)) {
@@ -641,7 +639,7 @@ async function play(params) {
       // 兜底：交给宿主嗅探详情页
       const pageUrl = absUrl(`/video/${vid}.html`, HOST);
       log('warn', `play id=${vid} 未取到直链，回退 parse=1`);
-      return { urls: [{ name: '页面嗅探', url: pageUrl }], flag: 'default', header, parse: 1, danmaku: '' };
+      return { urls: [{ name: '页面嗅探', url: pageUrl }], flag: 'default', header: {}, parse: 1, danmaku: '' };
     }
     log('warn', `play 无法识别的 playId: ${playId.slice(0, 60)}`);
     return { urls: [], flag: 'default', header, parse: 1, danmaku: '' };
