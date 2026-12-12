@@ -1,7 +1,7 @@
 /**
  * @name 桃子影视
- * @version 1.0.5
- * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 DPlayer video.pic 取真实封面并按 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 先读 302 location 拿真实 CDN 直链再 parse:0，嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
+ * @version 1.0.6
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 DPlayer video.pic 取真实封面并按 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 兼容两类行为（旧：302 location 跳真实 CDN；新：200 直返 m3u8 正文，master 解析最高带宽变体 / media 直接 parse:0），嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
 
@@ -296,15 +296,36 @@ async function detail(params, context){
 
 function isMediaUrl(u){ return /\.(m3u8|mp4|flv|ts|mkv)(\?|$)/i.test(String(u||"")) || /\/m3u8(\?|$)/i.test(String(u||"")); }
 
-// 站点 /videov/embed/*.m3u8 是跳转入口：带正确 header 请求会 302 到真实 CDN 直链
-// （实测 location: https://svip.xxx/index.m3u8，200 可播）。OmniBox.request 默认不跟随
-// 重定向，这里读 statusCode/headers.location 自己解出真实直链，避免播放器拿到 502/400 一直转圈。
+// 站点 /videov/embed/*.m3u8 曾有两类行为：
+//   ① 302 location → 真实 CDN 直链（旧）
+//   ② 直接 200 返回 m3u8 正文（2026-12 起实测：3966 行纯 ts 分片、无 master）
+// 旧脚本只认 3xx，行为②下落 parse:1、宿主嗅探失败 → ExoPlayer BAD_HTTP_STATUS。
+// 这里两类都覆盖：3xx 跟 location；200 + m3u8 正文则识别 master/media，
+// master 解析最高带宽变体、media 直接把该 URL 当可播清单返回（parse:0）。
+function pickMasterVariant(body, baseUrl){
+  const lines = String(body || "").split(/\r?\n/);
+  let best = "", bestBw = -1;
+  for (let i = 0; i < lines.length; i++){
+    const m = lines[i].match(/#EXT-X-STREAM-INF:[^\r\n]*BANDWIDTH=(\d+)/i);
+    if (!m) continue;
+    const bw = Number(m[1]) || 0;
+    let j = i + 1;
+    while (j < lines.length && (!lines[j] || /^#/.test(lines[j]))) j++;
+    if (j >= lines.length) break;
+    const uri = lines[j].trim();
+    if (bw > bestBw && uri){ bestBw = bw; best = uri; }
+  }
+  if (!best) return "";
+  try { return new URL(best, baseUrl).href; } catch (_) { return best; }
+}
+
 async function resolveEmbedRedirect(rawUrl, header){
   let url = String(rawUrl || "");
   for (let hop = 0; hop < 5 && url; hop++){
     const res = await OmniBox.request(url, { method: "GET", headers: header });
     const code = Number(res && res.statusCode) || 0;
     const headers = (res && res.headers) || {};
+    const body = (res && res.body) || "";
     let loc = headers.location || headers.Location || "";
     if (Array.isArray(loc)) loc = loc[0] || "";
     if ([301,302,303,307,308].indexOf(code) >= 0 && loc){
@@ -313,7 +334,21 @@ async function resolveEmbedRedirect(rawUrl, header){
       url = next;
       continue;
     }
-    return { url: url, statusCode: code, body: (res && res.body) || "" };
+    // 200 + m3u8 正文：embed 本身就是可播清单（站点新行为）
+    if (code === 200 && /#EXTM3U/.test(body)){
+      if (/#EXT-X-STREAM-INF/.test(body)){
+        const variant = pickMasterVariant(body, url);
+        if (variant){
+          log("info", "play master 清单已解析 → " + variant.slice(0, 120));
+          return { url: variant, statusCode: code, isPlaylist: true };
+        }
+      }
+      if (/#EXTINF/.test(body)){
+        log("info", "play embed 直返 media 清单 parse:0 " + url.slice(0, 110));
+        return { url: url, statusCode: code, isPlaylist: true };
+      }
+    }
+    return { url: url, statusCode: code, body: body };
   }
   return { url: url, statusCode: 0, body: "" };
 }
@@ -348,6 +383,12 @@ async function play(params, context){
   if (targetUrl && targetUrl.indexOf("/videov/embed/") >= 0){
     try {
       const resolved = await resolveEmbedRedirect(targetUrl, header);
+      // ① 302 跳到真实直链（resolved.url 与 embed 不同）
+      // ② 200 直接返回 media 清单（isPlaylist=true，url 仍是 embed，但已是最终可播地址）
+      if (resolved.url && resolved.isPlaylist && isMediaUrl(resolved.url)){
+        log("info", "play resolved(playlist) parse:0 " + resolved.url.slice(0, 120));
+        return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
+      }
       if (resolved.url && resolved.url !== targetUrl && isMediaUrl(resolved.url)){
         log("info", "play resolved parse:0 " + resolved.url.slice(0, 120));
         return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
