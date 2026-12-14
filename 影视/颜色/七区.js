@@ -1,5 +1,5 @@
 // @name 七区
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description 七区 / 沉浸式短剧剧场（618603.xyz）OmniBox 采集源：MacCMS art 路由，站点封面 AES-128-CBC 加密，脚本内解密为 data:image；详情 episodes 数组提取 m3u8，按 RESOLUTION 高度降序取最高清晰度；无本地代理
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/七区.js
@@ -566,6 +566,10 @@ async function detail(params, context) {
     const playUrl = good.length
       ? good.map((x) => `${x.name}$${x.playId}`).join('#')
       : `正片$${encodeId(url)}`;
+    // 结构化线路（新版前端靠它渲染集数/播放按钮），与 legacy 字段同源，不能只给 legacy
+    const playSources = good.length
+      ? good.map((x) => ({ name: x.name, episodes: [{ name: '正片', playId: x.playId }] }))
+      : [{ name: '线路1', episodes: [{ name: '正片', playId: encodeId(url) }] }];
     log('info', `[detail] name=${name} lines=${good.length}`);
     return {
       list: [{
@@ -579,6 +583,7 @@ async function detail(params, context) {
         vod_director: '',
         vod_content: safeName(description(html)),
         vod_remarks: good.length ? '' : '需解析',
+        vod_play_sources: playSources,
         vod_play_from: playFrom,
         vod_play_url: playUrl,
       }],
