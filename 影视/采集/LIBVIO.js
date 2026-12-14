@@ -1,7 +1,7 @@
 // @name LIBVIO
 // @author 梦
-// @description 刮削：已接入，弹幕：已接入，播放记录：已接入，嗅探：不需要（直链优先，支持网盘线路展开）
-// @version 1.5.9
+// @description 刮削：已接入，弹幕：已接入，播放记录：已接入，嗅探：不需要（直链优先，支持网盘线路展开）；已移除发布页动态发现，固定使用内置域名池（翻墙直连）
+// @version 1.5.10
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/LIBVIO.js
 
 const http = require("http");
@@ -18,7 +18,7 @@ const HOST_CANDIDATES = [
     "https://www.libvio.mov",
     "https://www.libhd.com",
 ].map((item) => normalizeHost(item)).filter(Boolean);
-const LIBVIO_RELEASE_URL = "https://www.libvio.app";
+// 已移除发布页动态发现，固定使用内置域名池（翻墙直连）。
 const HOST_CACHE_KEY = "libvio:active_host";
 const HOST_CACHE_TTL = 60 * 60 * 24 * 30;
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
@@ -121,34 +121,6 @@ async function readActiveHostCache() {
     return "";
 }
 
-async function fetchReleaseHosts() {
-    const html = await requestTextAbsolute(LIBVIO_RELEASE_URL, {
-        timeout: 12000,
-        hostForHeaders: normalizeHost(LIBVIO_RELEASE_URL),
-    });
-    const found = [];
-    const pushHost = (value) => {
-        const normalized = normalizeHost(value);
-        if (!normalized) return;
-        if (/libvio\.app$/i.test(new URL(normalized).host)) return;
-        found.push(normalized);
-    };
-
-    const domainRegex = /https?:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?/g;
-    const hrefRegex = /href=["']([^"']+)["']/g;
-
-    let m;
-    while ((m = domainRegex.exec(html))) pushHost(m[0]);
-    while ((m = hrefRegex.exec(html))) {
-        const href = String(m[1] || "").trim();
-        if (/^https?:\/\//i.test(href)) pushHost(href);
-    }
-
-    const unique = found.filter((item, idx, arr) => arr.indexOf(item) === idx);
-    logInfo("发布页候选域名", { release: LIBVIO_RELEASE_URL, count: unique.length, hosts: unique.slice(0, 12) });
-    return unique;
-}
-
 function buildHeadersForHost(host, extra = {}) {
     return {
         "User-Agent": UA,
@@ -204,22 +176,15 @@ async function probeHost(host) {
 
 async function ensureActiveHost(preferredHost = "") {
     const preferred = normalizeHost(preferredHost);
-    const cachedHost = await readActiveHostCache();
-
-    let releaseHosts = [];
-    try {
-        releaseHosts = await fetchReleaseHosts();
-    } catch (error) {
-        logInfo("读取发布页域名失败", { release: LIBVIO_RELEASE_URL, error: error.message });
-    }
+    const cachedRaw = await readActiveHostCache();
+    const cachedHost = HOST_CANDIDATES.includes(cachedRaw) ? cachedRaw : "";
 
     const ordered = [
         preferred,
         cachedHost,
         getCurrentHost(),
-        ...releaseHosts,
         ...HOST_CANDIDATES,
-    ].filter(Boolean).filter((item, idx, arr) => arr.indexOf(item) === idx);
+    ].filter((item) => HOST_CANDIDATES.includes(item)).filter((item, idx, arr) => arr.indexOf(item) === idx);
 
     for (const host of ordered) {
         if (await probeHost(host)) {
