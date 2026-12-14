@@ -1,7 +1,7 @@
 // @name 麻豆TV
 // @author omnibox-spider
-// @description 麻豆TV（maduotv.cc，maduotv.com 已失效）OmniBox 采集源（v1.0.1 多通道：直连 UA 池+host 变体 / 出网代理 / 自建反代，专治 CF 466 拦截）：自研 tp4 模板（纯 SSR HTML，无列表 API）。分类 /category/cate{id}/{page}/（20 条/页，pagecount 由分页控件最大页码推出）、搜索 /search/{kw}/{page}/、详情 /video/{id}/ 内嵌 window.__ARCHIVE_PLAYER__（rawPath + cdnLine 拼 m3u8，AES-128 key 同源 /keyhome/video.key，m3u8 直链 parse=0）、cdn_lines 多线路探测兜底；封面图床 53terg.oshaeo.com 直出
-// @version 1.0.1
+// @description 麻豆TV（maduotv.cc，maduotv.com 已失效）OmniBox 采集源（v1.0.2 四通道：直连 UA池+host变体 / 出网代理 / 公共 Reader / 自建反代，专治 CF 466 出口 IP 拦截）：自研 tp4 模板（纯 SSR HTML，无列表 API）。分类 /category/cate{id}/{page}/（20 条/页，pagecount 由分页控件最大页码推出）、搜索 /search/{kw}/{page}/、详情 /video/{id}/ 内嵌 window.__ARCHIVE_PLAYER__（rawPath + cdnLine 拼 m3u8，AES-128 key 同源 /keyhome/video.key，m3u8 直链 parse=0）、cdn_lines 多线路探测兜底；封面图床 53terg.oshaeo.com 直出
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/麻豆TV.js
 // @dependencies axios
 
@@ -63,6 +63,9 @@
  *       socks5:// 需要宿主装了 socks-proxy-agent，否则自动跳过）。
  *    ③ 自建反代：MADUOTV_PROXY_BASE=https://my-reverse-proxy/?url=  末尾直接拼 encodeURIComponent(目标)
  *       （公共 CORS 代理实测 allorigins 500 / codetabs 521 / corsproxy 403，别指望，自己搭一个）。
+ *    ④ 公共 Reader（v1.0.2 新增，默认开）：https://r.jina.ai/<目标> + X-Return-Format: html。
+ *       Reader 从它自己的出口取页，天然绕开「本机 IP 被 CF 拦」，匿名即可用；
+ *       设 MADUOTV_READER=0 关闭，MADUOTV_READER_BASE 换自建实例，MADUOTV_READER_KEY 配 Bearer。
  *    三条通道都失败才抛错，报错里带每个通道的状态码，方便判断到底是限流还是真挂了。
  *
  * 环境变量：
@@ -74,6 +77,9 @@
  *  MADUOTV_MIN_GAP     两次请求最小间隔毫秒，默认 250（降低触发风控概率）
  *  MADUOTV_PROXY       出网代理，例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080
  *  MADUOTV_PROXY_BASE  反代模板，例 https://proxy.example.com/?url=
+ *  MADUOTV_READER      Reader 通道开关，默认 1；0 关闭
+ *  MADUOTV_READER_BASE Reader 基址，默认 https://r.jina.ai/
+ *  MADUOTV_READER_KEY  Reader 的 Bearer token（有就带）
  */
 const axios = require('axios');
 const OmniBox = require('omnibox_sdk');
@@ -88,6 +94,9 @@ const PAGE_SIZE = 20; // 站点每页固定 20 条
 const MIN_GAP = Math.max(0, Number(process.env.MADUOTV_MIN_GAP || 250) || 0);
 const PROXY = String(process.env.MADUOTV_PROXY || '').trim();
 const PROXY_BASE = String(process.env.MADUOTV_PROXY_BASE || '').trim();
+const READER_ON = String(process.env.MADUOTV_READER || '1').trim() !== '0';
+const READER_BASE = String(process.env.MADUOTV_READER_BASE || 'https://r.jina.ai/').trim().replace(/\/?$/, '/');
+const READER_KEY = String(process.env.MADUOTV_READER_KEY || process.env.JINA_API_KEY || '').trim();
 const UA_POOL = String(process.env.MADUOTV_UA || '').trim() ? [String(process.env.MADUOTV_UA).trim()] : [
   UA,
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
@@ -141,6 +150,13 @@ const HEADERS = {
 };
 
 /* ---- 通道相关小工具 ---- */
+// 所有通道都撞墙时不再假装成功：抛出去让宿主记失败，而不是「执行成功 0 条」
+function fatal(msg) {
+  const e = new Error(msg);
+  e.__fatal = true;
+  return e;
+}
+
 // 浏览器指纹头：CF 的 bot score 很看这套，缺了容易被当脚本
 function browserHeaders(ua) {
   const isMobile = /Mobile|Android|iPhone/i.test(ua);
@@ -309,7 +325,38 @@ async function fetchHtml(pathname, opt) {
     }
   }
 
-  // ③ 自建反代模板
+  // ③ 公共/自建 Reader（从它的出口取页，绕开本机 IP 被拦）
+  if (READER_ON && !isAbs) {
+    accept.push('reader');
+    const target = `${READER_BASE}${url}`;
+    const rHeaders = {
+      'User-Agent': uas[0],
+      'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+      'X-Return-Format': 'html',
+      'X-Respond-With': 'html',
+      'X-Engine': 'browser',
+      'X-Timeout': '25',
+    };
+    if (READER_KEY) rHeaders.Authorization = `Bearer ${READER_KEY}`;
+    for (let i = 1; i <= RETRY; i++) {
+      try {
+        const res = await getOnce(target, { headers: rHeaders, responseType, timeout: Math.max(TIMEOUT, 25000) });
+        const body = String(res.data || '');
+        const looksChallenge = /Just a moment|Attention Required|challenge-platform|_cf_chl_opt/i.test(body.slice(0, 4000));
+        if (res.status === 200 && body.length > 500 && !looksChallenge) {
+          log('info', `reader 通道成功 ${url.replace(/\?.*$/, '')} len=${body.length}`);
+          return res;
+        }
+        trail.push(`reader=${res.status}${looksChallenge ? '(challenge)' : ''}/len${body.length}`);
+        if (BLOCK_CODES.has(res.status) || res.status === 402 || res.status === 429) break;
+      } catch (e) {
+        trail.push(`reader=${e.code || e.message}`);
+      }
+      if (i < RETRY) await sleep(800 * i);
+    }
+  }
+
+  // ④ 自建反代模板
   if (PROXY_BASE) {
     accept.push('relay');
     const relay = `${PROXY_BASE}${encodeURIComponent(url)}`;
@@ -332,9 +379,9 @@ async function fetchHtml(pathname, opt) {
 
   const summary = trail.slice(0, 8).join(', ');
   const hint = /=(466|403|429|503|520|521|522|523|524)/.test(trail.join(','))
-    ? '；出口 IP 被 CDN 风控拦截，配置 MADUOTV_PROXY 或 MADUOTV_PROXY_BASE 换出口'
+    ? '；出口 IP 被 CDN 风控拦截，可用 MADUOTV_PROXY / MADUOTV_PROXY_BASE 换出口，或检查 MADUOTV_READER_BASE 是否可达'
     : '';
-  throw new Error(`抓取失败[${accept.join('+') || 'direct'}] ${summary}${hint} @ ${url}`);
+  throw fatal(`抓取失败[${accept.join('+') || 'direct'}] ${summary}${hint} @ ${url}`);
 }
 
 /* ---------------- 属性抽取 ---------------- */
@@ -473,6 +520,7 @@ async function home() {
     return { class: cats, filters: {}, list: list.slice(0, 120) };
   } catch (e) {
     log('error', `home ${e.message}`);
+    if (e && e.__fatal) throw e;
     return { class: [], filters: {}, list: [] };
   }
 }
@@ -489,6 +537,7 @@ async function category(params) {
     return { page, pagecount: res.pagecount, total, limit: PAGE_SIZE, list: res.list };
   } catch (e) {
     log('error', `category ${cid} page=${page} ${e.message}`);
+    if (e && e.__fatal) throw e;
     return emptyPage(page);
   }
 }
@@ -507,6 +556,7 @@ async function search(params) {
     return { page, pagecount: res.pagecount, total, limit: PAGE_SIZE, list: res.list };
   } catch (e) {
     log('error', `search ${kw} page=${page} ${e.message}`);
+    if (e && e.__fatal) throw e;
     return emptyPage(page);
   }
 }
@@ -635,6 +685,7 @@ async function detail(params) {
     return { list: [item] };
   } catch (e) {
     log('error', `detail ${vid} ${e.message}`);
+    if (e && e.__fatal) throw e;
     return { list: [] };
   }
 }
