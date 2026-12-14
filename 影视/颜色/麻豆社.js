@@ -1,7 +1,7 @@
 // @name 🔞麻豆社
-// @version 1.2.4
+// @version 1.2.5
 // @author omnibox-spider
-// @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。【1.2.4】封面改为脚本侧内联 base64——客户端二次取 madou.club 图床取不到封面，改由脚本取回内联，客户端直接渲染。
+// @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。【1.2.4】封面脚本侧内联 base64（客户端取不到 madou.club 图床）。【1.2.5】列表内联改用详情页同款原图（去 -240x180 后缀，1500x843 高清），解决主页封面糊。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/麻豆社.js
 
 // 【环境变量】
@@ -12,8 +12,10 @@
 //  MADOU_CACHE_TTL   列表/详情缓存秒数，默认 300
 //  MADOU_TOKEN_TTL   播放 token 进程内缓存秒数，默认 70（share 页 JWT 约 100 秒有效）
 //  MADOU_COVER_INLINE 设为 0 关闭封面内联（默认开启，base64 内联绕开客户端取图失败）
-//  MADOU_COVER_MAX   单张封面内联上限字节，默认 204800（200KB），超过退回缩略图直链
+//  MADOU_COVER_MAX   单张封面内联上限字节，默认 614400（600KB，覆盖绝大多数原图）
 //  MADOU_COVER_CONC  封面内联并发，默认 4
+//  1.2.5：列表内联改用详情页同款原图（去 -240x180 后缀，1500x843 高清），不再内联缩略图。
+//         原图超限/失败时退回内联缩略图（仍可显示），最后才退回原图直链。
 
 // OmniBox 宿主用 stdout 传 JSON 响应；部分版本 omnibox_sdk.log 会把日志写成
 // JSON 字符串写进同一 stdout，Go 侧会报 cannot unmarshal string into struct。
@@ -305,7 +307,7 @@ function upgradeCover(url) {
 // 表现为「主页封面获取不到」。这里在脚本侧把图片取回转 base64 data URI 内联进响应，
 // 客户端直接渲染、不再二次请求。定位参考：图图短剧.js v1.0.2 同一方案已验证。
 const COVER_INLINE = String(process.env.MADOU_COVER_INLINE || "") !== "0";
-const COVER_MAX_BYTES = Math.max(32 * 1024, Number(process.env.MADOU_COVER_MAX || 200 * 1024) || 200 * 1024);
+const COVER_MAX_BYTES = Math.max(32 * 1024, Number(process.env.MADOU_COVER_MAX || 600 * 1024) || 600 * 1024);
 const COVER_CONC = Math.max(1, Math.min(8, Number(process.env.MADOU_COVER_CONC || 4) || 4));
 const coverInlineCache = new Map();
 const coverInlineStat = { inline: 0, fallback: 0, bytes: 0 };
@@ -355,30 +357,38 @@ function fetchCoverBinary(url, redirectLeft = 3) {
 }
 
 /**
- * 内联单张封面：
- *  - 列表传入的是缩略图 URL（带 -240x180，30~65KB）→ 内联缩略图，体积可控；
- *  - detail 传入的是原图 URL（已 upgradeCover，130~280KB）→ 内联原图，超上限退回直链。
+ * 内联单张封面（1.2.5：列表也用详情页同款原图，解决主页封面糊）：
+ *  - 传入 URL 若是 -WxH 缩略图（列表卡片），先 upgradeCover 取原图 URL（1500x843 高清）尝试内联；
+ *  - 原图取不到/超限 → 退回内联缩略图（仍能显示，只是糊）；再失败 → 原图直链。
+ *  - detail 传入已是原图 URL，直接内联原图。
  * 任何失败都退回原图直链，行为不劣于旧版。
  */
 async function resolveCoverInline(url) {
   const u = String(url || "").trim();
   if (!u) return "";
   if (u.startsWith("data:")) return u;
-  const fallback = upgradeCover(u); // 无 -WxH 时 upgradeCover 原样返回
+  const original = upgradeCover(u); // 去 -WxH 取原图（详情页同款）
+  const fallback = original;        // 最终兜底：原图直链
   if (!COVER_INLINE) return fallback;
   if (coverInlineCache.has(u)) return coverInlineCache.get(u);
+  // 依次尝试的 URL：原图优先（高清），其次原输入（缩略图）
+  const candidates = [];
+  if (original) candidates.push(original);
+  if (u !== original) candidates.push(u);
   let out = fallback;
-  try {
-    const buf = await fetchCoverBinary(u);
-    const mime = buf && sniffImageType(buf);
-    if (mime && buf.length <= COVER_MAX_BYTES) {
-      out = `data:${mime};base64,${buf.toString("base64")}`;
-      coverInlineStat.inline++;
-      coverInlineStat.bytes += buf.length;
-    } else if (mime) {
-      coverInlineStat.fallback++;
-    }
-  } catch (_) {}
+  for (const candidate of candidates) {
+    try {
+      const buf = await fetchCoverBinary(candidate);
+      const mime = buf && sniffImageType(buf);
+      if (mime && buf.length <= COVER_MAX_BYTES) {
+        out = `data:${mime};base64,${buf.toString("base64")}`;
+        coverInlineStat.inline++;
+        coverInlineStat.bytes += buf.length;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (out === fallback) coverInlineStat.fallback++;
   if (coverInlineCache.size > 200) coverInlineCache.clear();
   coverInlineCache.set(u, out);
   return out;
