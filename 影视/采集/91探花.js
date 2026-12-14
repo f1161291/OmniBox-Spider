@@ -1,10 +1,10 @@
 // @name 91探花
 // @author OmniBox
 // @description 91探花（911tanhua.com）：JSON-LD 结构化数据取列表（分类/最新/热门/搜索），详情页 data-video_id + POST /videos/{id}/playback 取 m3u8 直链（parse=0）。多分类、分页、异步播放解析。
-// @version 1.0.4
+// @version 1.0.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/91探花.js
 // @dependencies axios, crypto
-// TANHUA_COVER_INLINE 封面内联开关，默认 1（抓图转 data URI 兼容 OK影视；设 0 关闭回退原 URL）；TANHUA_COVER_HOSTS 封面图床主机（逗号分隔，默认 pic.hfdqcn.cn,new2.hfdqcn.cn）
+// TANHUA_COVER_INLINE 封面内联开关，默认 1（抓图转 data URI 兼容 OK影视；设 0 关闭回退原 URL）；TANHUA_COVER_HOSTS 封面图床主机（逗号分隔，默认 pic.hfdqcn.cn,new2.hfdqcn.cn）；TANHUA_HD_COVER 列表封面高清化开关（默认 1，按 id 反查详情页取高清 poster）；TANHUA_HD_COVER_CONC 高清反查并发（默认 6）；TANHUA_COVER_WEBP 高清封面优先取 .webp 压缩版（默认 1，同分辨率体积小 5~10 倍；设 0 回退原图优先）
 /**
  * ============ 91探花（911tanhua.com）OmniBox 采集源 ============
  * 【站点事实（2026-11-26 实测）】
@@ -40,10 +40,19 @@ const PREFIX = '[91探花]';
 //   站点自己已改用 hfdqcn.cn 图床：同路径（去掉 ?auth 查询串）在
 //     https://pic.hfdqcn.cn   → 200，原始字节为 AES-128-CBC 密文，解密后 JPEG（约 26–90KB）
 //     https://new2.hfdqcn.cn  → 200，原路径同样 AES 密文；<原路径>.webp 是解密后 WEBP 的压缩版
-//   处理：expose/任一路径 -> 依次试 hfdqcn.cn 各主机（原图优先、webp 兜底）-> 抓图 -> AES 解密 -> data:image base64 内联。
+//   处理：expose/任一路径 -> 高清反查详情页 poster -> 依次试 hfdqcn.cn 各主机（.webp 压缩版优先、原图兜底）-> 抓图 -> AES 解密 -> data:image base64 内联。
+//   .webp 候选只 new2.hfdqcn.cn 提供（pic.hfdqcn.cn 的 .webp 返 200 空 body），COVER_HOSTS 反转顺序先试它。
 // 抓图/解密失败回退原 URL（不阻塞主链路）。可用 TANHUA_COVER_INLINE=0 关闭；TANHUA_COVER_HOSTS 逗号分隔覆盖主机顺序。
 const COVER_INLINE = process.env.TANHUA_COVER_INLINE !== '0';
 const COVER_CONCURRENCY = 4;
+// 列表卡片图是 320x180 缩略图，详情页 VideoObject.thumbnailUrl / <video poster> 是同片的高清图（实测 690x400~4096x2304）。
+// 列表封面按 id 反查详情页拿高清 URL（内存缓存），TANHUA_HD_COVER=0 可关闭。
+const HD_COVER = process.env.TANHUA_HD_COVER !== '0';
+const HD_COVER_CONC = Math.max(1, Math.min(10, Number(process.env.TANHUA_HD_COVER_CONC || 6) || 6));
+// 高清封面优先取 .webp 压缩版（同分辨率、体积约为原图 1/5~1/10，实测 1280x718 PNG 1.7MB→136KB），
+// 否则 24 条列表 base64 内联后 JSON 能到 4~13MB。TANHUA_COVER_WEBP=0 可关闭（回退原图优先）。
+const COVER_PREFER_WEBP = process.env.TANHUA_COVER_WEBP !== '0';
+const hdCoverCache = new Map(); // vod_id -> { t, url }
 const COVER_AES_KEY = Buffer.from(String(process.env.TANHUA_COVER_KEY || 'f5d965df75336270'), 'latin1');
 const COVER_AES_IV = Buffer.from(String(process.env.TANHUA_COVER_IV || '97b60394abc2fbe1'), 'latin1');
 // 封面图床主机（按顺序尝试）。优先 pic.hfdqcn.cn（原图直出），new2.hfdqcn.cn 兜底（原图 + .webp）。
@@ -72,24 +81,25 @@ function coverPath(url) {
   if (!pathname || !pathname.startsWith('/')) return '';
   return pathname.replace(/\.webp$/i, '').replace(/\/+$/, '');
 }
-// 封面候选地址：每个图床主机 ×（原路径、原路径.webp），最后再兜底原始 URL。
-// 只对「旧图床域」或带签名（?）的旧 expose 链接做重写；已经指向 hfdqcn.cn 的地址原样放最前。
+// 封面候选地址：.webp 压缩候选排在前面（优先），原路径随后；最后兜底原始 URL。
+// 只对「旧图床域」或带签名（?）的旧 expose 链接做重写；已经指向 hfdqcn.cn 的地址也参与候选排序。
 function coverCandidates(url) {
   const out = [];
   const add = (u) => { if (u && out.indexOf(u) === -1) out.push(u); };
   let host = '';
   try { host = new URL(String(url || ''), BASE).hostname.toLowerCase(); } catch (_) {}
   const isHfd = /(^|\.)hfdqcn\.cn$/i.test(host);
-  if (isHfd) add(String(url));
   const p = coverPath(url);
   if (p) {
-    for (const h of COVER_HOSTS) {
-      add(h + p);
-      add(h + p + '.webp');
-    }
+    // .webp 只有部分图床提供（pic.hfdqcn.cn 的 .webp 返 200 空 body），把提供方排前面少打一次空响应
+    if (COVER_PREFER_WEBP) for (const h of COVER_HOSTS.slice().reverse()) add(h + p + '.webp');
+    if (isHfd) add(String(url));
+    for (const h of COVER_HOSTS) add(h + p);
+  } else if (isHfd) {
+    add(String(url));
   }
   add(String(url || ''));
-  return out.slice(0, 7);
+  return out.slice(0, 8);
 }
 // AES 解密加密图，返回 {mime, body} 或 null
 function decryptCoverBytes(buf) {
@@ -201,6 +211,63 @@ async function resolveCover(url) {
   coverCache.set(url, url);
   return url;
 }
+// 从详情页取高清封面 URL（VideoObject.thumbnailUrl 或 <video poster>）。
+// 失败缓存空串，避免翻页重复打详情页；标题/演员取不到也没关系，只要图。
+function pickDetailPic(html) {
+  let ldPic = '';
+  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    let d;
+    try { d = JSON.parse(m[1]); } catch (_) { continue; }
+    const stack = [d];
+    while (stack.length) {
+      const o = stack.pop();
+      if (!o || typeof o !== 'object') continue;
+      if (Array.isArray(o)) { for (const v of o) stack.push(v); continue; }
+      if (o['@type'] === 'VideoObject') {
+        const t = Array.isArray(o.thumbnailUrl) ? o.thumbnailUrl[0] : o.thumbnailUrl;
+        if (t) { ldPic = String(t); break; }
+      }
+      for (const k of Object.keys(o)) { const v = o[k]; if (v && typeof v === 'object') stack.push(v); }
+    }
+    if (ldPic) break;
+  }
+  const poster = (html.match(/<video[^>]*poster="([^"]+)"/i) || [])[1] || '';
+  return text(ldPic) || text(poster);
+}
+async function fetchHdCover(id) {
+  if (!id) return '';
+  const hit = hdCoverCache.get(id);
+  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.url;
+  let url = '';
+  try {
+    const html = await fetchHtml(`/watch/${encodeURIComponent(id)}/`);
+    url = pickDetailPic(html);
+  } catch (_) { url = ''; }
+  hdCoverCache.set(id, { t: Date.now(), url });
+  return url;
+}
+// 列表封面高清化：按 vod_id 反查详情页取高清图覆盖 vod_pic（失败保留缩略图）。
+async function fillHdCovers(list) {
+  if (!HD_COVER || !Array.isArray(list) || !list.length) return list;
+  let cursor = 0, replaced = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const i = cursor++;
+      const item = list[i];
+      if (!item || !item.vod_id) continue;
+      try {
+        const hd = await fetchHdCover(item.vod_id);
+        if (hd) { item.vod_pic = hd; replaced++; }
+      } catch (_) {}
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HD_COVER_CONC, list.length) }, () => worker()));
+  log('info', `高清封面 替换 ${replaced}/${list.length}`);
+  return list;
+}
+
 async function resolveCovers(list) {
   if (!COVER_INLINE || !Array.isArray(list) || !list.length) return list;
   coverFailStat.clear();
@@ -299,6 +366,7 @@ async function loadList(path) {
   // 去重
   const seen = new Set();
   list = list.filter(x => { if (seen.has(x.vod_id)) return false; seen.add(x.vod_id); return true; });
+  await fillHdCovers(list);
   return list;
 }
 
@@ -376,7 +444,8 @@ async function detail(params, context) {
     const attr = (name) => (html.match(new RegExp(`data-video_${name}="([^"]*)"`, 'i')) || [])[1] || '';
     const videoId = text(attr('id')) || vid;
     const title = text(ld && ld.name) || text(attr('title')) || '';
-    const pic = text(ld && ld.thumbnailUrl)
+    const ldThumb = ld && (Array.isArray(ld.thumbnailUrl) ? ld.thumbnailUrl[0] : ld.thumbnailUrl);
+    const pic = text(ldThumb)
       || (html.match(/<video[^>]*poster="([^"]+)"/i) || [])[1] || '';
     const desc = clean((ld && ld.description) || '');
     const typeName = text(attr('type_name'));
