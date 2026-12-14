@@ -1,7 +1,7 @@
 // @name 91全集
-// @version 1.1.5
+// @version 1.1.6
 // @author omnibox-spider
-// @description 91quanji.com（木瓜视频/KVS Paysite）采集源：主域 + 内置域名池轮换 + 【1.1.5】发布页自动发现最新地址（mgbbr.com/91bbr.com 的 JS 混淆 l()=chr(129^code) 解码出公布地址，同构校验 KVS 站点后并入池，6h 节流/30天缓存/全挂强制刷新，QUANJI_NO_DISCOVER=1 可关）；封面（图床 pics.uoepp.com 有 Referer 防盗链，脚本内带 Referer 抓取并转 data:image 内联）+ Node 直连兜底；10 个真实分类 + 首页推荐 + 搜索分页；卡片解析封面/标题；详情页反混淆 eval(I(...)) 直取签名 m3u8；tag 分类 token 分页链（进程内+SDK 缓存）、搜索 p=N、三段式播放兜底
+// @description 91quanji.com（木瓜视频/KVS Paysite）采集源：主域 + 内置域名池轮换；已移除发布页动态发现，固定访问主站（翻墙直连），域名全不可达时直接轮换报错；封面（图床 pics.uoepp.com 有 Referer 防盗链，脚本内带 Referer 抓取并转 data:image 内联）+ Node 直连兜底；10 个真实分类 + 首页推荐 + 搜索分页；卡片解析封面/标题；详情页反混淆 eval(I(...)) 直取签名 m3u8；tag 分类 token 分页链（进程内+SDK 缓存）、搜索 p=N、三段式播放兜底
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91全集.js
 
 /**
@@ -42,7 +42,6 @@
  *  QUANJI_TOKEN_TTL           tag 分页 token 链缓存秒数，默认 3600
  *  QUANJI_MAX_WALK            单次 category 最多跟随多少页，默认 12
  *  QUANJI_PLAY_MODE           direct | sniff | auto（默认 auto：直链 -> sniff -> parse=1）
- *  QUANJI_NO_DISCOVER=1       关闭发布页自动发现（默认开启）
  *
  * 【stdout 纪律】宿主通过 stdout 读 handler 返回的 JSON，脚本绝不向 stdout 写日志；
  *  SDK 缺失时日志走 stderr，OmniBox.log 一律 Promise.resolve(...).catch() 兜住。
@@ -198,11 +197,9 @@ const HOSTS = (() => {
 })();
 let PREFERRED = 0;
 
-/* ==================== 域名池（主域 + 内置容灾 + 发布页自动发现） ====================
+/* ==================== 域名池（主域 + 内置容灾） ====================
  * 主域 DEFAULT_HOST（91quanji.com）+ QUANJI_HOSTS 追加域名轮换；
- * 【1.1.5】恢复发布页自动发现：mgbbr.com/91bbr.com 发布页用 JS 混淆 l()=chr(129^code)
- *   公布最新地址，解码后用 KVS 同构校验（tag.jsp/item thumb）再并入池，
- *   6h 节流 / 30 天缓存 / 全挂强制刷新，QUANJI_NO_DISCOVER=1 可关。
+ * 已移除发布页动态发现，固定访问主站（翻墙直连），不做动态地址发现。
  * 成功域置顶持久化、连续失败 2 次判死移出池。
  * ============================================================== */
 const HOSTS_CACHE_KEY = 'quanji:hosts:v1';
@@ -210,16 +207,6 @@ const HOSTS_CACHE_TTL = 30 * 24 * 3600;
 let HOST_POOL_READY = false;
 let hostsRefreshInFlight = null;
 const hostHealth = Object.create(null);
-
-// 发布页自动发现配置
-const DISCOVER_DISABLED = String(process.env.QUANJI_NO_DISCOVER || '') === '1';
-const DISCOVER_CACHE_KEY = 'quanji:discover:v1';
-const DISCOVER_INTERVAL = 6 * 3600 * 1000; // 6h 节流
-const PUBLISH_PAGES = [
-  'https://mgbbr.com/',
-  'https://91bbr.com/',
-];
-let hostsDiscoverAt = 0;
 
 async function restoreHostCache() {
   if (HOST_POOL_READY) return;
@@ -297,149 +284,6 @@ function markHostDead(host, reason) {
     logI(`[hosts] ${host} 连续失败 ${h.fail} 次，移出轮换池（${h.lastReason}）`);
     schedulePersistHosts();
   }
-}
-
-/** 发布页 JS 混淆解码：l(r)=逐字符 chr(129^charCodeAt(i))，同时兜底 128 */
-function decodePublish(raw) {
-  const s = String(raw || '');
-  let out129 = '', out128 = '';
-  for (let i = 0; i < s.length; i++) {
-    out129 += String.fromCharCode(129 ^ s.charCodeAt(i));
-    out128 += String.fromCharCode(128 ^ s.charCodeAt(i));
-  }
-  return /https?:|\.com|\.cc|\.cfd|\.xyz|<a\s/i.test(out129) ? out129 : out128;
-}
-/** 从发布页文本抽候选域名：解码 document.write(l('...')) + 直链正则 */
-function parseDiscoveredHosts(text) {
-  const s = String(text || '');
-  const found = [];
-  const push = (raw) => {
-    let clean = String(raw || '').split(/[（(【\[｜|"'\s]/)[0];
-    clean = clean.replace(/[,，。、;；：:]+$/, '');
-    if (!/^https?:\/\//i.test(clean)) clean = `https://${clean}`;
-    let host = '';
-    try { host = new URL(clean).hostname.toLowerCase(); } catch (_) { return; }
-    // 排除邮箱/社交/代码托管等非站点域名；sp123 这类中转短链要保留（后面 verify 跟进跳转）
-    if (/^(www\.)?(gmail|google|github|gitlab|x|t|discord|telegram|t1t1)\./i.test(host)) return;
-    if (!/[a-z0-9-]+\.(com|cc|cfd|xyz|top|net|org|me|tv)$/i.test(host)) return;
-    if (!found.includes(clean)) found.push(clean);
-  };
-  // 解码 document.write(l('...')) 里的 <a href="...">
-  const reL = /l\(['"]([^'"]+)['"]\)/g;
-  let m;
-  while ((m = reL.exec(s)) !== null) {
-    const decoded = decodePublish(m[1]);
-    const reU = /https?:\/\/[^\s"<>]+/gi;
-    let u;
-    while ((u = reU.exec(decoded)) !== null) push(u[0]);
-  }
-  // 正文里直链
-  const reU2 = /https?:\/\/[^\s"<>]+/gi;
-  while ((m = reU2.exec(s)) !== null) push(m[0]);
-  return found.slice(0, 16);
-}
-/** 抽取 HTML/JS 里的 window.location.href 跳转目标（sp123.cc/mugua → muguaf.cfd） */
-function extractJsRedirect(body) {
-  const s = String(body || '');
-  const pats = [
-    /window\.location\.href\s*=\s*["']([^"']+)["']/i,
-    /location\.replace\s*\(\s*["']([^"']+)["']/i,
-  ];
-  for (const re of pats) { const m = re.exec(s); if (m) return m[1]; }
-  return '';
-}
-/** KVS 同构校验：真站点首页含 tag.jsp / item thumb / makers.jsp；中转页跟一次 JS 跳转
- *  返回最终可用 origin（协议+域名，不带路径），供并入域名池；失败返回空串。 */
-async function verifyDiscoveredHost(candidate) {
-  try {
-    let url = /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`;
-    let res = await withHardTimeout(requestPage(url, url), Math.min(9000, 20000), `verify ${candidate}`);
-    let body = bodyText(res);
-    // 短内容且含 JS 跳转：跟进目标再判
-    if (body.length < 500) {
-      const jump = extractJsRedirect(body);
-      if (jump) {
-        const ju = new URL(jump, url).href;
-        res = await withHardTimeout(requestPage(ju, ju), Math.min(9000, 20000), `verify jump ${ju}`);
-        body = bodyText(res);
-        url = ju;
-      }
-    }
-    if (!body || body.length < 1000) return '';
-    if (!/tag\.jsp|item thumb|makers\.jsp/i.test(body)) return '';
-    const u = new URL(url);
-    return `${u.protocol}//${u.host}`;
-  } catch (_) { return ''; }
-}
-/** 硬超时包装（复用全局定义，若尚未定义则内联） */
-function withHardTimeout(promise, ms, label) {
-  let timer = null;
-  const guard = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`请求超时(${ms}ms) ${label || ''}`)), ms);
-    if (timer.unref) timer.unref();
-  });
-  return Promise.race([promise, guard]).finally(() => { if (timer) clearTimeout(timer); });
-}
-/** 联网拉发布页，同构校验后并入域名池 */
-async function discoverHostsOnline() {
-  hostsDiscoverAt = Date.now();
-  const candidates = [];
-  for (const page of PUBLISH_PAGES) {
-    try {
-      const res = await withHardTimeout(requestPage(page, page), Math.min(9000, 20000), `publish ${page}`);
-      const got = parseDiscoveredHosts(bodyText(res));
-      if (got.length) logI(`[discover] ${new URL(page).hostname} 提取 ${got.length} 条候选`);
-      candidates.push(...got);
-    } catch (e) {
-      try { logI(`[discover] ${new URL(page).hostname} 拉取失败: ${e.message}`); } catch (_) {}
-    }
-  }
-  const uniq = Array.from(new Set(candidates))
-    .filter((h) => !HOSTS.includes(h))
-    .slice(0, 12);
-  if (!uniq.length) return 0;
-  const verified = [];
-  for (let i = 0; i < uniq.length; i += 3) {
-    const batch = uniq.slice(i, i + 3);
-    const results = await Promise.all(batch.map(verifyDiscoveredHost));
-    results.forEach((origin) => { if (origin && !verified.includes(origin)) verified.push(origin); });
-  }
-  if (!verified.length) return 0;
-  let added = 0;
-  for (const h of verified) {
-    if (HOSTS.includes(h)) continue;
-    // 插到主域之后、内置池之前
-    const at = HOSTS.indexOf(DEFAULT_HOST);
-    HOSTS.splice(at >= 0 ? at + 1 : 0, 0, h);
-    added++;
-  }
-  if (!added) return 0;
-  logI(`[discover] 验证通过 ${added} 条最新地址并并入域名池: ${verified.slice(0, 6).join(', ')}`);
-  schedulePersistHosts();
-  Promise.resolve(OmniBox.setCache(DISCOVER_CACHE_KEY, { at: Date.now(), hosts: verified }, HOSTS_CACHE_TTL)).catch(() => {});
-  return added;
-}
-/** 确保域名池新鲜：正常首拉也执行（6h 节流），全挂 force 强制刷新 */
-async function ensureHostsFresh(force) {
-  if (DISCOVER_DISABLED) { await restoreHostCache(); return 0; }
-  if (!ensureHostsFresh.restored) {
-    ensureHostsFresh.restored = true;
-    try {
-      const cached = await OmniBox.getCache(DISCOVER_CACHE_KEY);
-      const obj = typeof cached === 'string' ? JSON.parse(cached) : cached;
-      const list = obj && Array.isArray(obj.hosts) ? obj.hosts : [];
-      if (list.length) {
-        for (const h of list) if (!HOSTS.includes(h)) HOSTS.push(h);
-        hostsDiscoverAt = Number(obj.at) || Date.now();
-        logI(`[discover] 从缓存恢复 ${list.length} 条发现地址`);
-      }
-    } catch (_) {}
-  }
-  await restoreHostCache();
-  if (force || Date.now() - hostsDiscoverAt > DISCOVER_INTERVAL) {
-    return discoverHostsOnline();
-  }
-  return 0;
 }
 
 const UA = String(process.env.NINETYONE_UA || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
@@ -607,8 +451,6 @@ async function requestPage(url, host) {
 }
 async function fetchPage(path) {
   await restoreHostCache();
-  // 即使主站可达，首拉前也确保已从发布页获取最新地址（6h 节流）
-  try { await ensureHostsFresh(false); } catch (_) {}
   const errors = [];
 
   const tryAll = async () => {
@@ -642,11 +484,9 @@ async function fetchPage(path) {
   const hit = await tryAll();
   if (hit) return hit;
 
-  // 全部域名失败：强制从发布页重新发现最新地址，再在内置域名池内重排重试一轮
-  logI('[hosts] 所有域名不可达，强制从发布页重新发现最新地址');
-  try { await ensureHostsFresh(true); } catch (_) {}
+  // 全部域名失败：固定主站池已轮换完毕，不做动态发现，仅在池内重排重试一轮后报错。
 
-  // 重试前重排：把「已判死」和「失败过」的域名排到池尾，让新增的干净域名优先。
+  // 重试前重排：把「已判死」和「失败过」的域名排到池尾。
   // （markHostDead 在池里只剩一个域时不会删除，避免清空池；
   //   而第一次失败只累加 fail=1，此时 dead 还是 false，所以这里按 fail 排序。）
   HOSTS.sort((a, b) => {
