@@ -112,8 +112,8 @@ async function ensureHostsFresh(force) {
 
 /**
  * 域名失效计数：某域名连接失败就记一笔。
- * 目的：站点换域名后，缓存里的死域名会一直拖慢每轮请求（每个都要等超时）。
- * 累计失败达到阈值时，允许**提前**刷新发布页（不等 6 小时），把死域名清掉。
+ * 目的：域名失效后，缓存里的死域名会一直拖慢每轮请求（每个都要等超时）。
+ * 累计失败达到阈值时直接把死域名移出轮换池（不再拉取发布页）。
  */
 const HOST_FAIL_THRESHOLD = (() => {
   const raw = String(process.env.CHIGUA_HOST_FAIL_THRESHOLD || '').trim();
@@ -161,8 +161,7 @@ function noteHostOk(base) {
 }
 
 /**
- * 域名失败：连续 HOST_FAIL_THRESHOLD 次判死并移出池（下次启动直接跳过），
- * 同时标记需要提前刷新发布页。
+ * 域名失败：连续 HOST_FAIL_THRESHOLD 次判死并移出池（下次启动直接跳过）。
  */
 function noteHostFail(base) {
   if (!base) return;
@@ -178,11 +177,11 @@ function noteHostFail(base) {
       try { Promise.resolve(OmniBox.log('info', `[chigua] [hosts] ${base} 连续失败 ${HOST_FAIL_THRESHOLD} 次，移出轮换池`)).catch(() => {}); } catch (_) {}
       persistHostsSoon();
     } else {
-      try { Promise.resolve(OmniBox.log('info', `[chigua] [hosts] ${base} 连续失败 ${HOST_FAIL_THRESHOLD} 次，将提前刷新发布页`)).catch(() => {}); } catch (_) {}
+      try { Promise.resolve(OmniBox.log('info', `[chigua] [hosts] ${base} 连续失败 ${HOST_FAIL_THRESHOLD} 次，已是最后一个域名`)).catch(() => {}); } catch (_) {}
     }
   }
 }
-/* ==================== 发布页自动获取结束 ==================== */
+/* ==================== 域名池维护结束（固定域名池，无发布页发现） ==================== */
 
 /**
  * 二级分类（与官网 sidebar 菜单一致，2026-11-22 实测 51cg1.com）
@@ -563,9 +562,7 @@ async function fetchHtmlWithFailover(pathOrUrl) {
   let body = await tryAll();
   if (body) return body;
 
-  // 全部失败：立即强制刷新发布页（不等 6 小时间隔），并用新域名重试一次。
-  // 关键：不能因为「距上次刷新 <60s」就跳过刷新——缓存时间戳可能很新，
-  await OmniBox.log('error', `[chigua] 所有候选域名均不可达`);
+  await OmniBox.log('error', `[chigua] 所有候选域名均不可达（固定域名池，不拉取发布页）`);
   return '';
 }
 
