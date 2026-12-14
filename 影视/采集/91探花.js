@@ -1,10 +1,10 @@
 // @name 91探花
 // @author OmniBox
 // @description 91探花（911tanhua.com）：JSON-LD 结构化数据取列表（分类/最新/热门/搜索），详情页 data-video_id + POST /videos/{id}/playback 取 m3u8 直链（parse=0）。多分类、分页、异步播放解析。
-// @version 1.0.3
+// @version 1.0.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/91探花.js
 // @dependencies axios, crypto
-// TANHUA_COVER_INLINE 封面内联开关，默认 1（抓图转 data URI 兼容 OK影视；设 0 关闭回退原 URL）
+// TANHUA_COVER_INLINE 封面内联开关，默认 1（抓图转 data URI 兼容 OK影视；设 0 关闭回退原 URL）；TANHUA_COVER_HOSTS 封面图床主机（逗号分隔，默认 pic.hfdqcn.cn,new2.hfdqcn.cn）
 /**
  * ============ 91探花（911tanhua.com）OmniBox 采集源 ============
  * 【站点事实（2026-11-26 实测）】
@@ -34,15 +34,23 @@ const runner = require('spider_runner');
 
 const PREFIX = '[91探花]';
 // 封面链路（与 51吃瓜/黑料网 同源图床）：
-//   JSON-LD 的 thumbnailUrl 是 expose.eisees.com + 短期 auth 签名（OK影视 对带查询串的图显示标题首字）。
-//   同图在 new2.qnlycc.cn 有 <原路径>.webp 版本，无签名但 AES-128-CBC 加密。
-//   处理：expose URL -> new2 URL -> 抓图 -> AES 解密 -> data:image base64 内联（OK影视/UZN 都能显示）。
-// 抓图/解密失败回退原 URL（不阻塞主链路）。可用 TANHUA_COVER_INLINE=0 关闭。
+//   列表 JSON-LD 的 thumbnailUrl 与详情 <video poster> 都还是死域名 expose.eisees.com（带 auth 签名）。
+//   2026-12 实测：expose.eisees.com 返回 HTTP 200 但 content-type text/plain / content-length 0（空 body）→ 客户端一片空白；
+//   旧图床 new2.qnlycc.cn、pic.qnlycc.cn 也已超时/404。
+//   站点自己已改用 hfdqcn.cn 图床：同路径（去掉 ?auth 查询串）在
+//     https://pic.hfdqcn.cn   → 200，原始字节为 AES-128-CBC 密文，解密后 JPEG（约 26–90KB）
+//     https://new2.hfdqcn.cn  → 200，原路径同样 AES 密文；<原路径>.webp 是解密后 WEBP 的压缩版
+//   处理：expose/任一路径 -> 依次试 hfdqcn.cn 各主机（原图优先、webp 兜底）-> 抓图 -> AES 解密 -> data:image base64 内联。
+// 抓图/解密失败回退原 URL（不阻塞主链路）。可用 TANHUA_COVER_INLINE=0 关闭；TANHUA_COVER_HOSTS 逗号分隔覆盖主机顺序。
 const COVER_INLINE = process.env.TANHUA_COVER_INLINE !== '0';
 const COVER_CONCURRENCY = 4;
 const COVER_AES_KEY = Buffer.from(String(process.env.TANHUA_COVER_KEY || 'f5d965df75336270'), 'latin1');
 const COVER_AES_IV = Buffer.from(String(process.env.TANHUA_COVER_IV || '97b60394abc2fbe1'), 'latin1');
-const NEW2_HOST = String(process.env.TANHUA_COVER_HOST || 'https://new2.qnlycc.cn').replace(/\/+$/, '');
+// 封面图床主机（按顺序尝试）。优先 pic.hfdqcn.cn（原图直出），new2.hfdqcn.cn 兜底（原图 + .webp）。
+const COVER_HOSTS = String(process.env.TANHUA_COVER_HOSTS || process.env.TANHUA_COVER_HOST || 'https://pic.hfdqcn.cn,https://new2.hfdqcn.cn')
+  .split(',').map(x => x.trim().replace(/\/+$/, '')).filter(Boolean);
+// 兼容旧变量名（其余代码/文档里引用）
+const NEW2_HOST = COVER_HOSTS[0] || 'https://new2.hfdqcn.cn';
 function sniffImageType(buf) {
   if (!buf || buf.length < 12) return '';
   if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
@@ -51,21 +59,37 @@ function sniffImageType(buf) {
   if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
   return '';
 }
-// expose 图片 -> new2 稳定图（路径一致，去掉 auth 查询串）。
-// 路径可能是 /upload_01/...（列表）或 /upload/xiao/...（详情），统一取 expose 域名后的 path。
-// 注意：不要加 .webp —— new2 的 .webp 是压缩版（约 19.9KB），原图 JPEG 约 29.6KB，画质明显更好，
-// 两者同为 320x180；用原图可避免封面发糊/发虚。若原图 404 再回退 .webp。
-function exposeToNew2(url) {
-  const m = String(url || '').match(/expose\.eisees\.com(\/[^?]+)/i);
-  if (!m) return '';
-  const p = m[1].replace(/\/+$/, '');
-  return NEW2_HOST + p;
+// 从任意封面 URL 抽出不依赖域名的路径（去掉查询串/尾斜杠/webp 后缀）。
+// 支持旧域 expose.eisees.com、qnlycc.cn，以及站点页面里的任意图床（hfdqcn.cn 等）。
+function coverPath(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  let pathname = '';
+  try { pathname = new URL(raw, BASE).pathname; } catch (_) {
+    const m = raw.match(/^https?:\/\/[^/]+(\/[^?#]*)/i);
+    pathname = m ? m[1] : '';
+  }
+  if (!pathname || !pathname.startsWith('/')) return '';
+  return pathname.replace(/\.webp$/i, '').replace(/\/+$/, '');
 }
-// 备选：原图不可用时尝试的压缩版（体积更小、画质略差）
-function exposeToNew2Webp(url) {
-  const base = exposeToNew2(url);
-  if (!base || /\.webp$/i.test(base)) return '';
-  return base + '.webp';
+// 封面候选地址：每个图床主机 ×（原路径、原路径.webp），最后再兜底原始 URL。
+// 只对「旧图床域」或带签名（?）的旧 expose 链接做重写；已经指向 hfdqcn.cn 的地址原样放最前。
+function coverCandidates(url) {
+  const out = [];
+  const add = (u) => { if (u && out.indexOf(u) === -1) out.push(u); };
+  let host = '';
+  try { host = new URL(String(url || ''), BASE).hostname.toLowerCase(); } catch (_) {}
+  const isHfd = /(^|\.)hfdqcn\.cn$/i.test(host);
+  if (isHfd) add(String(url));
+  const p = coverPath(url);
+  if (p) {
+    for (const h of COVER_HOSTS) {
+      add(h + p);
+      add(h + p + '.webp');
+    }
+  }
+  add(String(url || ''));
+  return out.slice(0, 7);
 }
 // AES 解密加密图，返回 {mime, body} 或 null
 function decryptCoverBytes(buf) {
@@ -130,75 +154,113 @@ function memSet(k, d) { mem.set(k, { t: Date.now(), d }); }
 async function cacheGet(k) { try { const v = await OmniBox.getCache(`${PREFIX}:${k}`); return typeof v === 'string' ? JSON.parse(v) : v; } catch (_) { return null; } }
 async function cacheSet(k, d, ttl) { try { await OmniBox.setCache(`${PREFIX}:${k}`, JSON.stringify(d), ttl); } catch (_) {} }
 
-// 封面内联：expose(auth签名) -> new2(稳定AES加密) -> 抓图 -> 解密 -> data URI
+// 封面内联：统一抽路径 -> 依次试 hfdqcn 图床（原图/webp）-> 抓图 -> AES 解密 -> data URI
 const coverCache = new Map();
+const COVER_RETRY = 2; // 单候选最多 2 次（图床 CDN 偶发连接被重置，重试一次即 200）
+const coverFailStat = new Map(); // 失败计数（按 主机名/原因），用于收尾汇总，不逐条刷屏
+function coverStatKey(err) {
+  const h = String((err && err.hostname) || '').replace(/^.*\/\//, '');
+  return h || String((err && err.code) || 'error');
+}
 async function resolveCover(url) {
   if (!url || !COVER_INLINE || !/^https?:/i.test(url)) return url || '';
   if (coverCache.has(url)) return coverCache.get(url);
-  // 优先原图（画质最好），失败再退压缩 webp，最后才回退原 URL
-  const candidates = [];
-  const primary = exposeToNew2(url);
-  if (primary) {
-    candidates.push(primary);
-    const webp = exposeToNew2Webp(url);
-    if (webp && webp !== primary) candidates.push(webp);
-  }
-  candidates.push(url);
+  const candidates = coverCandidates(url);
   for (const fetchUrl of candidates) {
-    try {
-      const res = await axios.get(fetchUrl, {
-        timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true,
-        headers: { 'User-Agent': UA, Referer: BASE + '/' },
-      });
-      let buf = res.data;
-      if (res.status !== 200 || !buf) continue;
-      if (!Buffer.isBuffer(buf)) {
-        if (buf.buffer && typeof buf.byteLength === 'number') buf = Buffer.from(buf.buffer, buf.byteOffset || 0, buf.byteLength);
-        else if (Array.isArray(buf)) buf = Buffer.from(buf);
-        else buf = Buffer.from(String(buf));
+    for (let attempt = 1; attempt <= COVER_RETRY; attempt++) {
+      try {
+        const res = await axios.get(fetchUrl, {
+          timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true,
+          headers: { 'User-Agent': UA, Referer: BASE + '/' },
+        });
+        let buf = res.data;
+        if (res.status !== 200 || !buf || !buf.length) {
+          // 200 空 body（pic 的 .webp 就是 200 空）不重试，直接换候选
+          if (res.status === 200) break;
+          if (attempt < COVER_RETRY) continue;
+          break;
+        }
+        if (!Buffer.isBuffer(buf)) {
+          if (buf.buffer && typeof buf.byteLength === 'number') buf = Buffer.from(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+          else if (Array.isArray(buf)) buf = Buffer.from(buf);
+          else buf = Buffer.from(String(buf));
+        }
+        const decoded = decryptCoverBytes(buf);
+        if (decoded && decoded.body.length > 100) {
+          const dataUri = `data:${decoded.mime};base64,${decoded.body.toString('base64')}`;
+          coverCache.set(url, dataUri);
+          return dataUri;
+        }
+        break;
+      } catch (e) {
+        if (attempt < COVER_RETRY) { await new Promise(r => setTimeout(r, 150)); continue; }
+        coverFailStat.set(coverStatKey(e), (coverFailStat.get(coverStatKey(e)) || 0) + 1);
       }
-      const decoded = decryptCoverBytes(buf);
-      if (decoded && decoded.body.length > 100) {
-        const dataUri = `data:${decoded.mime};base64,${decoded.body.toString('base64')}`;
-        coverCache.set(url, dataUri);
-        log('info', `[cover] 命中 ${decoded.mime} ${decoded.body.length}B <- ${fetchUrl.slice(0, 80)}`);
-        return dataUri;
-      }
-    } catch (_) { /* 试下一个候选 */ }
+    }
   }
   coverCache.set(url, url);
   return url;
 }
 async function resolveCovers(list) {
   if (!COVER_INLINE || !Array.isArray(list) || !list.length) return list;
-  let cursor = 0;
+  coverFailStat.clear();
+  let cursor = 0, inline = 0, total = 0;
   const worker = async () => {
     while (cursor < list.length) {
       const i = cursor++;
       const item = list[i];
-      if (item && item.vod_pic) { try { item.vod_pic = await resolveCover(item.vod_pic); } catch (_) {} }
+      if (item && item.vod_pic) {
+        total++;
+        try {
+          const out = await resolveCover(item.vod_pic);
+          if (out && out !== item.vod_pic) { item.vod_pic = out; inline++; }
+        } catch (_) {}
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(COVER_CONCURRENCY, list.length) }, () => worker()));
+  // 收尾汇总一行：成功数 + 失败按主机计数（不逐条刷屏）
+  if (total) {
+    let msg = `封面 内联 ${inline}/${total}`;
+    if (coverFailStat.size) msg += ' 失败(' + Array.from(coverFailStat.entries()).map(([k, v]) => `${k}:${v}`).join(', ') + ')';
+    log('info', msg);
+    if (inline <= total / 2) log('warn', `封面内联率偏低（${inline}/${total}），请检查图床 ${COVER_HOSTS.join(' ')} 是否可访问或配置代理`);
+  }
   return list;
 }
 
 // 从页面 JSON-LD 提取 VideoObject 列表
+// 站点 JSON-LD 结构会变：早期是顶层 mainEntity.itemListElement，现在是
+//   { "@graph":[ Organization, WebSite, BreadcrumbList, CollectionPage{ mainEntity: ItemList{ itemListElement:[ListItem{item:VideoObject}] } } ] }
+// 统一做法：解析每个 ld+json 块后深度遍历，收集所有 itemListElement 数组。
 function parseJsonLd(html) {
   const out = [];
+  const seen = new Set();
   const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let m;
   while ((m = re.exec(html))) {
     let data;
     try { data = JSON.parse(m[1]); } catch (_) { continue; }
-    const candidates = [];
-    if (data && data.mainEntity && Array.isArray(data.mainEntity.itemListElement)) candidates.push(...data.mainEntity.itemListElement);
-    if (data && Array.isArray(data.itemListElement)) candidates.push(...data.itemListElement);
-    for (const entry of candidates) {
+    const found = [];
+    const visit = (o) => {
+      if (!o || typeof o !== 'object') return;
+      if (Array.isArray(o)) { for (const v of o) visit(v); return; }
+      if (Array.isArray(o.itemListElement)) found.push(...o.itemListElement);
+      // 有时 JSON-LD 直接把条目放在顶层数组
+      if (typeof o['@type'] === 'string' && o['@type'] === 'ListItem' && o.item) found.push(o);
+      for (const key of Object.keys(o)) {
+        if (key === 'itemListElement') continue;
+        const v = o[key];
+        if (v && typeof v === 'object') visit(v);
+      }
+    };
+    visit(data);
+    for (const entry of found) {
       const it = entry && entry.item ? entry.item : entry;
       if (!it || !it.url || !it.name) continue;
       const id = (String(it.url).match(/\/watch\/([^/]+)\//) || [])[1];
-      if (!id) continue;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
       out.push({
         vod_id: id,
         vod_name: text(it.name),
