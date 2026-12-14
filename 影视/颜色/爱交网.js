@@ -255,8 +255,7 @@ function markDead(host, reason) {
   }
 }
 
-/** 统一请求：轮换域名；全部失败时仅在域名池内再试一轮（不再拉发布页） */
-/** 统一请求：轮换域名，全部失败才更新发布页后再试一轮 */
+/** 统一请求：轮换域名；全部失败时仅在域名池内再试一轮（固定域名池，不拉发布页） */
 async function requestHtml(path, options = {}) {
   await restoreHostCache();
   const tryRound = async (hosts) => {
