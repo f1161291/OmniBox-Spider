@@ -2,12 +2,12 @@
 // @author W.Q, @wujiwanmei, @lucky_TJQ, tcxp, @shortai, 梦
 // @description 刮削：支持，弹幕：支持，嗅探：支持
 // @dependencies: axios, crypto
-// @version 1.1.1
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/3Q影视.js
 
 /**
  * ============================================================================
- * 多多追剧 (https://duoduozhuiju.com/ 发布页)
+ * 多多追剧（已移除发布页动态发现，固定使用内置域名池（翻墙直连））
  * 刮削：支持
  * 弹幕：支持
  * 嗅探：支持
@@ -31,7 +31,7 @@ const OmniBox = require("omnibox_sdk");
 
 // ========== 全局配置 ==========
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
-const DUODUO_RELEASE_URL = 'https://duoduozhuiju.com';
+// 已移除发布页动态发现，固定使用内置域名池（翻墙直连）。
 const HOST_CANDIDATES = ['https://dduotv01.top', 'https://323433ssdfd.top', 'https://xds2435u23422342342u.top'];
 const HOST_CACHE_KEY = 'duoduo:active_host';
 const HOST_CACHE_TTL = 60 * 60 * 24 * 30;
@@ -109,64 +109,6 @@ async function requestTextAbsolute(url, options = {}) {
     return response.data;
 }
 
-async function fetchReleaseHosts() {
-    const releaseHost = normalizeHost(DUODUO_RELEASE_URL);
-    const found = [];
-    const pushHost = (value) => {
-        const normalized = normalizeHost(value);
-        if (!normalized) return;
-        const host = new URL(normalized).host;
-        if (host === new URL(releaseHost).host) return;
-        if (/duoduozhuiju\.com$|dduotv01\.top$|umm\.dduotv01\.top$/i.test(host)) return;
-        found.push(normalized);
-    };
-
-    let html = "";
-    try {
-        html = await requestTextAbsolute(`${releaseHost}/`, {
-            timeout: HOST_PROBE_TIMEOUT,
-            hostForHeaders: releaseHost
-        });
-    } catch (error) {
-        logInfo('读取发布页域名失败', { release: DUODUO_RELEASE_URL, error: error.message });
-        return [];
-    }
-
-    const scriptSrcs = [...String(html).matchAll(/<script[^>]*src=["']([^"']+)["']/gi)].map((m) => m[1]);
-    const configSrc = scriptSrcs.find((src) => /(?:^|\/)config(?:\.min)?\.js(?:[?#]|$)/i.test(src));
-    if (configSrc) {
-        const configUrl = configSrc.startsWith('http') ? configSrc : `${releaseHost}/${configSrc.replace(/^\/+/, '')}`;
-        try {
-            const configText = await requestTextAbsolute(configUrl, {
-                timeout: HOST_PROBE_TIMEOUT,
-                hostForHeaders: releaseHost
-            });
-            const hostRegex = /(?:host|domain)\s*:\s*['"]([^'"]+)['"]|lines\s*:\s*\[([\s\S]*?)\]/gi;
-            let match;
-            while ((match = hostRegex.exec(configText))) {
-                pushHost(match[1] || "");
-                (String(match[2] || '').match(/host\s*:\s*['"]([^'"]+)['"]/gi) || [])
-                    .forEach((item) => pushHost(item.replace(/^.*host\s*:\s*['"]([^'"]+)['"].*$/i, '$1')));
-            }
-        } catch (error) {
-            logInfo('发布页 config.js 获取失败', { url: configUrl, error: error.message });
-        }
-    }
-
-    const domainRegex = /https?:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?/g;
-    const hrefRegex = /href=["']([^"']+)["']/g;
-    let match;
-    while ((match = domainRegex.exec(html))) pushHost(match[0]);
-    while ((match = hrefRegex.exec(html))) {
-        const href = String(match[1] || '').trim();
-        if (/^https?:\/\//i.test(href)) pushHost(href);
-    }
-
-    const unique = found.filter((item, index, arr) => arr.indexOf(item) === index);
-    logInfo('发布页候选域名', { count: unique.length, hosts: unique.slice(0, 12) });
-    return unique;
-}
-
 async function probeHost(host) {
     try {
         const text = await requestTextAbsolute(`${host}/api.php/web/index/home`, {
@@ -213,9 +155,10 @@ async function ensureActiveHost(preferredHost = "") {
     if (ensureActiveHostPromise) return ensureActiveHostPromise;
     ensureActiveHostPromise = (async () => {
         const preferred = normalizeHost(preferredHost);
-        const cachedHost = await readActiveHostCache();
+        const cachedRaw = await readActiveHostCache();
+        const cachedHost = HOST_CANDIDATES.includes(cachedRaw) ? cachedRaw : "";
         const quickList = [preferred, cachedHost, getCurrentHost(), ...HOST_CANDIDATES]
-            .filter(Boolean)
+            .filter((item) => HOST_CANDIDATES.includes(item))
             .filter((item, index, arr) => arr.indexOf(item) === index);
         for (const host of quickList) {
             if (await probeHost(host)) {
@@ -225,19 +168,7 @@ async function ensureActiveHost(preferredHost = "") {
             }
         }
 
-        const releaseHosts = await fetchReleaseHosts();
-        const ordered = [...releaseHosts, ...HOST_CANDIDATES]
-            .filter(Boolean)
-            .filter((item, index, arr) => arr.indexOf(item) === index);
-        for (const host of ordered) {
-            if (await probeHost(host)) {
-                logInfo('发布页域名可用', { to: host });
-                ACTIVE_HOST = host;
-                await saveActiveHostCache(host);
-                return ACTIVE_HOST;
-            }
-        }
-        throw new Error(`未找到可用域名: ${[...quickList, ...ordered].join(', ')}`);
+        throw new Error(`未找到可用域名: ${quickList.join(', ')}`);
     })();
     try {
         return await ensureActiveHostPromise;
