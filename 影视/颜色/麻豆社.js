@@ -1,7 +1,7 @@
 // @name 🔞麻豆社
-// @version 1.2.3
+// @version 1.2.4
 // @author omnibox-spider
-// @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。
+// @description 麻豆社（madou.club）OmniBox 源：WordPress/Mirages 主题首页·分类·搜索·详情；详情解析 dash.madou.club/share/<id> iframe，实时取 share 页 JWT 后拼 /videos/<id>/index.m3u8，parse=0 直链播放；内置 stdout 消毒。【1.2.4】封面改为脚本侧内联 base64——客户端二次取 madou.club 图床取不到封面，改由脚本取回内联，客户端直接渲染。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/麻豆社.js
 
 // 【环境变量】
@@ -11,6 +11,9 @@
 //  MADOU_TIMEOUT     页面请求超时毫秒，默认 15000
 //  MADOU_CACHE_TTL   列表/详情缓存秒数，默认 300
 //  MADOU_TOKEN_TTL   播放 token 进程内缓存秒数，默认 70（share 页 JWT 约 100 秒有效）
+//  MADOU_COVER_INLINE 设为 0 关闭封面内联（默认开启，base64 内联绕开客户端取图失败）
+//  MADOU_COVER_MAX   单张封面内联上限字节，默认 204800（200KB），超过退回缩略图直链
+//  MADOU_COVER_CONC  封面内联并发，默认 4
 
 // OmniBox 宿主用 stdout 传 JSON 响应；部分版本 omnibox_sdk.log 会把日志写成
 // JSON 字符串写进同一 stdout，Go 侧会报 cannot unmarshal string into struct。
@@ -88,9 +91,19 @@ function tokenRemainSec(token) {
 /** 必须留出的开播安全余量（秒） */
 const TOKEN_SAFETY_SEC = Number(process.env.MADOU_TOKEN_SAFETY || 20) || 20;
 
-function logWarnIfAny(m) { try { process.stderr.write(`[info] ${PREFIX} ${m}\n`); } catch (_) {} }
-function logI(message) { try { process.stderr.write(`[info] ${PREFIX} ${message}\n`); } catch (_) {} }
-function logE(message) { try { process.stderr.write(`[error] ${PREFIX} ${message}\n`); } catch (_) {} }
+/** 日志双写：本地 stderr + 宿主面板（宿主只采集 OmniBox.log）。fire-and-forget 不拖慢 handler。 */
+function _log(level, message) {
+  try { process.stderr.write(`[${level}] ${PREFIX} ${message}\n`); } catch (_) {}
+  try {
+    if (OmniBox && typeof OmniBox.log === "function") {
+      const p = OmniBox.log(level, `${PREFIX} ${message}`);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } catch (_) {}
+}
+function logWarnIfAny(m) { _log("info", m); }
+function logI(message) { _log("info", message); }
+function logE(message) { _log("error", message); }
 
 function normalizeHost(value) {
   let s = String(value || "").trim().replace(/\/+$/, "");
@@ -287,23 +300,105 @@ function upgradeCover(url) {
   return u.replace(/(\/covers\/[^?#]*?)-\d{2,4}x\d{2,4}(\.(?:jpg|jpeg|png|webp))/i, "$1$2");
 }
 
-/**
- * 【2026-12】不做 HTTP 探测：nativeHttpGet 的 timeout 是 socket 空闲超时而非总时长，
- * maxBytes 也只是不缓存（仍读完整个响应体），实测 20 张封面探测实传 589KB、
- * 慢速 origin 下 home() 会拖到 60s。原图本身可正常取到，故只做纯字符串变换。
- */
-async function resolveCoverBest(thumbUrl) {
-  return upgradeCover(thumbUrl);
+/* ---------------- 封面内联（绕开客户端二次取图失败） ---------------- */
+// 客户端/宿主与脚本网络出口不同：脚本侧取 madou.club 图床 200，但客户端二次取图取不到 →
+// 表现为「主页封面获取不到」。这里在脚本侧把图片取回转 base64 data URI 内联进响应，
+// 客户端直接渲染、不再二次请求。定位参考：图图短剧.js v1.0.2 同一方案已验证。
+const COVER_INLINE = String(process.env.MADOU_COVER_INLINE || "") !== "0";
+const COVER_MAX_BYTES = Math.max(32 * 1024, Number(process.env.MADOU_COVER_MAX || 200 * 1024) || 200 * 1024);
+const COVER_CONC = Math.max(1, Math.min(8, Number(process.env.MADOU_COVER_CONC || 4) || 4));
+const coverInlineCache = new Map();
+const coverInlineStat = { inline: 0, fallback: 0, bytes: 0 };
+
+function sniffImageType(buf) {
+  if (!buf || buf.length < 12) return "";
+  if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
+  if (buf.slice(0, 8).toString("hex") === "89504e470d0a1a0a") return "image/png";
+  if (buf.slice(0, 4).toString() === "GIF8") return "image/gif";
+  if (buf.slice(0, 4).toString() === "RIFF" && buf.slice(8, 12).toString() === "WEBP") return "image/webp";
+  return "";
 }
 
-/** 批量把列表封面的缩略图升级为原图（探测失败自动回退），并发 4 */
+/** 取图片二进制（沿用 nativeHttpGet 的 agent/重定向，但保留原始字节不 toString） */
+function fetchCoverBinary(url, redirectLeft = 3) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch (_) { return resolve(null); }
+    const mod = u.protocol === "https:" ? https : http;
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === "https:" ? 443 : 80),
+      path: u.pathname + u.search,
+      method: "GET",
+      headers: buildHeaders({ "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Accept-Encoding": "identity" }),
+      timeout: 12000,
+      rejectUnauthorized: false,
+      agent: u.protocol === "https:" ? HTTPS_AGENT : HTTP_AGENT,
+    }, (res) => {
+      const status = res.statusCode || 0;
+      const loc = res.headers.location;
+      if ([301, 302, 303, 307, 308].includes(status) && loc && redirectLeft > 0) {
+        res.resume();
+        const next = absUrl(loc, u.href);
+        if (next) return fetchCoverBinary(next, redirectLeft - 1).then(resolve);
+      }
+      const chunks = [];
+      let bytes = 0;
+      res.on("data", (c) => { bytes += c.length; if (bytes <= COVER_MAX_BYTES + 1024) chunks.push(c); });
+      res.on("end", () => resolve(status === 200 ? Buffer.concat(chunks) : null));
+    });
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+    req.end();
+  });
+}
+
+/**
+ * 内联单张封面：
+ *  - 列表传入的是缩略图 URL（带 -240x180，30~65KB）→ 内联缩略图，体积可控；
+ *  - detail 传入的是原图 URL（已 upgradeCover，130~280KB）→ 内联原图，超上限退回直链。
+ * 任何失败都退回原图直链，行为不劣于旧版。
+ */
+async function resolveCoverInline(url) {
+  const u = String(url || "").trim();
+  if (!u) return "";
+  if (u.startsWith("data:")) return u;
+  const fallback = upgradeCover(u); // 无 -WxH 时 upgradeCover 原样返回
+  if (!COVER_INLINE) return fallback;
+  if (coverInlineCache.has(u)) return coverInlineCache.get(u);
+  let out = fallback;
+  try {
+    const buf = await fetchCoverBinary(u);
+    const mime = buf && sniffImageType(buf);
+    if (mime && buf.length <= COVER_MAX_BYTES) {
+      out = `data:${mime};base64,${buf.toString("base64")}`;
+      coverInlineStat.inline++;
+      coverInlineStat.bytes += buf.length;
+    } else if (mime) {
+      coverInlineStat.fallback++;
+    }
+  } catch (_) {}
+  if (coverInlineCache.size > 200) coverInlineCache.clear();
+  coverInlineCache.set(u, out);
+  return out;
+}
+
+/** 收尾汇总一行内联统计（避免逐张刷屏） */
+function coverStatLine() {
+  if (!COVER_INLINE || (!coverInlineStat.inline && !coverInlineStat.fallback)) return "";
+  return ` 封面内联${coverInlineStat.inline}张(${(coverInlineStat.bytes / 1024 / 1024).toFixed(1)}MB)/退回${coverInlineStat.fallback}`;
+}
+function coverStatReset() { coverInlineStat.inline = 0; coverInlineStat.fallback = 0; coverInlineStat.bytes = 0; }
+
+/** 批量内联列表封面，并发 COVER_CONC */
 async function upgradeCoverList(list) {
   if (!Array.isArray(list)) return list;
   let idx = 0;
-  const workers = Array.from({ length: Math.min(4, list.length) }, async () => {
+  const workers = Array.from({ length: Math.min(COVER_CONC, list.length) }, async () => {
     while (idx < list.length) {
       const i = idx++;
-      if (list[i] && list[i].vod_pic) list[i].vod_pic = await resolveCoverBest(list[i].vod_pic);
+      if (list[i] && list[i].vod_pic) list[i].vod_pic = await resolveCoverInline(list[i].vod_pic);
     }
   });
   await Promise.all(workers);
@@ -539,12 +634,13 @@ async function resolvePlayUrl(shareUrl, opts) {
 async function home(params, context) {
   try {
     logI(`[home] from=${context?.from || "web"} 入口`);
+    coverStatReset();
     const html = await getHtml(SITE + "/", CACHE_TTL);
     const list = await upgradeCoverList(parseCards(html, 24));
     // 官网同款二级菜单（硬编码，避免 451/跳转导致动态解析失败）
     const classList = [...TOP_CATEGORIES];
     const filters = buildClassFilters();
-    logI(`[home] list=${list.length} classes=${classList.length} filters=${Object.keys(filters).length}`);
+    logI(`[home] list=${list.length} classes=${classList.length} filters=${Object.keys(filters).length}${coverStatLine()}`);
     return { class: classList, list, filters };
   } catch (err) {
     logE(`[home] 失败: ${err.message || err}`);
@@ -565,10 +661,11 @@ async function category(params, context) {
   try {
     const url = buildCategoryPageUrl(typeId, page);
     logI(`[category] typeId=${typeId} page=${page} url=${url}`);
+    coverStatReset();
     const html = await getHtml(url, CACHE_TTL);
     const list = await upgradeCoverList(parseCards(html, 100));
     const pagecount = parsePageCount(html, page);
-    logI(`[category] list=${list.length} pagecount=${pagecount}`);
+    logI(`[category] list=${list.length} pagecount=${pagecount}${coverStatLine()}`);
     return { page, pagecount, total: list.length ? (page - 1) * 20 + list.length : 0, limit: 20, list };
   } catch (err) {
     logE(`[category] 失败 typeId=${typeId}: ${err.message || err}`);
@@ -598,10 +695,12 @@ async function detail(params, context) {
     // 【重要】详情页正文 0 张 img，coverPic 正则实际取到的是"相关推荐"区第一张图
     // → 每篇文章封面都会显示成同一张错图。所以 coverPic 必须放最后兜底。
     // 优先级：og:image > TBUI.shareimage(本片真实封面) > dash poster(每片唯一) > 页面首张 covers(兜底)
-    const pic = (ogPic ? upgradeCover(absUrl(ogPic)) : "")
+    const picRaw = (ogPic ? upgradeCover(absUrl(ogPic)) : "")
       || (shareImg ? upgradeCover(absUrl(shareImg)) : "")
       || (poster || "")
       || (coverPic ? upgradeCover(absUrl(coverPic)) : "");
+    // 详情封面同样在脚本侧内联，避免客户端二次取 madou.club 图床失败（主页同款问题）。
+    const pic = await resolveCoverInline(picRaw);
     const catM = html.match(/<span[^>]*class=["'][^"']*item-3[^"']*["'][^>]*>[\s\S]*?<a[^>]*>([^<]+)<\/a>/i);
     const tags = [...html.matchAll(/<a[^>]+href=["'][^"']*\/tag\/[^"']+["'][^>]*>([^<]+)<\/a>/gi)].map((m) => cleanText(m[1])).filter(Boolean);
     const descM = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i);
@@ -644,10 +743,11 @@ async function search(params, context) {
     let url = base.href;
     if (page > 1) url = new URL(`/page/${page}?s=${encodeURIComponent(keyword)}`, SITE).href;
     logI(`[search] keyword=${keyword} page=${page} url=${url}`);
+    coverStatReset();
     const html = await getHtml(url, CACHE_TTL);
     const list = await upgradeCoverList(parseCards(html, 100));
     const pagecount = parsePageCount(html, page);
-    logI(`[search] keyword=${keyword} list=${list.length} pagecount=${pagecount}`);
+    logI(`[search] keyword=${keyword} list=${list.length} pagecount=${pagecount}${coverStatLine()}`);
     return { page, pagecount, total: list.length ? (page - 1) * 20 + list.length : 0, limit: 20, list };
   } catch (err) {
     logE(`[search] 失败 keyword=${keyword}: ${err.message || err}`);
