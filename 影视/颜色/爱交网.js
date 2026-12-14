@@ -1,7 +1,7 @@
 // @name 爱交网
 // @author 宝宝巴士
 // @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn/hfdqcn.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP/GIF)；列表封面按slug取详情页高清poster(1672x941,非卡片320x180缩略图)
-// @version 1.2.1
+// @version 1.2.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/爱交网.js
 // @dependencies axios,cheerio,crypto
 /**
@@ -399,12 +399,19 @@ const CATEGORY_GROUPS = [
     ['小说短剧','xsdj'],['武侠短剧','wxdj'],['都市短剧','dsdj'],['漫改短剧','mgdj'],['单体短剧','dtdj'],
   ]},
 ];
-// 【2026-12】去掉「全部最新」：该分类对应 /category/all/ 无数据。
-// 首页分类栏直接从「热门」开始（热门 = group:remen，第一个分组）。
-const TOP_CLASSES = CATEGORY_GROUPS.map((g) => ({ type_id: g.id, type_name: g.name }));
+// 【2026-12】分类栏只保留 6 个题材分组：
+//   · 已去掉「全部最新」（/category/all/ 无数据）
+//   · 也去掉「热门」——首页展示的就是热门内容，分类栏再放一个「热门」属于重复入口。
+//     注意 group:remen 仍保留在 CATEGORY_GROUPS 内（首页数据源 + all 兜底都用它），
+//     只是不再出现在分类栏里。
+const HIDDEN_CLASS_IDS = new Set(['group:remen']);
+const TOP_CLASSES = CATEGORY_GROUPS
+  .filter((g) => !HIDDEN_CLASS_IDS.has(g.id))
+  .map((g) => ({ type_id: g.id, type_name: g.name }));
 function buildClassFilters() {
   const filters = {};
   for (const g of CATEGORY_GROUPS) {
+    if (HIDDEN_CLASS_IDS && HIDDEN_CLASS_IDS.has(g.id)) continue; // 与分类栏保持一致
     filters[g.id] = [{
       key: 'sub', name: '子分类', init: '',
       value: [{ name: '全部', value: '' }, ...g.subs.map(([name, slug]) => ({ name, value: slug }))],
