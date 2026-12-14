@@ -1,7 +1,7 @@
 // @name 麻豆TV
 // @author omnibox-spider
-// @description 麻豆TV（maduotv.cc，maduotv.com 已失效）OmniBox 采集源：自研 tp4 模板（纯 SSR HTML，无列表 API）。分类 /category/cate{id}/{page}/（20 条/页，pagecount 由分页控件最大页码推出）、搜索 /search/{kw}/{page}/、详情 /video/{id}/ 内嵌 window.__ARCHIVE_PLAYER__（rawPath + cdnLine 拼 m3u8，AES-128 key 同源 /keyhome/video.key，m3u8 直链 parse=0）、cdn_lines 多线路探测兜底；封面图床 53terg.oshaeo.com 直出
-// @version 1.0.0
+// @description 麻豆TV（maduotv.cc，maduotv.com 已失效）OmniBox 采集源（v1.0.1 多通道：直连 UA 池+host 变体 / 出网代理 / 自建反代，专治 CF 466 拦截）：自研 tp4 模板（纯 SSR HTML，无列表 API）。分类 /category/cate{id}/{page}/（20 条/页，pagecount 由分页控件最大页码推出）、搜索 /search/{kw}/{page}/、详情 /video/{id}/ 内嵌 window.__ARCHIVE_PLAYER__（rawPath + cdnLine 拼 m3u8，AES-128 key 同源 /keyhome/video.key，m3u8 直链 parse=0）、cdn_lines 多线路探测兜底；封面图床 53terg.oshaeo.com 直出
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/麻豆TV.js
 // @dependencies axios
 
@@ -52,11 +52,28 @@
  *     .tp4-topic-name 系列（对应 /category/cateX/）；JSON-LD datePublished 日期。
  *     详情页没有时长字段，单视频无分集（一集=正片）。
  *
+ * 【v1.0.1 新增：CDN 拦截兜底】
+ *  站点在 Cloudflare 后面，按出口 IP 做风控：被判定为「机房 IP / 高风险地区」时，
+ *  页面会返回 **HTTP 466**（也有 403/429/503），此时不是站点挂了，是这一跳被拦了。
+ *  v1.0.1 把 fetchHtml 改成「多通道 + 多 UA + 多 host 变体」：
+ *    ① 直连：UA 池轮换（Win/Mac/Android/Safari/Edge）+ 完整浏览器头（sec-ch-ua / sec-fetch-*），
+ *       并对 https / http / www / 裸域 四种 host 变体各试一遍，成功的那条记进 HOST_ACTIVE，
+ *       后续请求直接复用（避免每条链接都重新撞墙）。
+ *    ② 出网代理：MADUOTV_PROXY=http://user:pass@host:port（也吃 https://，
+ *       socks5:// 需要宿主装了 socks-proxy-agent，否则自动跳过）。
+ *    ③ 自建反代：MADUOTV_PROXY_BASE=https://my-reverse-proxy/?url=  末尾直接拼 encodeURIComponent(目标)
+ *       （公共 CORS 代理实测 allorigins 500 / codetabs 521 / corsproxy 403，别指望，自己搭一个）。
+ *    三条通道都失败才抛错，报错里带每个通道的状态码，方便判断到底是限流还是真挂了。
+ *
  * 环境变量：
- *  MADUOTV_HOST     站点基址，默认 https://maduotv.cc
- *  MADUOTV_UA       自定义 UA
- *  MADUOTV_TIMEOUT  单请求超时毫秒，默认 15000
- *  MADUOTV_RETRY    失败重试次数，默认 2
+ *  MADUOTV_HOST        站点基址，默认 https://maduotv.cc
+ *  MADUOTV_UA          自定义 UA（设了就不轮换）
+ *  MADUOTV_HREFS       额外 host 变体，逗号分隔；默认自动生成 www./http/裸域
+ *  MADUOTV_TIMEOUT     单请求超时毫秒，默认 15000
+ *  MADUOTV_RETRY       每条通道内的重试次数，默认 2
+ *  MADUOTV_MIN_GAP     两次请求最小间隔毫秒，默认 250（降低触发风控概率）
+ *  MADUOTV_PROXY       出网代理，例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080
+ *  MADUOTV_PROXY_BASE  反代模板，例 https://proxy.example.com/?url=
  */
 const axios = require('axios');
 const OmniBox = require('omnibox_sdk');
@@ -68,6 +85,20 @@ const UA = String(process.env.MADUOTV_UA || 'Mozilla/5.0 (Windows NT 10.0; Win64
 const TIMEOUT = Math.max(5000, Number(process.env.MADUOTV_TIMEOUT || 15000) || 15000);
 const RETRY = Math.max(1, Number(process.env.MADUOTV_RETRY || 2) || 2);
 const PAGE_SIZE = 20; // 站点每页固定 20 条
+const MIN_GAP = Math.max(0, Number(process.env.MADUOTV_MIN_GAP || 250) || 0);
+const PROXY = String(process.env.MADUOTV_PROXY || '').trim();
+const PROXY_BASE = String(process.env.MADUOTV_PROXY_BASE || '').trim();
+const UA_POOL = String(process.env.MADUOTV_UA || '').trim() ? [String(process.env.MADUOTV_UA).trim()] : [
+  UA,
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+];
+// 被 CDN/WAF 拦下来的典型状态码：换通道而不是重试
+const BLOCK_CODES = new Set([403, 405, 406, 429, 466, 503, 520, 521, 522, 523, 524]);
+// 直连成功后把能用的 host 变体记住，后续都用它
+let HOST_ACTIVE = HOST;
 
 module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
@@ -108,25 +139,202 @@ const HEADERS = {
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'zh-CN,zh;q=0.9',
 };
+
+/* ---- 通道相关小工具 ---- */
+// 浏览器指纹头：CF 的 bot score 很看这套，缺了容易被当脚本
+function browserHeaders(ua) {
+  const isMobile = /Mobile|Android|iPhone/i.test(ua);
+  const brand = /Edg\//.test(ua) ? '"Microsoft Edge";v="131"' : (/Chrome\/(\d+)/.test(ua) ? `"Google Chrome";v="${(ua.match(/Chrome\/(\d+)/) || [])[1] || 131}"` : '"Not_A Brand";v="99"');
+  return {
+    'User-Agent': ua,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Upgrade-Insecure-Requests': '1',
+    'sec-ch-ua': `${brand}, "Chromium";v="131", "Not_A Brand";v="99"`,
+    'sec-ch-ua-mobile': isMobile ? '?1' : '?0',
+    'sec-ch-ua-platform': isMobile ? '"Android"' : '"Windows"',
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-user': '?1',
+    'Cache-Control': 'no-cache',
+    'Pragma': 'no-cache',
+  };
+}
+
+// host 变体：https(裸) / https(www) / http(裸) / http(www)，外加用户自定义
+function hostVariants() {
+  const out = [];
+  const push = (u) => { const v = String(u || '').replace(/\/+$/, ''); if (v && !out.includes(v)) out.push(v); };
+  push(HOST_ACTIVE);
+  push(HOST);
+  const custom = String(process.env.MADUOTV_HREFS || '').split(',');
+  custom.forEach((x) => push(x.trim()));
+  let u = null;
+  try { u = new URL(HOST); } catch (_) {}
+  if (u) {
+    const bare = u.hostname.replace(/^www\./i, '');
+    push(`${u.protocol}//www.${bare}`);
+    push(`http://${bare}`);
+    push(`http://www.${bare}`);
+    push(`${u.protocol}//${bare}`);
+  }
+  return out;
+}
+
+// axios 代理配置（http/https 走内置 proxy 字段；socks 需要额外 agent）
+let SOCKS_AGENT = null;
+let SOCKS_TRIED = false;
+function proxyConfig(protocol) {
+  if (!PROXY) return null;
+  let u = null;
+  try { u = new URL(PROXY); } catch (_) {
+    log('warn', `MADUOTV_PROXY 格式不对: ${PROXY}`);
+    return null;
+  }
+  if (/^socks/i.test(u.protocol)) {
+    if (!SOCKS_TRIED) {
+      SOCKS_TRIED = true;
+      try {
+        // 优先 socks-proxy-agent，退到 socks5-https-client 之类的常见实现
+        const mod = require('socks-proxy-agent');
+        const Agent = mod.SocksProxyAgent || mod.default || mod;
+        SOCKS_AGENT = new Agent(PROXY);
+        log('info', 'socks 代理已启用（socks-proxy-agent）');
+      } catch (_) {
+        log('warn', 'socks5 代理需要宿主安装 socks-proxy-agent，已跳过该通道');
+      }
+    }
+    if (!SOCKS_AGENT) return null;
+    return { agent: SOCKS_AGENT };
+  }
+  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+  const auth = u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : undefined;
+  return {
+    proxy: { host: u.hostname, port, protocol: u.protocol.replace(':', ''), ...(auth ? { auth } : {}) },
+  };
+}
+
+let lastReqAt = 0;
+async function throttle() {
+  if (!MIN_GAP) return;
+  const gap = Date.now() - lastReqAt;
+  if (gap < MIN_GAP) await sleep(MIN_GAP - gap);
+  lastReqAt = Date.now();
+}
+
+/**
+ * 单次 GET（带通道参数）
+ * @param {string} url
+ * @param {object} opt { headers, timeout, responseType, proxyExtra }
+ */
+async function getOnce(url, opt) {
+  const o = opt || {};
+  await throttle();
+  const cfg = Object.assign({
+    timeout: o.timeout || TIMEOUT,
+    headers: o.headers || { ...HEADERS, Referer: `${HOST_ACTIVE}/` },
+    validateStatus: () => true,
+    responseType: o.responseType || 'text',
+    maxRedirects: 5,
+  }, o.proxyExtra || {});
+  return axios.get(url, cfg);
+}
 async function fetchHtml(pathname, opt) {
   const o = opt || {};
-  const url = /^https?:\/\//i.test(pathname) ? pathname : `${HOST}${pathname}`;
-  let lastErr = null;
-  for (let i = 1; i <= RETRY; i++) {
-    try {
-      const res = await axios.get(url, {
-        timeout: TIMEOUT,
-        headers: { ...HEADERS, Referer: `${HOST}/` },
-        validateStatus: () => true,
-        responseType: o.responseType || 'text',
-        maxRedirects: 5,
-      });
-      if (res.status === 200 && res.data) return res;
-      lastErr = new Error(`HTTP ${res.status}`);
-    } catch (e) { lastErr = e; }
-    if (i < RETRY) await sleep(800 * i);
+  const isAbs = /^https?:\/\//i.test(pathname);
+  const pathOnly = isAbs ? '' : (String(pathname).startsWith('/') ? String(pathname) : `/${pathname}`);
+  const url = isAbs ? String(pathname) : `${HOST_ACTIVE}${pathOnly}`;
+  const responseType = o.responseType || 'text';
+  const trail = [];   // 每个通道的结果，失败时打进报错
+  const accept = [];
+
+  // ① 直连：host 变体 × UA 池（每个 host 试 RETRY 次，遇到拦截码立刻换下一个）
+  const hosts = isAbs ? [''] : hostVariants();
+  const uas = UA_POOL;
+  for (const base of hosts) {
+    const target = base ? `${base}${pathOnly}` : url;
+    for (let ui = 0; ui < uas.length; ui++) {
+      const ua = uas[ui];
+      if (!accept.includes('direct')) accept.push('direct');
+      let blocked = false;
+      for (let i = 1; i <= RETRY; i++) {
+        try {
+          const res = await getOnce(target, {
+            headers: { ...browserHeaders(ua), Referer: base ? `${base}/` : `${HOST_ACTIVE}/` },
+            responseType,
+            timeout: TIMEOUT,
+          });
+          if (res.status === 200 && res.data) {
+            if (base && base !== HOST_ACTIVE) {
+              log('info', `直连切换 host → ${base}`);
+              HOST_ACTIVE = base;
+            }
+            return res;
+          }
+          trail.push(`direct(${ua.includes('Edg') ? 'edge' : ua.includes('Android') ? 'android' : ua.includes('Safari') && !ua.includes('Chrome') ? 'safari' : 'chrome'})=${res.status}`);
+          if (BLOCK_CODES.has(res.status)) { blocked = true; break; }
+        } catch (e) {
+          trail.push(`direct=${e.code || e.message}`);
+        }
+        if (i < RETRY) await sleep(600 * i);
+      }
+      if (blocked) break; // 这条 host 被风控，换下一条
+    }
   }
-  throw new Error(`${lastErr ? lastErr.message : '抓取失败'} @ ${url}`);
+
+  // ② 出网代理（http/https/socks5）
+  const px = proxyConfig();
+  if (px) {
+    accept.push('proxy');
+    for (let i = 1; i <= RETRY; i++) {
+      try {
+        const res = await getOnce(url, {
+          headers: { ...browserHeaders(uas[i % uas.length]), Referer: `${HOST_ACTIVE}/` },
+          responseType,
+          proxyExtra: px,
+        });
+        if (res.status === 200 && res.data) {
+          log('info', `代理通道成功 ${url.replace(/\?.*$/, '')}`);
+          return res;
+        }
+        trail.push(`proxy=${res.status}`);
+        log('warn', `代理通道返回 ${res.status}`);
+        if (BLOCK_CODES.has(res.status)) break;
+      } catch (e) {
+        trail.push(`proxy=${e.code || e.message}`);
+      }
+      if (i < RETRY) await sleep(600 * i);
+    }
+  }
+
+  // ③ 自建反代模板
+  if (PROXY_BASE) {
+    accept.push('relay');
+    const relay = `${PROXY_BASE}${encodeURIComponent(url)}`;
+    try {
+      const res = await getOnce(relay, {
+        headers: { ...browserHeaders(uas[0]), Referer: `${HOST_ACTIVE}/` },
+        responseType,
+      });
+      if (res.status === 200 && res.data) {
+        log('info', `反代通道成功 ${url.replace(/\?.*$/, '')}`);
+        return res;
+      }
+      trail.push(`relay=${res.status}`);
+      log('warn', `反代通道返回 ${res.status}`);
+    } catch (e) {
+      trail.push(`relay=${e.code || e.message}`);
+      log('warn', `反代通道异常 ${e.code || e.message}`);
+    }
+  }
+
+  const summary = trail.slice(0, 8).join(', ');
+  const hint = /=(466|403|429|503|520|521|522|523|524)/.test(trail.join(','))
+    ? '；出口 IP 被 CDN 风控拦截，配置 MADUOTV_PROXY 或 MADUOTV_PROXY_BASE 换出口'
+    : '';
+  throw new Error(`抓取失败[${accept.join('+') || 'direct'}] ${summary}${hint} @ ${url}`);
 }
 
 /* ---------------- 属性抽取 ---------------- */
