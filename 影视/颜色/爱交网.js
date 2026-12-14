@@ -1,7 +1,7 @@
 // @name 爱交网
 // @author 宝宝巴士
-// @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP)
-// @version 1.1.1
+// @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn/hfdqcn.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP/GIF)
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/爱交网.js
 // @dependencies axios,cheerio,crypto
 /**
@@ -126,8 +126,10 @@ function absUrl(url) {
 }
 
 /* ---------------- 封面处理 ----------------
- * pic.qnlycc.cn 返回 AES-128-CBC 密文（binary/octet-stream），需解密内联；
- * new2.qnlycc.cn 等明文图床直接返回 URL。
+ * pic.qnlycc.cn / pic.hfdqcn.cn 返回 AES-128-CBC 密文（binary/octet-stream），需解密内联；
+ * new2.qnlycc.cn / new2.hfdqcn.cn 的 .webp 变体同样是密文（解密后多为 GIF/PNG）。
+ * 图床域名会换，isEncryptedCover 同时识别已知域名与 /upload.../ 路径；
+ * resolveCover 取回字节后先判明文魔数，明文图仍直连，不会误伤。
  */
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
@@ -141,12 +143,17 @@ function decryptAesImage(buf) {
     if (out.slice(0, 8).toString('hex') === '89504e470d0a1a0a') return `data:image/png;base64,${out.toString('base64')}`;
     // WebP：RIFF....WEBP
     if (out.slice(0, 4).toString() === 'RIFF' && out.slice(8, 12).toString() === 'WEBP') return `data:image/webp;base64,${out.toString('base64')}`;
+    // GIF：new2 的 .webp 变体解密后实测是 GIF89a（GIF8），旧版漏判 → 封面空
+    if (out.slice(0, 4).toString() === 'GIF8') return `data:image/gif;base64,${out.toString('base64')}`;
   } catch (_) {}
   return '';
 }
 function isEncryptedCover(url) {
-  // new2.qnlycc.cn 的 .webp 与 pic.qnlycc.cn 的 .jpeg 都是 AES 密文
-  return /qnlycc\.cn/i.test(String(url || ''));
+  // 图床域名频繁更换：qnlycc.cn（旧）→ hfdqcn.cn（2026-12-14 实测）。
+  // 两个域的 .webp/.jpeg 都是 AES-128-CBC 密文（binary/octet-stream）。
+  // 除已知域名外，凡 /upload.../ 路径的图也按密文处理，域名再变也能自适应；
+  // resolveCover 取回字节后会先判明文魔数，明文图仍直连，不会误伤。
+  return /(qnlycc|hfdqcn)\.cn/i.test(String(url || '')) || /\/(?:upload-images|upload)\//i.test(String(url || ''));
 }
 async function resolveCover(url) {
   const u = absUrl(url);
