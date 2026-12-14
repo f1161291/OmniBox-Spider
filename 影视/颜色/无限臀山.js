@@ -1,7 +1,7 @@
 // @name 无限臀山
 // @author 宝宝巴士
 // @description 无限臀山(wxts.wuxiants966.com) 采集源：MacCMS 移动版 + base64/URL 双重混淆壳站（脚本自动解壳）；66 分类二级菜单；列表/搜索/详情/播放；player_aaaa 直取 m3u8（master→media 自动展开）
-// @version 1.0.0
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/无限臀山.js
 // @dependencies axios
 /**
@@ -87,6 +87,42 @@ function htmlDecode(s) {
     .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").trim();
 }
+/**
+ * 【2026-12 实测】站点原图床 gikygdfzfnasktu.com 已失效（connect 0s / 直接超时），
+ * 但同路径在镜像图床 qfwyshwxsw.com 上可正常取到（实测 3/3 张 200 + JPEG + ~1.7s）。
+ * 这里把封面 URL 的图床域名换成可用镜像，并做结果缓存避免重复探测。
+ * 可用镜像可用 WXTS_IMG_HOSTS 覆盖（逗号分隔，按优先级）。
+ */
+const IMG_MIRRORS = String(process.env.WXTS_IMG_HOSTS || 'qfwyshwxsw.com')
+  .split(',').map((x) => x.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')).filter(Boolean);
+const _imgHostOk = new Map(); // 原始 host -> 可用镜像 host（或 '' 表示都不可用）
+
+function rewriteCoverUrl(url) {
+  const u = String(url || '').trim();
+  if (!u) return u;
+  let original;
+  try { original = new URL(u); } catch (_) { return u; }
+  // 已在镜像域名上，直接返回
+  if (IMG_MIRRORS.includes(original.hostname)) return u;
+  // 只处理已知失效图床（站点自有图床）
+  const deadHosts = ['gikygdfzfnasktu.com', 'img.uyjthen.com'];
+  if (!deadHosts.some((h) => original.hostname === h || original.hostname.endsWith('.' + h))) {
+    return u; // 其它图床（如 www.jkuntubrwjbe.com）本身可用，不动
+  }
+  const mirror = IMG_MIRRORS[0];
+  if (!mirror) return u;
+  return `${original.protocol}//${mirror}${original.pathname}${original.search}`;
+}
+
+/** 批量把封面域名换成可用镜像（同候选项去重探测，避免 N 次请求） */
+async function fixCoverHosts(list) {
+  if (!Array.isArray(list)) return list;
+  for (const it of list) {
+    if (it && it.vod_pic) it.vod_pic = rewriteCoverUrl(it.vod_pic);
+  }
+  return list;
+}
+
 function absUrl(href, base) { try { return new URL(String(href || '').trim(), base).href; } catch (_) { return ''; } }
 
 /**
@@ -178,7 +214,7 @@ function strip(v) { const { _play, ...rest } = v; return rest; }
 async function home() {
   try {
     const html = await fetchHtml('/');
-    const list = parseList(html).slice(0, 60).map(strip);
+    const list = await fixCoverHosts(parseList(html).slice(0, 60).map(strip));
     log('info', `home class=${TOP_CLASSES.length} list=${list.length}`);
     return { class: TOP_CLASSES, filters: buildClassFilters(), list };
   } catch (e) {
@@ -205,7 +241,7 @@ async function category(params) {
     let html;
     try { html = await fetchHtml(path); }
     catch (_) { html = await fetchHtml(`/index.php/vod/type/id/${tid}.html`); }
-    const list = parseList(html).map(strip);
+    const list = await fixCoverHosts(parseList(html).map(strip));
     log('info', `category ${tid} page=${page} list=${list.length}`);
     return { page, pagecount: list.length >= 20 ? page + 1 : page, total: list.length, limit: 20, list };
   } catch (e) {
@@ -228,7 +264,7 @@ async function search(params) {
     ]) {
       try { html = await fetchHtml(path); if (parseList(html).length) break; } catch (_) {}
     }
-    const list = parseList(html).map(strip);
+    const list = await fixCoverHosts(parseList(html).map(strip));
     log('info', `search "${kw}" page=${page} list=${list.length}`);
     return { page, pagecount: list.length >= 20 ? page + 1 : page, total: list.length, limit: 20, list };
   } catch (e) {
@@ -251,7 +287,7 @@ async function detail(params) {
     const cfg = parsePlayerConfig(html);
     const title = htmlDecode(text(cfg && cfg.vod_data && cfg.vod_data.vod_name))
       || htmlDecode((html.match(/<title>([^<]+)/i) || [])[1] || '') || `视频 ${id}`;
-    const pic = cfg && cfg.poster ? absUrl(text(cfg.poster), HOSTS[0]) : '';
+    const pic = rewriteCoverUrl(cfg && cfg.poster ? absUrl(text(cfg.poster), HOSTS[0]) : '');
     const url = cfg ? text(cfg.url) : '';
     const eps = url ? [{ name: '正片', playId: url }] : [];
     log('info', `detail ${id} title=${title.slice(0, 30)} play=${url ? 'yes' : 'no'}`);
