@@ -1,7 +1,7 @@
 // @name 爱交网
 // @author 宝宝巴士
-// @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn/hfdqcn.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP/GIF)
-// @version 1.1.2
+// @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn/hfdqcn.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP/GIF)；列表封面按slug取详情页高清poster(1672x941,非卡片320x180缩略图)
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/爱交网.js
 // @dependencies axios,cheerio,crypto
 /**
@@ -134,7 +134,13 @@ function absUrl(url) {
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
 const COVER_INLINE = process.env.AJ_COVER_INLINE !== '0';
+// 列表封面高清化：首页/分类/搜索的卡片图只有 320×180，详情页 data-poster_url 才是高清（实测 1672×941）。
+// 两者文件名不同、首页 HTML 未内嵌高清 URL，只能按 slug 请求详情页取高清 poster 再内联。
+// AJ_HD_LIST_COVER=0 可关闭（退回卡片缩略图，省流量）。
+const HD_LIST_COVER = process.env.AJ_HD_LIST_COVER !== '0';
+const HD_COVER_CONC = Math.max(2, Math.min(10, Number(process.env.AJ_HD_COVER_CONC || 8) || 8));
 const coverCache = new Map();
+const posterCache = new Map(); // slug -> 详情页高清 poster URL（'' 表示无/失败）
 function decryptAesImage(buf) {
   try {
     const d = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
@@ -160,33 +166,56 @@ async function resolveCover(url) {
   if (!u || !COVER_INLINE || !/^https?:/i.test(u)) return u;
   if (!isEncryptedCover(u)) return u; // 明文图床直连
   if (coverCache.has(u)) return coverCache.get(u);
-  try {
-    const client = makeHttp(8000);
-    const res = await client.get(u, {
-      headers: { 'User-Agent': UA, Referer: `${HOST}/` },
-      responseType: 'arraybuffer',
-    });
-    if (res.status === 200 && res.data) {
-      const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
-      // 已是可直接显示的图片则直连
-      const plain = (buf[0] === 0xff && buf[1] === 0xd8)
-        || (buf.slice(0, 8).toString('hex') === '89504e470d0a1a0a')
-        || (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP');
-      if (plain) { coverCache.set(u, u); return u; }
-      const inline = decryptAesImage(buf);
-      if (inline) { coverCache.set(u, inline); return inline; }
-    }
-  } catch (_) {}
+  const client = makeHttp(10000);
+  for (let attempt = 0; attempt < 2; attempt++) { // 图床偶发抖动，重试一次提升内联率
+    try {
+      const res = await client.get(u, {
+        headers: { 'User-Agent': UA, Referer: `${HOST}/` },
+        responseType: 'arraybuffer',
+      });
+      if (res.status === 200 && res.data) {
+        const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
+        // 已是可直接显示的图片则直连
+        const plain = (buf[0] === 0xff && buf[1] === 0xd8)
+          || (buf.slice(0, 8).toString('hex') === '89504e470d0a1a0a')
+          || (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP');
+        if (plain) { coverCache.set(u, u); return u; }
+        const inline = decryptAesImage(buf);
+        if (inline) { coverCache.set(u, inline); return inline; }
+      }
+    } catch (_) {}
+  }
   coverCache.set(u, u);
   return u;
+}
+/** 取详情页高清 poster（slug -> data-poster_url），失败退回卡片缩略图 */
+async function fetchHdPoster(slug) {
+  if (!slug || !HD_LIST_COVER) return '';
+  if (posterCache.has(slug)) return posterCache.get(slug);
+  try {
+    const html = await fetchText(`${HOST}/watch/${slug}/`, { timeout: Math.min(REQ_TIMEOUT, 10000) });
+    const m = html && html.match(/data-poster_url="([^"]+)"/);
+    const u = m ? absUrl(m[1]) : '';
+    posterCache.set(slug, u);
+    if (u) log('info', `列表封面高清化 ${slug}: ${u.slice(0, 90)}`);
+    return u;
+  } catch (_) {
+    posterCache.set(slug, '');
+    return '';
+  }
 }
 async function fillCovers(list) {
   if (!COVER_INLINE || !Array.isArray(list)) return list;
   let idx = 0;
-  const workers = Array.from({ length: Math.min(4, list.length) }, async () => {
+  const workers = Array.from({ length: Math.min(HD_LIST_COVER ? HD_COVER_CONC : 4, list.length) }, async () => {
     while (idx < list.length) {
       const i = idx++;
-      list[i].vod_pic = await resolveCover(list[i].vod_pic);
+      const item = list[i];
+      if (HD_LIST_COVER && item.vod_id) {
+        const hd = await fetchHdPoster(item.vod_id);
+        if (hd) item.vod_pic = hd; // 详情页高清 poster 覆盖卡片缩略图
+      }
+      item.vod_pic = await resolveCover(item.vod_pic);
     }
   });
   await Promise.all(workers);
