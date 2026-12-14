@@ -1,20 +1,19 @@
 // @name 追光影视
 // @author OmniBox
-// @description 追光影视（支持发布页自动获取低延迟域名、CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
+// @description 追光影视（已移除发布页动态发现，固定访问主站（翻墙直连）；CF FlareSolverr 页面级缓存绕过、TMDB 刮削、弹幕与嗅探）
 // @dependencies: axios, cheerio, crypto
-// @version 1.0.6
+// @version 1.0.7
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/追光影视.js
 
 /**
  * ============================================================================
  * 追光影视 (https://top1.zgtv.online/)
- * 官方发布页: https://www.4kmovie.site/
  *
  * 环境变量:
  * - ZGTV_HOST: 指定默认站点域名（默认 https://top1.zgtv.online）
- * - ZGTV_PUBLISH_URL: 指定发布页地址（默认 https://www.4kmovie.site/）
  * - ZGTV_FLARESOLVERR_URL / FLARESOLVERR_URL: FlareSolverr 服务地址（可选，用于绕过搜索等 CF 盾）
  * - ZGTV_CF_PAGE_CACHE_TTL: CF 页面缓存 TTL（秒，默认 3600）
+ * 已移除发布页动态发现，固定访问主站（翻墙直连）
  * ============================================================================
  */
 
@@ -50,7 +49,6 @@ try {
 // ========== 全局配置 ==========
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const DEFAULT_HOST = (process.env.ZGTV_HOST || "https://top1.zgtv.online").replace(/\/+$/, "");
-const PUBLISH_URL = (process.env.ZGTV_PUBLISH_URL || "https://www.4kmovie.site/").trim();
 const FLARESOLVERR_URL = (process.env.ZGTV_FLARESOLVERR_URL || process.env.FLARESOLVERR_URL || "").replace(/\/+$/, "");
 const CF_PAGE_CACHE_TTL = parseInt(process.env.ZGTV_CF_PAGE_CACHE_TTL || "3600", 10);
 const CF_PAGE_CACHE_PREFIX = "zgtv:cf_page:";
@@ -205,34 +203,7 @@ async function fetchWithFlareSolverr(targetUrl) {
     }
 }
 
-// ========== 发布页动态获取与延迟测速 ==========
-async function fetchPublishLines() {
-    try {
-        logInfo("host", `主域名不可用，从发布页获取线路: ${PUBLISH_URL}`);
-        const res = await axios.get(PUBLISH_URL, {
-            timeout: 10000,
-            headers: { "User-Agent": UA },
-        });
-        const html = typeof res.data === "string" ? res.data : "";
-        const match = html.match(/var\s+lines\s*=\s*(\[[\s\S]*?\]);/);
-        if (match) {
-            const urls = [];
-            const urlRegex = /url\s*:\s*['"](https?:\/\/[^'"]+)['"]/g;
-            let m;
-            while ((m = urlRegex.exec(match[1])) !== null) {
-                urls.push(m[1].replace(/\/+$/, ""));
-            }
-            if (urls.length > 0) {
-                logInfo("host", `发布页解析到 ${urls.length} 条线路: ${urls.join(", ")}`);
-                return urls;
-            }
-        }
-    } catch (e) {
-        logError("host", "请求发布页失败，使用内置兜底域名列表", e);
-    }
-    return FALLBACK_HOSTS;
-}
-
+// ========== 固定主站延迟测速 ==========
 async function probeHostLatency(host) {
     const start = Date.now();
     try {
@@ -263,7 +234,7 @@ async function resolveBestHost(forceRefresh = false) {
         } catch (_) {}
     }
 
-    const candidates = await fetchPublishLines();
+    const candidates = FALLBACK_HOSTS;
     const results = await Promise.all(candidates.map(probeHostLatency));
     const reachable = results.filter((r) => r.ok).sort((a, b) => a.ms - b.ms);
 
@@ -276,7 +247,7 @@ async function resolveBestHost(forceRefresh = false) {
         return currentActiveHost;
     }
 
-    logError("host", "所有发布页线路均不可达，保持当前域名: " + currentActiveHost);
+    logError("host", "所有固定主站均不可达，保持当前域名: " + currentActiveHost);
     return currentActiveHost;
 }
 
@@ -323,9 +294,9 @@ async function requestHtml(pathOrUrl, options = {}) {
         }
         throw new Error(`HTTP ${res.status} 响应异常`);
     } catch (err) {
-        // 如果是相对路径且主域名失败，尝试从发布页切换最低延迟域名重试一次
+        // 如果是相对路径且主域名失败，尝试从内置域名池切换最低延迟域名重试一次
         if (!isFullUrl && !options._retriedHost) {
-            logError("http", `请求 ${targetUrl} 失败，尝试从发布页切换可用域名`, err);
+            logError("http", `请求 ${targetUrl} 失败，尝试切换内置主站重试`, err);
             const oldHost = currentActiveHost;
             const newHost = await resolveBestHost(true);
             if (newHost && newHost !== oldHost) {
