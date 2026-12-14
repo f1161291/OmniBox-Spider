@@ -1,5 +1,5 @@
 // @name thebjav
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description thebjav.com（韩国 BJ 录播）采集源：WordPress REST 直读（posts/_embed 取标题封面分类演员 + X-WP-TotalPages 拿总页数），分类来自 /wp-json/wp/v2/categories，详情回源文章页取 iframe 播放码（embedorigin.cc/e/{code}），播放走「embed 页取一次性 ad token → ?ad= 换出真实 m3u8」两段式，parse=0 直出
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/thebjav.js
@@ -262,8 +262,34 @@ async function loadCategories(force) {
   return catCache;
 }
 
+// 首页筛选器：顶层 key = 分类 ID（type_id），value = 筛选项数组
+function buildFilters(classes) {
+  const defs = [
+    {
+      key: 'sort',
+      name: '排序',
+      init: 'latest',
+      value: [
+        { name: '最新', value: 'latest' },
+        { name: '随机', value: 'random' },
+      ],
+    },
+  ];
+  const out = {};
+  const targets = (classes || []).filter((c) => c && c.type_id).slice(0, 8);
+  targets.forEach((c) => {
+    out[String(c.type_id)] = defs.map((d) => ({ ...d, value: d.value.map((v) => ({ ...v })) }));
+  });
+  // 兜底：一个分类都没取到时，至少给 "1" 一份，保证 map 非空且结构正确
+  if (!Object.keys(out).length) out['1'] = defs.map((d) => ({ ...d, value: d.value.map((v) => ({ ...v })) }));
+  return out;
+}
+
 function buildClasses(cats) {
-  const used = (cats || []).filter((c) => c && (c.count === undefined || c.count > 0));
+  // 真实分类接口带 count；内置兜底表没有真实计数（count:0）。若整批都没有正数计数，
+  // 就不能按 count>0 过滤，否则断网回退时分类会全被滤掉（首页 class 变空）。
+  const hasCount = (cats || []).some((c) => c && Number(c.count) > 0);
+  const used = (cats || []).filter((c) => c && (!hasCount || Number(c.count) > 0));
   const tops = used.filter((c) => !c.parent).sort((a, b) => (b.count || 0) - (a.count || 0));
   const kids = used.filter((c) => c.parent).sort((a, b) => (b.count || 0) - (a.count || 0));
   return [...tops, ...kids].map((c) => ({ type_id: String(c.id), type_name: decodeEntities(c.name || c.slug || String(c.id)) }));
@@ -541,21 +567,19 @@ async function home(params, context) {
       });
     } catch (e) {
       log('warn', `[home] 第 ${p} 页失败: ${e.message}`);
-      if (p === 1) throw e;
+      // 不要在 home 里抛异常：宿主会把异常包装成字符串，Go 端就报
+      // `cannot unmarshal string into Go value of type models.SpiderHomeResponse`。
+      // 这里吞掉并返回结构完整的空首页，让 UI 正常显示分类、只是列表为空。
+      if (p === 1) log('error', `[home] 首页抓取失败，按空列表返回：${e.message}`);
       break;
     }
   }
   log('info', `[home] 分类 ${classes.length} 个，列表 ${list.length} 条`);
   return {
     class: classes,
-    filters: [{
-      key: 'sort',
-      name: '排序',
-      value: [
-        { name: '最新', value: 'latest' },
-        { name: '随机', value: 'random' },
-      ],
-    }],
+    // ⚠️ 必须是「分类ID -> 筛选项数组」的 map，返回数组会让宿主 Go 端
+    // 报 `cannot unmarshal array into Go struct field SpiderHomeResponse.filters of type map[string][]models.SpiderFilter`
+    filters: buildFilters(classes),
     list,
   };
 }
@@ -571,7 +595,8 @@ async function category(params, context) {
     } catch (_) {}
   }
   const page = Math.max(1, Number(p.page || ext.page || 1) || 1);
-  const sort = String(p.sort || ext.sort || ext.order || 'latest').toLowerCase();
+  const flt = Object.assign({}, (p.filters && typeof p.filters === 'object') ? p.filters : {}, (ext.filters && typeof ext.filters === 'object') ? ext.filters : {});
+  const sort = String(p.sort || ext.sort || ext.order || flt.sort || 'latest').toLowerCase();
   const catId = await resolveCategoryId(typeId);
   // WP REST 的 orderby 白名单里没有 rand（传了必 400 rest_invalid_param），
   // 所以"随机"用"先取总页数再随机跳到某一页"实现，仍然走 date 倒序。
