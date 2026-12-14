@@ -2,7 +2,7 @@
 // @author tcxp
 // @description 刮削：支持，弹幕：支持，嗅探：支持
 // @dependencies: axios, crypto
-// @version 1.1.1
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/布布影视.js
 
 /**
@@ -12,6 +12,8 @@
  * 弹幕：支持
  * 嗅探：支持
  * 
+ * 已移除发布页动态发现，固定访问主站（翻墙直连）
+ *
  * 特色功能：
  * - WASM Protobuf 解码加密播放地址
  * - 支持多线路画质优先级排序
@@ -40,12 +42,17 @@ const BUBU_API_HEADERS = {
 };
 const config = { headers: BUBU_API_HEADERS };
 
-// ========== 动态域名配置 ==========
-const BUBU_RELEASE_URL = "https://bubuzhuiju.com";
-const HOST_CANDIDATES = [];
-const HOST_CACHE_KEY = "bubu:active_host";
-const HOST_CACHE_TTL = 60 * 60 * 24 * 30;
-let ACTIVE_HOST = "";
+// ========== 固定主站配置 ==========
+// 历史域名记录 / 代码注释确认过的稳定域名，按优先级固定轮换：
+// 1) https://bubuzhuiju.com —— 历史主域名，按任务说明可作为永久主站直接使用
+// 2) https://bubuyingshi.com —— 文件头注释标注的原主站域名
+// 3) https://bbys.app —— 同仓库“布布影视2/哔哔影视”已落地的同体系主站
+const HOST_CANDIDATES = [
+    "https://bubuzhuiju.com",
+    "https://bubuyingshi.com",
+    "https://bbys.app",
+];
+let ACTIVE_HOST = HOST_CANDIDATES[0];
 
 function normalizeHost(url = "") {
     const value = String(url || "").trim();
@@ -61,31 +68,6 @@ function normalizeHost(url = "") {
 
 function getCurrentHost() {
     return ACTIVE_HOST || HOST_CANDIDATES[0] || "";
-}
-
-async function saveActiveHostCache(host) {
-    const normalized = normalizeHost(host);
-    if (!normalized) return;
-    try {
-        await OmniBox.setCache(HOST_CACHE_KEY, normalized, HOST_CACHE_TTL);
-        logInfo("写入域名缓存", { host: normalized });
-    } catch (error) {
-        logInfo("写入域名缓存失败", { host: normalized, error: error.message });
-    }
-}
-
-async function readActiveHostCache() {
-    try {
-        const cached = await OmniBox.getCache(HOST_CACHE_KEY);
-        const normalized = normalizeHost(cached || "");
-        if (normalized) {
-            logInfo("命中域名缓存", { host: normalized });
-            return normalized;
-        }
-    } catch (error) {
-        logInfo("读取域名缓存失败", { error: error.message });
-    }
-    return "";
 }
 
 async function requestTextAbsolute(url, options = {}) {
@@ -144,87 +126,6 @@ async function requestTextAbsolute(url, options = {}) {
     return "";
 }
 
-async function fetchReleaseHosts() {
-    const found = [];
-    const releaseHost = normalizeHost(BUBU_RELEASE_URL);
-    const pushHost = (value) => {
-        const normalized = normalizeHost(value);
-        if (!normalized) return;
-        if (normalized === releaseHost) return;
-        const hostPart = new (require("url").URL)(normalized).host;
-        if (/bubuyingshi\.(app|com)$/i.test(hostPart)) return;
-        if (/bubuzhuiju\.com$/i.test(hostPart)) return;
-        if (/www\.w3\.org$/i.test(hostPart)) return;
-        found.push(normalized);
-    };
-
-    let pageUrl = BUBU_RELEASE_URL;
-    let html = "";
-    try {
-        html = await requestTextAbsolute(pageUrl, {
-            timeout: 12000,
-            hostForHeaders: normalizeHost(pageUrl),
-        });
-    } catch (e) {
-        logInfo("发布页 HTTPS 失败，尝试 HTTP", { error: e.message });
-        try {
-            const httpUrl = pageUrl.replace(/^https:/, "http:");
-            html = await requestTextAbsolute(httpUrl, {
-                timeout: 12000,
-                hostForHeaders: normalizeHost(pageUrl),
-            });
-        } catch (e2) {
-            logInfo("发布页 HTTP 也失败", { error: e2.message });
-            return [];
-        }
-    }
-
-    const redirectMatch = String(html).match(/location\s*=\s*['"]?(https?:\/\/[^'"\s>]+)/i);
-    if (redirectMatch) {
-        pageUrl = redirectMatch[1];
-        try {
-            html = await requestTextAbsolute(pageUrl, {
-                timeout: 12000,
-                hostForHeaders: normalizeHost(pageUrl),
-            });
-        } catch (e) {
-            logInfo("发布页重定向目标获取失败", { url: pageUrl, error: e.message });
-        }
-    }
-
-    const scriptSrcs = [...String(html).matchAll(/<script[^>]*src=["']([^"']+)["']/gi)].map(m => m[1]);
-    const configSrc = scriptSrcs.find(s => /config/i.test(s));
-    if (configSrc) {
-        const configUrl = configSrc.startsWith("http") ? configSrc : `${normalizeHost(pageUrl)}/${configSrc.startsWith("/") ? configSrc.substring(1) : configSrc}`;
-        try {
-            const configText = await requestTextAbsolute(configUrl, {
-                timeout: 8000,
-                hostForHeaders: normalizeHost(pageUrl),
-            });
-            const hostRegex = /host\s*:\s*['"]([^'"]+)['"]/gi;
-            let hm;
-            while ((hm = hostRegex.exec(configText))) {
-                pushHost(hm[1]);
-            }
-        } catch (e) {
-            logInfo("发布页config.js获取失败", { url: configUrl, error: e.message });
-        }
-    }
-
-    const domainRegex = /https?:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?/g;
-    const hrefRegex = /href=["']([^"']+)["']/g;
-    let m;
-    while ((m = domainRegex.exec(html))) pushHost(m[0]);
-    while ((m = hrefRegex.exec(html))) {
-        const href = String(m[1] || "").trim();
-        if (/^https?:\/\//i.test(href)) pushHost(href);
-    }
-
-    const unique = found.filter((item, idx, arr) => arr.indexOf(item) === idx);
-    logInfo("发布页候选域名", { count: unique.length, hosts: unique.slice(0, 12) });
-    return unique;
-}
-
 async function probeHost(host) {
     try {
         const text = await requestTextAbsolute(`${host}/api.php/web/index/home`, {
@@ -246,47 +147,20 @@ async function probeHost(host) {
 
 async function ensureActiveHost(preferredHost = "") {
     const preferred = normalizeHost(preferredHost);
-
-    // 1. 优先探测 preferred 和缓存域名，不拉发布页
-    const cachedHost = await readActiveHostCache();
-    const quickList = [preferred, cachedHost, getCurrentHost()]
+    const ordered = [preferred, getCurrentHost(), ...HOST_CANDIDATES]
         .filter(Boolean)
         .filter((item, idx, arr) => arr.indexOf(item) === idx);
 
-    for (const host of quickList) {
-        if (await probeHost(host)) {
-            if (ACTIVE_HOST !== host) {
-                logInfo("缓存域名可用", { from: ACTIVE_HOST, to: host });
-            }
-            ACTIVE_HOST = host;
-            await saveActiveHostCache(host);
-            return ACTIVE_HOST;
-        }
-    }
-
-    // 2. 缓存域名都不可用，才去发布页拉取新域名
-    logInfo("缓存域名均不可用，开始从发布页获取", { tried: quickList });
-    let releaseHosts = [];
-    try {
-        releaseHosts = await fetchReleaseHosts();
-    } catch (error) {
-        logInfo("读取发布页域名失败", { error: error.message });
-    }
-
-    const ordered = [
-        ...releaseHosts,
-        ...HOST_CANDIDATES,
-    ].filter(Boolean).filter((item, idx, arr) => arr.indexOf(item) === idx);
-
     for (const host of ordered) {
         if (await probeHost(host)) {
-            logInfo("发布页域名可用", { to: host });
+            if (ACTIVE_HOST !== host) {
+                logInfo("固定主站切换", { from: ACTIVE_HOST, to: host });
+            }
             ACTIVE_HOST = host;
-            await saveActiveHostCache(host);
             return ACTIVE_HOST;
         }
     }
-    throw new Error(`未找到可用域名: ${[...quickList, ...ordered].join(", ")}`);
+    throw new Error(`所有固定主站均不可用: ${ordered.join(", ")}`);
 }
 
 // ========== 全局配置（已移至顶部） ==========
