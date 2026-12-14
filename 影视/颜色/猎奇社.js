@@ -1,7 +1,7 @@
 // @name 猎奇社
 // @author 宝宝巴士
 // @description 猎奇社(lieqihub.com) 采集源：内置 lqch cookie 通过 JS 校验；13 分类二级菜单；列表/搜索/详情；封面 pic.tukqxb.cn AES-128 解密内联；详情 DPlayer data-config 直取 m3u8 直链 parse=0
-// @version 1.0.0
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/猎奇社.js
 // @dependencies axios,crypto
 /**
@@ -134,6 +134,35 @@ async function fillCovers(list) {
   return list;
 }
 
+/** 从列表页反查某个 post 的封面（详情页自身 og:image 是站点默认图、x-image-loader 是广告图） */
+async function findCoverFromLists(id) {
+  const tried = new Set();
+  async function scan(path) {
+    if (tried.has(path)) return '';
+    tried.add(path);
+    try {
+      const html = await fetchHtml(path);
+      // 精确定位该 post 卡片块，再取块内图片
+      const i = html.indexOf(`data-post-id="${id}"`);
+      const j = i >= 0 ? i : html.indexOf(`/post/${id}/`);
+      if (j < 0) return '';
+      const seg = html.slice(Math.max(0, j - 300), j + 1200);
+      const m = seg.match(/(?:x-image-loader-url|data-src|src)="([^"]+\.(?:jpe?g|png|webp|gif)[^"]*)"/i);
+      return m ? m[1] : '';
+    } catch (_) { return ''; }
+  }
+  // 先首页，再各分类页
+  let pic = await scan('/');
+  if (pic) return pic;
+  for (const g of CATEGORY_GROUPS) {
+    for (const [, slug] of g.subs) {
+      pic = await scan(`/cid/${slug}/`);
+      if (pic) return pic;
+    }
+  }
+  return '';
+}
+
 /** 列表卡片：article.post-card-item */
 function parseList(html, base) {
   const out = [];
@@ -259,9 +288,15 @@ async function detail(params) {
     }
     if (!title) title = decodeHtml((html.match(/<title>([^<]+)/i) || [])[1] || '') || `帖子 ${id}`;
     // 封面
-    const picM = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
-      || html.match(/x-image-loader-url="([^"]+)"/i);
-    const pic = picM ? await resolveCover(absUrl(text(picM[1]), SITE)) : '';
+    // 【重要】详情页自身没有本片封面：og:image 是站点默认图 social-default.jpg，
+    // 前几个 x-image-loader-url 是广告 gif。实测正确封面在列表卡片里，
+    // 故从首页/分类页反查该 post 的卡片封面（列表页封面已验证正确）。
+    let coverRaw = await findCoverFromLists(id);
+    if (!coverRaw) {
+      const picM = html.match(/<meta[^>]+property=["']og:image["'][^"']+content=["']([^"']+)["']/i);
+      if (picM && !/social-default/i.test(picM[1])) coverRaw = picM[1];
+    }
+    const pic = coverRaw ? await resolveCover(absUrl(text(coverRaw), SITE)) : '';
     // DPlayer data-config（HTML 实体）里的 video.url
     let playUrl = '';
     const cfgM = html.match(/data-config="([^"]+)"/i);
