@@ -1,12 +1,12 @@
 // @name 🔞WhosTV
 // @author OmniBox
 // @description 站点：whos.tv（AV 影片百科 + 在线播放，影片库 34 万部，详情路径 /videos/{番号}，分页 /videos/page-N）。HTML 路由受 Cloudflare 托管挑战保护，本源采用「直连优先 + Reader 通道兜底」抓页面，视频流则完全直连（HLS，无需 Cookie/Referer）。支持首页、分类（排序/标签/演员）、详情、搜索、播放。
-// @version 2.1.1
+// @version 2.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/WhosTV.js
 
 /**
  * ============================================================================
- * whos.tv OmniBox 源 v2.1.0
+ * whos.tv OmniBox 源 v2.2.0
  *
  * ⚠️ v1.0.0 的方向是错的：当时只找到社区资源帖接口（磁力/网盘），
  * 误判站点为「资源帖站」。实际站点主体是 **AV 影片库**：
@@ -25,7 +25,9 @@
  *    Node 原生 TLS。这是 JS 挑战，必须执行 JS 才能过。
  *    → 因此页面抓取走「双通道」：
  *      ① 直连（宿主 request / 原生 https）—— 若部署环境已有 cf_clearance 或站点放宽，直接命中
- *      ② Reader 通道（r.jina.ai，渲染后返回 HTML）—— 当前实测唯一稳定可用
+ *      ② Reader 通道（r.jina.ai，默认显式 X-Engine: browser + X-Respond-With: html，
+ *         匿名请求在 html 模式下 Jina 默认走 curl 引擎，拿到的仍是 Cloudflare 挑战页）
+ *      ③ FlareSolverr 兜底（配置 WHOSTV_FLARESOLVERR_URL 后才启用）
  *    视频流本身**不需要挑战**，直连即可，所以播放链路不受影响。
  *
  * 2. 播放地址规律（已用 4 个番号交叉验证）
@@ -61,6 +63,10 @@
  * 6. 环境变量
  *    WHOSTV_HOST           站点域名
  *    WHOSTV_READER         页面兜底通道；默认 https://r.jina.ai（留空则只用直连）
+ *    WHOSTV_READER_KEY     Reader API Key（可选，Bearer 鉴权；匿名限流更严）
+ *    WHOSTV_READER_ENGINE  Reader 抓取引擎，默认 browser（绕 CF 挑战必须浏览器渲染）
+ *    WHOSTV_FLARESOLVERR_URL  FlareSolverr 地址（可选，reader 失败后兜底）
+ *    WHOSTV_FLARESOLVERR_SESSION  FlareSolverr 会话名，默认 whostv
  *    WHOSTV_DIRECT_FIRST   1=先试直连再回退 reader（默认 1）；0=直接用 reader
  *    WHOSTV_PROXY_URL      出口代理（HTTP CONNECT / SOCKS5），作用于页面抓取
  *    WHOSTV_COVER_FILL     列表缺封面时回源详情的最大补图条数（默认 12，0=关闭）
@@ -108,7 +114,15 @@ const READER_TIMEOUT = Number(process.env.WHOSTV_READER_TIMEOUT || 90000);
 
 // 页面兜底通道（Cloudflare 托管挑战下唯一稳定通路）
 const READER_BASE = String(process.env.WHOSTV_READER || "https://r.jina.ai").replace(/\/+$/, "");
+const READER_KEY = String(process.env.WHOSTV_READER_KEY || process.env.JINA_API_KEY || "").trim();
+// 关键：Jina 匿名请求 + X-Return-Format: html 时会强制走 curl 引擎（源码 crawler.ts:329-334），
+// 拿到的是未过 JS 挑战的原始 HTML → isChallenge 判定失败。必须显式指定 browser 引擎。
+const READER_ENGINE = String(process.env.WHOSTV_READER_ENGINE || "browser").trim().toLowerCase();
 const DIRECT_FIRST = String(process.env.WHOSTV_DIRECT_FIRST || "1") !== "0";
+
+// FlareSolverr 兜底（reader 通道失败时可选启用，未配置则完全跳过）
+const FLARESOLVERR_URL = String(process.env.WHOSTV_FLARESOLVERR_URL || process.env.FLARESOLVERR_URL || "").trim().replace(/\/+$/, "");
+const FLARESOLVERR_SESSION = String(process.env.WHOSTV_FLARESOLVERR_SESSION || "whostv").trim();
 
 // 出口代理（HTTP CONNECT / SOCKS5）：部分网络环境下直连 /api 也需要
 const PROXY_URL = String(
@@ -365,6 +379,14 @@ function isChallenge(body) {
   return /Just a moment|cf-mitigated|challenge-platform|_cf_chl_opt/i.test(text);
 }
 
+function looksLikeChallenge(body) {
+  return isChallenge(body) || /Attention Required|Sorry, you have been blocked|Verify you are human/i.test(String(body || ""));
+}
+
+function bodyPreview(body, max = 120) {
+  return String(body || "").replace(/\s+/g, " ").slice(0, max);
+}
+
 async function fetchDirect(url, timeout) {
   const target = url.startsWith("http") ? url : `${HOST}${url}`;
   const res = await OmniBox.request(target, {
@@ -379,14 +401,15 @@ async function fetchDirect(url, timeout) {
   });
   const statusCode = Number((res && res.statusCode) || 0);
   const body = String((res && res.body) || "");
-  if (statusCode === 200 && body && !isChallenge(body)) {
+  if (statusCode === 200 && body && !looksLikeChallenge(body)) {
     return { ok: true, html: body, via: "direct" };
   }
   return {
     ok: false,
     via: "direct",
     statusCode,
-    challenged: isChallenge(body),
+    body,
+    challenged: looksLikeChallenge(body),
   };
 }
 
@@ -394,30 +417,96 @@ async function fetchViaReader(url) {
   if (!READER_BASE) return { ok: false, via: "reader", reason: "未配置 reader 通道" };
   const target = url.startsWith("http") ? url : `${HOST}${url}`;
   const readerUrl = `${READER_BASE}/${target}`;
-  logInfo(`reader 通道抓取 ${target}`);
 
-  const res = await OmniBox.request(readerUrl, {
-    method: "GET",
-    headers: {
+  const buildHeaders = (noCache) => {
+    const headers = {
       "User-Agent": UA,
       // 要求 reader 返回渲染后的原始 HTML，而不是 markdown
+      "X-Respond-With": "html",
       "X-Return-Format": "html",
       Accept: "text/html,*/*",
-    },
-    timeout: READER_TIMEOUT,
-  });
-  const statusCode = Number((res && res.statusCode) || 0);
-  const body = String((res && res.body) || "");
-  if (statusCode === 200 && body && !isChallenge(body)) {
-    return { ok: true, html: body, via: "reader" };
+    };
+    // 关键修复：显式指定 browser 引擎，否则匿名请求（html 模式）会被 Jina 强制走 curl 引擎，
+    // 拿到的仍是未过 JS 挑战的原始 HTML（见 jina-ai/reader src/api/crawler.ts）。
+    if (READER_ENGINE) headers["X-Engine"] = READER_ENGINE;
+    if (READER_KEY) headers.Authorization = `Bearer ${READER_KEY}`;
+    if (noCache) headers["X-No-Cache"] = "true";
+    return headers;
+  };
+
+  // 第一次正常抓取；若拿到挑战页/空页，再打一次不读缓存的（避免 Jina 缓存了旧的挑战结果）
+  const plans = [false, true];
+  let lastResult = null;
+  for (let i = 0; i < plans.length; i += 1) {
+    const noCache = plans[i];
+    logInfo(`reader 通道抓取 ${target} engine=${READER_ENGINE || "auto"}${noCache ? " no-cache" : ""}`);
+    let res;
+    try {
+      res = await OmniBox.request(readerUrl, {
+        method: "GET",
+        headers: buildHeaders(noCache),
+        timeout: READER_TIMEOUT,
+      });
+    } catch (error) {
+      logInfo(`reader 通道异常 ${error.code || error.message} ${target}`);
+      lastResult = { ok: false, via: "reader", error };
+      continue;
+    }
+    const statusCode = Number((res && res.statusCode) || 0);
+    const body = String((res && res.body) || "");
+    if (statusCode === 200 && body && !looksLikeChallenge(body)) {
+      return { ok: true, html: body, via: "reader" };
+    }
+    // reader 返回 200 但正文是错误提示/挑战页时，把片段带出来便于定位
+    const respHeaders = (res && res.headers) || {};
+    const ctype = String(respHeaders["content-type"] || respHeaders["Content-Type"] || "");
+    logInfo(`reader 返回非有效页面 status=${statusCode} len=${body.length} type=${ctype} preview=${bodyPreview(body)}`);
+    lastResult = { ok: false, via: "reader", statusCode, body, challenged: looksLikeChallenge(body) };
+    // 只在「200 但正文为空/仍是挑战页」时用 X-No-Cache 再抓一次（避免命中 Jina 缓存的旧挑战结果）；
+    // 429/451 等非 200 状态码重试无意义，直接交给后续通道。
+    if (!(statusCode === 200 && (!body || looksLikeChallenge(body)))) break;
   }
-  return { ok: false, via: "reader", statusCode };
+  return lastResult || { ok: false, via: "reader", reason: "reader 无响应" };
 }
 
 /**
- * 页面抓取：直连优先，失败回退 reader。
- * Cloudflare 托管挑战必须执行 JS 才能过，Node 侧无法自行解决；
- * reader 通道等价于「已通过挑战的浏览器」渲染后再取 HTML。
+ * FlareSolverr 兜底：直接返回绕过挑战后的整页 HTML（不是只拿 cookie 自建请求）。
+ */
+async function fetchViaFlareSolverr(url) {
+  if (!FLARESOLVERR_URL) return null;
+  const target = url.startsWith("http") ? url : `${HOST}${url}`;
+  const payload = { cmd: "request.get", url: target, maxTimeout: READER_TIMEOUT };
+  if (FLARESOLVERR_SESSION) payload.session = FLARESOLVERR_SESSION;
+  logInfo(`FlareSolverr 兜底抓取 ${target}`);
+  try {
+    const res = await OmniBox.request(FLARESOLVERR_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      timeout: READER_TIMEOUT + 5000,
+    });
+    const statusCode = Number((res && res.statusCode) || 0);
+    let data = res && res.body;
+    if (typeof data === "string") {
+      try { data = JSON.parse(data); } catch (_) { data = null; }
+    }
+    const solution = (data && data.solution) || {};
+    const html = String(solution.response || "");
+    if (statusCode === 200 && data && data.status === "ok" && html && !looksLikeChallenge(html)) {
+      logInfo(`FlareSolverr 成功 ${target} len=${html.length}`);
+      return { ok: true, html, via: "flaresolverr" };
+    }
+    logInfo(`FlareSolverr 返回无效 status=${statusCode} msg=${bodyPreview(data && data.message, 80)} len=${html.length}`);
+    return { ok: false, via: "flaresolverr", statusCode, body: html };
+  } catch (error) {
+    logInfo(`FlareSolverr 异常 ${error.code || error.message}`);
+    return { ok: false, via: "flaresolverr", error };
+  }
+}
+
+/**
+ * 页面抓取：直连优先，失败回退 reader，再回退 FlareSolverr（可选）。
+ * Cloudflare 托管挑战必须执行 JS 才能过，Node 侧无法自行解决。
  */
 async function fetchPage(url, { ttl = 0, cacheName = "page" } = {}) {
   const target = url.startsWith("http") ? url : `${HOST}${url}`;
@@ -432,28 +521,34 @@ async function fetchPage(url, { ttl = 0, cacheName = "page" } = {}) {
   }
 
   const attempts = DIRECT_FIRST ? ["direct", "reader"] : ["reader", "direct"];
+  if (FLARESOLVERR_URL) attempts.push("flaresolverr");
   let lastError = null;
+  let lastFailure = "";
 
   for (const channel of attempts) {
     try {
       const result = channel === "direct"
         ? await fetchDirect(target)
-        : await fetchViaReader(target);
+        : channel === "reader"
+          ? await fetchViaReader(target)
+          : await fetchViaFlareSolverr(target);
 
-      if (result.ok) {
-        if (result.via === "reader") logInfo(`reader 通道成功 ${target}`);
+      if (result && result.ok) {
+        if (result.via !== "direct") logInfo(`${result.via} 通道成功 ${target}`);
         if (cacheKey) await setCachedJson(cacheKey, { html: result.html }, ttl);
         return result.html;
       }
-      if (result.challenged) logInfo(`直连被 Cloudflare 挑战拦截，切换通道 ${target}`);
-      else logInfo(`${channel} 通道失败 HTTP ${result.statusCode || "-"} ${target}`);
+      if (result && result.challenged) logInfo(`${channel} 被 Cloudflare 挑战拦截，切换通道 ${target}`);
+      else logInfo(`${channel} 通道失败 HTTP ${(result && result.statusCode) || "-"} ${target}`);
+      lastFailure = `${channel}:HTTP ${(result && result.statusCode) || "-"}`;
     } catch (error) {
       lastError = error;
+      lastFailure = `${channel}:${error.code || error.message}`;
       logInfo(`${channel} 通道异常 ${error.code || error.message} ${target}`);
     }
   }
 
-  throw lastError || new Error(`页面抓取失败 @ ${target}`);
+  throw lastError || new Error(`页面抓取失败(${lastFailure || "未知原因"}) @ ${target}`);
 }
 
 /* ==========================================================================
