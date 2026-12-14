@@ -1,7 +1,7 @@
 // @name 爱交网
 // @author 宝宝巴士
 // @description 爱交网(aijiaox.com)：首页/分类/搜索/详情/播放；只用主域+内置域名池轮换(不再从发布页拉取)+软隔离；播放走 POST /videos/{数字ID}/playback 取签名 m3u8；分类名取链接文本(非父分组)，qnlycc.cn/hfdqcn.cn 图床(new2 .webp / pic .jpeg)封面 AES 解密内联(JPEG/PNG/WebP/GIF)；列表封面按slug取详情页高清poster(1672x941,非卡片320x180缩略图)
-// @version 1.2.0
+// @version 1.2.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/爱交网.js
 // @dependencies axios,cheerio,crypto
 /**
@@ -399,10 +399,9 @@ const CATEGORY_GROUPS = [
     ['小说短剧','xsdj'],['武侠短剧','wxdj'],['都市短剧','dsdj'],['漫改短剧','mgdj'],['单体短剧','dtdj'],
   ]},
 ];
-const TOP_CLASSES = [
-  { type_id: 'all', type_name: '全部最新' },
-  ...CATEGORY_GROUPS.map((g) => ({ type_id: g.id, type_name: g.name })),
-];
+// 【2026-12】去掉「全部最新」：该分类对应 /category/all/ 无数据。
+// 首页分类栏直接从「热门」开始（热门 = group:remen，第一个分组）。
+const TOP_CLASSES = CATEGORY_GROUPS.map((g) => ({ type_id: g.id, type_name: g.name }));
 function buildClassFilters() {
   const filters = {};
   for (const g of CATEGORY_GROUPS) {
@@ -488,6 +487,11 @@ async function category(params) {
   if (sub) slug = sub;
   else if (/^group:/i.test(slug)) {
     const g = CATEGORY_GROUPS.find((x) => x.id === slug);
+    slug = (g && g.subs[0]) ? g.subs[0][1] : '';
+  }
+  // 兼容旧引用：all 已不再作为分类出现，落到「热门」首个子类
+  if (!slug || /^all$/i.test(slug)) {
+    const g = CATEGORY_GROUPS.find((x) => x.id === 'group:remen') || CATEGORY_GROUPS[0];
     slug = (g && g.subs[0]) ? g.subs[0][1] : '';
   }
   if (!slug) return { page, pagecount: 0, total: 0, limit: 0, list: [] };
