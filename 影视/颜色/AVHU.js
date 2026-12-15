@@ -1,5 +1,5 @@
 // @name AVHU
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 91热爆（avhu.com，KVS/91rb 系，前端 rb 主题）采集源：首页/分类/搜索/详情/播放五方法。已按要求剔除 VIP 专区与 VIP 内容：分类表不含 VIP 入口、列表过滤所有 VIP 卡片、详情/播放拒绝 VIP 锁定视频。play 走 /public/play-url?ref={data-play} 拿 m3u8 直链，parse=0。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/AVHU.js
@@ -82,6 +82,31 @@ function isVipBlock(blk) {
   return /rb-badge--vip|rb-hero-vip|rb-nav-vip|\bVIP\b/i.test(blk);
 }
 
+/**
+ * 宿主 SDK 的 OmniBox.request 返回 {statusCode, body}；本地 stub 可能是 {data} 或裸字符串。
+ * 取正文统一走这里：body 优先 → data → content → 裸字符串 → 可读流，并校验状态码。
+ * 旧版只读 res.data → 宿主下恒空 → 全站 0 条。
+ */
+async function readResponseBody(res) {
+  if (typeof res === "string") return res;
+  if (!res || typeof res !== "object") return "";
+  const code = Number(res.statusCode);
+  if (code && (code < 200 || code >= 300)) throw new Error(`HTTP ${code}`);
+  let b = res.body != null ? res.body : (res.data != null ? res.data : res.content);
+  if (b == null) return "";
+  if (Buffer.isBuffer(b)) return b.toString("utf8");
+  if (typeof b === "string") return b;
+  if (typeof b.on === "function") {
+    return await new Promise((resolve) => {
+      const parts = [];
+      b.on("data", (d) => parts.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d))));
+      b.on("end", () => resolve(Buffer.concat(parts).toString("utf8")));
+      b.on("error", () => resolve(""));
+    });
+  }
+  return String(b);
+}
+
 /** 缓存 + HTTP 文本请求 */
 async function fetchText(url, ttl) {
   const key = `avhu:page:${url}`;
@@ -92,7 +117,7 @@ async function fetchText(url, ttl) {
   const opts = { headers: { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9" } };
   if (typeof OmniBox.request === "function") {
     const res = await OmniBox.request(url, opts);
-    html = typeof res === "string" ? res : (res && res.data != null ? String(res.data) : "");
+    html = await readResponseBody(res);
   } else {
     html = await nodeGet(url);
   }
@@ -252,7 +277,8 @@ async function fetchPlayUrl(ref) {
   try {
     if (typeof OmniBox.request === "function") {
       const res = await OmniBox.request(url, { headers: { "User-Agent": UA } });
-      json = typeof res === "string" ? JSON.parse(res) : (res && res.data != null ? (typeof res.data === "string" ? JSON.parse(res.data) : res.data) : res);
+      const text = await readResponseBody(res);
+      json = text ? JSON.parse(text) : null;
     } else {
       const text = await nodeGet(url);
       json = text ? JSON.parse(text) : null;
