@@ -1,5 +1,5 @@
 // @name 85PO
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description 85PO（85ro.com / 85po.net / 85po.com 同源镜像，KVS 系统）采集源：多域名容灾，首页/最新/热门/标签/搜索/详情/播放五方法；详情内联 flashvars 解析 video_url(480p)/video_alt_url(720p)/video_alt_url2(1080p)，按分辨率降序，最高档恒为 urls[0]；get_file 直链带 v-acctoken，parse=0 交给播放器跟随 302。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/85PO.js
@@ -404,8 +404,9 @@ function parseQualities(html) {
 
 async function detail(params, context) {
   try {
-    const vodId = normalizeVodId(params.vod_id || params.vodId || params.id);
-    if (!vodId) throw new Error("vod_id 为空");
+    const raw = String(params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids || "").trim();
+    const vodId = normalizeVodId(raw);
+    if (!vodId) throw new Error(`videoId 无法解析: ${raw.slice(0, 120)}`);
     const html = await fetchHtml(vodId, BASE_TTL);
     const base = currentHost();
     const titleM = html.match(/<title>([\s\S]*?)<\/title>/i);
@@ -461,7 +462,7 @@ async function play(params, context) {
   const flag = params.flag || "85PO";
   const header = { "User-Agent": UA, "Referer": `${currentHost()}/`, "Origin": currentHost() };
   try {
-    const raw = String(params.playId || params.vod_id || params.id || "").trim();
+    const raw = String(params.playId || params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids || "").trim();
     if (!raw) throw new Error("playId 为空");
     // 直链透传
     if (/^https?:\/\//i.test(raw) && /\.(m3u8|mp4)|get_file/i.test(raw)) {
