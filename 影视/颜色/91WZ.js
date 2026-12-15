@@ -1,5 +1,5 @@
 // @name 91WZ
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 91网址（91wz.life，静态 HTML 站）采集源：首页/分类/搜索/详情/播放五方法；详情 JSON-LD VideoObject.contentUrl 直接给 m3u8 直链，parse=0 交给播放器；分类 /video/Categories/{id}-{page}.html，搜索 /search/keyword/wd/{kw}-{page}.html。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91WZ.js
@@ -93,7 +93,24 @@ async function fetchText(url, ttl) {
   const opts = { headers: { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9" } };
   if (typeof OmniBox.request === "function") {
     const res = await OmniBox.request(url, opts);
-    html = typeof res === "string" ? res : (res && res.data != null ? String(res.data) : "");
+    // 宿主 SDK 返回 {statusCode, body}；本地 stub 可能返回 {data} 或裸字符串。
+    // 旧版只读 res.data → 宿主下恒为空 → 列表 0 条。这里全部兼容并校验状态码。
+    const code = Number(res && res.statusCode) || 0;
+    if (res && code && (code < 200 || code >= 300)) throw new Error(`HTTP ${code} @ ${url}`);
+    if (typeof res === "string") html = res;
+    else if (res && typeof res === "object") {
+      const b = res.body != null ? res.body : (res.data != null ? res.data : res.content);
+      html = b == null ? "" : (Buffer.isBuffer(b) ? b.toString("utf8") : String(b));
+    }
+    // 宿主的 body 有时是一次性可读流
+    if (!html && res && typeof res.body === "object" && res.body && typeof res.body.on === "function") {
+      html = await new Promise((resolve) => {
+        const parts = [];
+        res.body.on("data", (d) => parts.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d))));
+        res.body.on("end", () => resolve(Buffer.concat(parts).toString("utf8")));
+        res.body.on("error", () => resolve(""));
+      });
+    }
   } else {
     html = await nodeGet(url);
   }
@@ -156,7 +173,9 @@ const CATEGORIES = [
 function parseCards(html, base) {
   const list = [];
   if (!html) return list;
-  const blocks = String(html).match(/<li\s+class="nx-card"[\s\S]*?<\/li>/g) || [];
+  // 卡片 class 有四种变体：nx-card / nx-card nx-card--drama / nx-card nx-card--short / nx-card nx-card--ad
+  // 旧版只匹配精确 "nx-card"，漏掉 drama/short 两类（约 20 条）。放宽为前缀匹配，广告仍按 nx-card__ad 跳过。
+  const blocks = String(html).match(/<li\s+class="nx-card[^"]*"[\s\S]*?<\/li>/g) || [];
   for (const blk of blocks) {
     if (/nx-card__ad/.test(blk)) continue; // 广告
     const hrefM = blk.match(/href="(\/video\/play\/\d+-\d+-\d+\.html)"/);
