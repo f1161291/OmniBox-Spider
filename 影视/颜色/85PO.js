@@ -1,5 +1,5 @@
 // @name 85PO
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 85PO（85ro.com / 85po.net / 85po.com 同源镜像，KVS 系统）采集源：多域名容灾，首页/最新/热门/标签/搜索/详情/播放五方法；详情内联 flashvars 解析 video_url(480p)/video_alt_url(720p)/video_alt_url2(1080p)，按分辨率降序，最高档恒为 urls[0]；get_file 直链带 v-acctoken，parse=0 交给播放器跟随 302。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/85PO.js
@@ -391,7 +391,7 @@ function parseQualities(html) {
     const text = grab(d.textField) || d.fb;
     const hm = String(text).match(/(\d{3,4})/);
     const height = hm ? Number(hm[1]) : 0;
-    items.push({ name: text, url: absUrl(url, currentHost()), height });
+    items.push({ name: text, key: text, url: absUrl(url, currentHost()), height });
   }
   // 去重（同 URL 保留高度更高的名字）
   const byUrl = new Map();
@@ -426,24 +426,30 @@ async function detail(params, context) {
     const qualities = parseQualities(html);
     log("info", `[detail] vod_id=${vodId} name=${name} 封面=${pic ? "有" : "无"} 画质 ${qualities.length} 档 [${qualities.map((q) => q.name).join("/")}]`);
 
-    const scenes = qualities.length
-      ? qualities.map((q) => ({ name: q.name, playId: `${vodId}#${encodeURIComponent(q.name)}` }))
-      : [{ name: "正片", playId: vodId }];
-    const lineName = "85PO";
+    // 每个画质档位作为一条播放线路，供宿主渲染详情页选集
+    const sources = qualities.length
+      ? qualities.map((q) => ({
+          name: q.name,
+          episodes: [{ name: "正片", playId: `${vodId}#${encodeURIComponent(q.key || q.name)}` }],
+        }))
+      : [{ name: "85PO", episodes: [{ name: "正片", playId: vodId }] }];
     const vod = {
       vod_id: vodId,
       vod_name: name,
       vod_pic: pic,
       vod_remarks: remarks,
       vod_content: content,
-      vod_play_from: lineName,
-      vod_play_url: scenes.map((s) => `${s.name}$${s.playId}`).join("#"),
-      vod_play_sources: [{ name: lineName, playId: vodId }],
+      vod_tag: "video",
+      vod_play_sources: sources,
+      // 兼容宿主旧展示链路：多线路用 $$$ 分隔，线路内剧集用 # 分隔
+      vod_play_from: sources.map((s) => s.name).join("$$$"),
+      vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join("#")).join("$$$"),
     };
+    log("info", `[detail] 返回 1 条, 线路=${sources.map((s) => s.name).join(" > ")}`);
     return {
       list: [vod],
       class: [],
-      _play_sources_for_scrape: scenes,
+      _play_sources_for_scrape: qualities.map((q) => ({ name: q.name, playId: `${vodId}#${encodeURIComponent(q.key || q.name)}` })),
     };
   } catch (e) {
     log("error", `[detail] 失败: ${(e && e.message) || e}`);
