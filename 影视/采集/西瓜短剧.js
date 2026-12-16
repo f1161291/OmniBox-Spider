@@ -1,7 +1,7 @@
 // @name 西瓜短剧
 // @author 梦
 // @description 西瓜短剧 xgshort.com（Vue SPA + Express API，全站免费无金币）：首页模块/分类/搜索/详情选集/播放；v2.0.0 改为自动注册游客账号换取 Bearer token（不再内置会过期的写死 token），并新增 公共 Reader / FlareSolverr / 代理 多通道绕 Cloudflare。
-// @version 2.0.0
+// @version 2.1.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/%E5%BD%B1%E8%A7%86/%E9%87%87%E9%9B%86/%E8%A5%BF%E7%93%9C%E7%9F%AD%E5%89%A7.js
 // @dependencies axios
 
@@ -25,13 +25,15 @@
  *   XGSHORT_TOKEN            Bearer JWT（可选；不填则自动注册游客账号）
  *   XGSHORT_COOKIE           cf_clearance 等 cookie 串（可选，自动游客流程会自己攒）
  *   XGSHORT_READER           公共 Reader 通道开关，默认 1（=0 关闭）
- *   XGSHORT_READER_BASE      Reader 前缀，默认 https://r.jina.ai/
+ *   XGSHORT_READER_BASE      Reader 前缀，默认 https://r.jina.ai/（填了就只用它）
+ *   XGSHORT_READER_PROXIES   多个 Reader 后端，逗号分隔（含 ?quest= / ?url= 的按 query 拼）
+ *   XGSHORT_ORIGIN           源站直连：填 https://<源站IP或自有反代>，请求改投它但 Host/SNI 仍是站点域名
  *   XGSHORT_READER_KEY       Reader 的 Bearer key（可选，也可用 JINA_API_KEY）
  *   XGSHORT_AUTH_TTL         游客凭证缓存秒数，默认 604800（7 天）
  *   XGSHORT_PROXY            代理，支持 http://host:port 或 socks5://host:port（强烈建议配置）
  *   XGSHORT_CHANNEL          首页频道 id，默认 1
  *   XGSHORT_SIZE             选集单页条数，默认 5000
- *   XGSHORT_UA               自定义 UA
+ *   XGSHORT_UA               自定义 UA（配合 cf_clearance 时必须与浏览器一致）
  *   XGSHORT_FLARESOLVERR_URL 可选 FlareSolverr 地址（代理不可用时的兜底）
  * 【stdout 纪律】宿主通过 stdout 读 handler 返回的 JSON，脚本绝不向 stdout 写日志。
  *
@@ -197,8 +199,25 @@ const GUEST_PATHS = [
   "/app/v1/auth/guest",
 ];
 const READER_ON = String(process.env.XGSHORT_READER || "1") !== "0";
-const READER_BASE = String(process.env.XGSHORT_READER_BASE || "https://r.jina.ai/").trim();
 const READER_KEY = String(process.env.XGSHORT_READER_KEY || process.env.JINA_API_KEY || "").trim();
+// 多个 Reader 后端：prefix 拼在路径前（jina 风格），query 拼 encodeURIComponent 到 = 后
+const READER_TARGETS = (() => {
+  const out = [];
+  const isQuery = (u) => /[?&](quest|url|target|u)=$/.test(u);
+  const base = String(process.env.XGSHORT_READER_BASE || "").trim();
+  if (base) out.push({ url: base, mode: isQuery(base) ? "query" : "prefix" });
+  else {
+    out.push({ url: "https://r.jina.ai/", mode: "prefix" });
+    out.push({ url: "https://api.codetabs.com/v1/proxy?quest=", mode: "query" });
+    out.push({ url: "https://api.allorigins.win/raw?url=", mode: "query" });
+  }
+  for (const u of String(process.env.XGSHORT_READER_PROXIES || "").split(",").map((x) => x.trim()).filter(Boolean)) {
+    out.push({ url: u, mode: isQuery(u) ? "query" : "prefix" });
+  }
+  return out;
+})();
+// 源站直连：站点域名被 Cloudflare 按 IP/地区硬封时，把请求改投到源站/自有反代，Host 与 SNI 仍是站点域名
+const ORIGIN = String(process.env.XGSHORT_ORIGIN || "").trim().replace(/\/+$/, "");
 const PROXY = String(process.env.XGSHORT_PROXY || "").trim();
 const CHANNEL = String(process.env.XGSHORT_CHANNEL || "1").trim();
 const PAGE_DEFAULT = Math.max(1, parseInt(process.env.XGSHORT_PAGE_SIZE || "20", 10) || 20);
@@ -221,7 +240,7 @@ const CLASS_LIST = [
 /* ---------------- 基础工具 ---------------- */
 
 /** 版本自报：宿主日志里一眼确认加载的是哪版脚本 */
-const SCRIPT_VERSION = "2.0.0";
+const SCRIPT_VERSION = "2.1.0";
 
 function text(v) { return String(v == null ? "" : v).trim(); }
 function log(level, msg) {
@@ -444,18 +463,36 @@ const CHROME_TLS = {
   ALPNProtocols: ["http/1.1"],
 };
 
+/** 若配了 XGSHORT_ORIGIN，把 *.xgshort.com 的请求改投到源站，Host/SNI 保持站点域名 */
+function routeFor(u) {
+  if (!ORIGIN) return null;
+  const host = String(u.hostname || "").toLowerCase();
+  if (!/(^|\.)xgshort\.com$/.test(host)) return null;
+  let o;
+  try { o = new URL(ORIGIN); } catch (_) { return null; }
+  return {
+    hostname: o.hostname,
+    port: Number(o.port) || (o.protocol === "http:" ? 80 : 443),
+    protocol: o.protocol,
+    servername: host,
+    hostHeader: u.host,
+  };
+}
+
 function directGet(url) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch (e) { return reject(e); }
-    const lib = u.protocol === "https:" ? https : http;
+    const route = routeFor(u);
+    const lib = route ? (route.protocol === "http:" ? http : https) : (u.protocol === "https:" ? https : http);
     const req = lib.request({
-      hostname: u.hostname,
-      port: Number(u.port) || (u.protocol === "https:" ? 443 : 80),
+      hostname: route ? route.hostname : u.hostname,
+      port: route ? route.port : (Number(u.port) || (u.protocol === "https:" ? 443 : 80)),
       path: `${u.pathname}${u.search}`,
       method: "GET",
       ...(u.protocol === "https:" ? CHROME_TLS : {}),
-      headers: buildHeaders(),
+      ...(route && u.protocol === "https:" ? { servername: route.servername } : {}),
+      headers: buildHeaders(route ? { Host: route.hostHeader } : undefined),
       timeout: TIMEOUT,
       rejectUnauthorized: false,
     }, (res) => {
@@ -584,22 +621,27 @@ function cfDiagnose(status, body) {
 async function tryOnce(url, label0) {
   let lastErr = null;
   let sawAuth = false;
-  const chain = PROXY_CONF ? [netGet, flareGet] : [netGet, sdkGet, flareGet];
+  // 顺序：直连(或代理) → 公共 Reader → 宿主 SDK → FlareSolverr
+  // CF 按 IP/机房硬封时，Reader 是唯一不需要用户自备代理的通道，故排第二
+  const chain = [netGet];
   if (READER_ON) chain.push(readerGet);
+  if (!PROXY_CONF) chain.push(sdkGet);
+  chain.push(flareGet);
   for (const fn of chain) {
     const label = fn === netGet ? (PROXY_CONF ? "proxy" : "direct") : fn.name;
     try {
       const r = await fn(url);
+      // 401 判定要排在「200 即成功」之前：Reader 通道会用 200 包着 401 的 JSON 回来
+      if (r.statusCode === 401 || /登录信息无效或已过期/.test(String(r.body || ""))) {
+        sawAuth = true;
+        lastErr = new Error("401 登录态失效");
+        await log("warn", `[request] ${label} 401 登录信息无效或已过期（需 XGSHORT_TOKEN / XGSHORT_COOKIE，或让 Reader 走免登录接口）`);
+        continue;
+      }
       if (r.statusCode === 200 && r.body && !isBlocked(r.statusCode, r.body)) return { ok: true, body: r.body };
       if (isBlocked(r.statusCode, r.body)) {
         lastErr = new Error(`CF blocked status=${r.statusCode}`);
         await log("warn", `[request] ${label} CF 拦截 status=${r.statusCode} ${cfDiagnose(r.statusCode, r.body)}${label0 ? ` (${label0})` : ""}`);
-        continue;
-      }
-      if (r.statusCode === 401 || /登录信息无效或已过期/.test(r.body)) {
-        sawAuth = true;
-        lastErr = new Error("401 登录态失效");
-        await log("warn", `[request] ${label} 401 登录信息无效或已过期（请更新 XGSHORT_TOKEN / XGSHORT_COOKIE）`);
         continue;
       }
       lastErr = new Error(`HTTP ${r.statusCode}`);
@@ -626,9 +668,12 @@ function plainRequest(url, opts) {
     const payload = o.body != null ? Buffer.from(String(o.body), "utf8") : null;
     if (payload && headers["Content-Length"] == null) headers["Content-Length"] = String(payload.length);
     for (const k of Object.keys(headers)) if (headers[k] == null || headers[k] === "undefined") delete headers[k];
+    const route = routeFor(u);
+    if (route) headers.Host = route.hostHeader;
     const req = mod.request({
-      hostname: u.hostname,
-      port: Number(u.port) || (u.protocol === "http:" ? 80 : 443),
+      hostname: route ? route.hostname : u.hostname,
+      port: route ? route.port : (Number(u.port) || (u.protocol === "http:" ? 80 : 443)),
+      ...(route && u.protocol === "https:" ? { servername: route.servername } : {}),
       path: `${u.pathname}${u.search}`,
       method: o.method || "GET",
       headers,
@@ -655,23 +700,57 @@ function plainRequest(url, opts) {
   });
 }
 
-/** 公共 Reader 通道：把目标 URL 交给 r.jina.ai 代取（可绕 Cloudflare 按 IP/地区拦截） */
+/** Reader 返回体可能是纯 JSON、markdown 代码块里包着 JSON、或正文里夹着 JSON——尽量取出原始 JSON */
+function unwrapReader(raw) {
+  const str = String(raw || "").trim();
+  if (!str) return "";
+  if (str[0] === "{" || str[0] === "[") return str;
+  const fence = str.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) {
+    const t = fence[1].trim();
+    if (t[0] === "{" || t[0] === "[") return t;
+  }
+  const i = str.indexOf('{"code"');
+  if (i >= 0) {
+    let depth = 0;
+    for (let j = i; j < str.length; j++) {
+      const c = str[j];
+      if (c === "{") depth++;
+      else if (c === "}") { depth--; if (!depth) return str.slice(i, j + 1); }
+    }
+  }
+  return str;
+}
+
+/** 公共 Reader 通道：把目标 URL 交给云端 Reader 代取（可绕 Cloudflare 按 IP/地区拦截） */
 async function readerGet(target) {
   if (!READER_ON) throw new Error("未开启 Reader 通道");
-  const h = {
-    "User-Agent": UA,
-    Accept: "application/json, text/plain, */*",
-    "X-Return-Format": "text",
-    "X-Respond-With": "text",
-    "X-Engine": "browser",
-    "X-Timeout": "25",
-  };
-  if (READER_KEY) h.Authorization = `Bearer ${READER_KEY}`;
-  const r = await plainRequest(`${READER_BASE}${target}`, { headers: h, timeout: TIMEOUT + 15000 });
-  if (r.statusCode === 402 || r.statusCode === 429 || r.statusCode === 403) throw new Error(`Reader HTTP ${r.statusCode}`);
-  if (r.statusCode !== 200) throw new Error(`Reader HTTP ${r.statusCode}`);
-  if (isBlocked(200, r.body)) throw new Error("Reader 返回挑战页");
-  return { statusCode: 200, body: r.body };
+  let lastErr = null;
+  for (const t of READER_TARGETS) {
+    const h = {
+      "User-Agent": UA,
+      Accept: "application/json, text/plain, */*",
+      "X-Return-Format": "text",
+      "X-Respond-With": "text",
+      "X-Engine": "browser",
+      "X-Timeout": "25",
+    };
+    if (READER_KEY) h.Authorization = `Bearer ${READER_KEY}`;
+    const url = t.mode === "query" ? `${t.url}${encodeURIComponent(target)}` : `${t.url}${target}`;
+    try {
+      const r = await plainRequest(url, { headers: h, timeout: TIMEOUT + 15000 });
+      if (r.statusCode === 402 || r.statusCode === 429 || r.statusCode === 403) throw new Error(`Reader HTTP ${r.statusCode}`);
+      if (r.statusCode !== 200) throw new Error(`Reader HTTP ${r.statusCode}`);
+      if (isBlocked(200, r.body)) throw new Error("Reader 返回挑战页");
+      const body = unwrapReader(r.body);
+      if (!body || body.length < 2) throw new Error("Reader 返回空");
+      return { statusCode: 200, body };
+    } catch (e) {
+      lastErr = e;
+      await log("warn", `[request] reader(${t.url.slice(0, 34)}) 失败: ${(e && e.message) || e}`);
+    }
+  }
+  throw lastErr || new Error("Reader 全部失败");
 }
 
 /** POST（游客注册用）：直连 → 宿主 SDK → FlareSolverr */
@@ -860,6 +939,13 @@ async function apiGet(path) {
       await log("info", `[request] ${backoff}ms 退避后重试（${msg}）`);
       await sleep(backoff);
     }
+  }
+  const msg0 = String((lastErr && lastErr.message) || "");
+  if (/CF blocked/i.test(msg0)) {
+    await log("warn", "[net] 直连/代理/Reader/FlareSolverr 全被 Cloudflare 拦下 —— 宿主出口是机房 IP 段。任选一种即可通："
+      + "① XGSHORT_PROXY=http://127.0.0.1:7890；② XGSHORT_ORIGIN=https://<源站IP>；"
+      + "③ XGSHORT_FLARESOLVERR_URL=http://127.0.0.1:8191/v1；"
+      + "④ 从浏览器复制 cf_clearance 到 XGSHORT_COOKIE，并把同一个浏览器的 UA 填 XGSHORT_UA。");
   }
   await logTrace();
   throw lastErr || new Error(`请求失败 ${p}`);
