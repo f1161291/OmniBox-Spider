@@ -7,7 +7,17 @@
 // v2.4.6：修复「播放取址设备方向反了」——移除 videoModelOnce 每次主动注册新设备覆盖内置设备（实测新注册设备对播放接口全部 HTTP 200 空体，内置设备反而连续多次、多个真实分集 vid 稳定返回完整 video_list=5）；getDevice() 默认优先内置 DEFAULT_DEVICE，注册设备降级为「内置全空时的最后兜底」；videoModel 空体重试不再 reset+register(true) 走新设备。
 // v2.4.7：修复「接口又更新了」——参考 N3urda/hongguoTV 0.16.30 (#179) 上游 7.4.7.32 签名变更，v5Medusa 两字段对齐：字段21 312→369、field10/外层 flags 4480000000000000→全零（Buffer.alloc(8)）。A/B 实测：旧值 player/video_tab 全 200/0B 空体，新值 player 200/24620 + video_tab 200/22755 均返回 video_list。UA/version_code 无需改动。
 // v2.4.8：文件更名 红果短剧.js → 红果.js（同步 @downloadURL 路径），并删除旧的 影视/解析/红果.py 重复源；逻辑无变化。
-// @version 2.4.8
+// v2.4.9：对齐上游 N3urda/hongguoTV（Signer.kt / AesV3），三处修复：
+//   ① App 搜索签名 medusa 与上游不再字节一致（宿主端「搜索/详情偶发空」）——按上游重移植 hashF13（v3md* 命名空间）：
+//      branch1 = querySm3[0:16] + bodyMd5 + le32(sumMd5([querySm3,bodyMd5]))（36 字节，旧版只出 20 字节 SM3 截断）、
+//      branch2 用上游 BRANCH2_SV/BRANCH2_ORDERS 的 md5SumV3、branch0 保留上游原算法；AES 换成上游 AesV3 原文实现；
+//      env 随机字段改 Math.floor(Math.random()*N)（旧版用 rand32 % N，值域分布与上游不同）。12 组 query/khronos 对拍与上游逐字节一致。
+//   ② 分类/首页在「系统 DNS 只返回 IPv6」的环境全部 EAI_AGAIN —— 新增 DoH 动态解析（223.5.5.5 / doh.pub，缓存 10min）
+//      并把内置 IPv4 与解析结果合并；httpRequest 增加 ipMap，让 30x 跳转沿用同一 IP（旧版直连后一跳回域名又撞 DNS 失败）。
+//   ③ 分类页总页数改为读站点 loaderData.pagination（total/totalPages/pageSize），不再 list.length>=12 猜 page+1（第 1 页给 2 页、第 2 页给 3 页）。
+//   另：App 搜索独有的剧集（官网无 _ROUTER_DATA）详情不再报「红果页面没有路由数据」，直接用 App 分集并回填搜索缓存的剧名/封面；
+//   play 返回补单值 url（部分宿主只读 url）；宿主内嵌执行（无 __filename）时跳过独立流进程、直接同进程监听，播放取址 4s → 9ms。
+// @version 2.4.9
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果.js
 // @dependencies
 // 说明：只依赖 Node 内置模块（crypto/zlib/http/https/fs/os/path/dgram/child_process），无需 axios/cheerio；无需同目录《红果短剧-代理.py》。详情页/play() 预热、模型短缓存、CDN 保活、首 Range 复用 moov 探测缓存以降低加载延迟；每 6 小时定时清扫内存缓存、日志与历史视频临时文件。
@@ -2034,7 +2044,16 @@ function httpRequest(url, options = {}) {
       // v2.4.1：支持 IP 直连 + SNI（域名 DNS 失败时兜底）；headers.Host 需调用方一并指定。
       if (options.servername) reqOptions.servername = options.servername;
       if (options.agent) reqOptions.agent = options.agent;
-      const req = mod.request(u, reqOptions, (res) => {
+      // v2.4.9：ipMap 让 IP 直连在 30x 跳转后仍复用同一 IP（否则跳回域名再次撞 DNS 失败）。
+      let reqTarget = u;
+      const mappedIp = options.ipMap && u.hostname ? options.ipMap[u.hostname] : '';
+      if (mappedIp) {
+        if (!Object.keys(headers).some(k => k.toLowerCase() === 'host')) headers.Host = u.host;
+        reqOptions.servername = u.hostname;
+        reqTarget = new URL(u.toString());
+        reqTarget.hostname = String(mappedIp);
+      }
+      const req = mod.request(reqTarget, reqOptions, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hopsLeft > 0) {
           res.resume();
           doRequest(new URL(res.headers.location, u).toString(), hopsLeft - 1);
@@ -2767,13 +2786,19 @@ async function ensureStreamService() {
   if (_streamSpawnPromise) return await _streamSpawnPromise;
   if (!HG_PROXY_BASE) {
     _streamSpawnPromise = (async () => {
+    let spawnedOk = false;
     try {
+      // v2.4.9：宿主内嵌（vm / 打包执行）时没有 __filename，spawn 必然失败，
+      // 直接跳过独立进程，落回同进程监听，省掉 4 秒空等和一条误导性 warn。
+      const scriptPath = typeof __filename === 'string' && __filename ? __filename : '';
+      if (!scriptPath) throw new Error('宿主未提供 __filename，改用同进程流服务');
+      spawnedOk = true;
       const { spawn } = require('child_process');
       let logFd = null;
       try {
         logFd = fs.openSync(HG_PROXY_LOG, 'a');
       } catch (_) { logFd = null; }
-      const child = spawn(process.execPath, [__filename, '--hg-stream', String(HG_PROXY_PORT)], {
+      const child = spawn(process.execPath, [scriptPath, '--hg-stream', String(HG_PROXY_PORT)], {
         detached: true,
         stdio: logFd != null ? ['ignore', logFd, logFd] : 'ignore',
         env: process.env,
@@ -2784,9 +2809,12 @@ async function ensureStreamService() {
     } catch (err) {
       await log('warn', `[hg][stream] 独立流服务拉起失败: ${err.message}`);
     }
-    for (let i = 0; i < 16; i++) {
-      await new Promise(r => setTimeout(r, 250));
-      if (await pingStream()) return true;
+    // 独立进程没起来就不用等（同进程监听是毫秒级）。
+    if (spawnedOk) {
+      for (let i = 0; i < 16; i++) {
+        await new Promise(r => setTimeout(r, 250));
+        if (await pingStream()) return true;
+      }
     }
     // 兜底：同进程内直接监听（至少同机、当前进程存活期间可用）
     try {
@@ -3078,6 +3106,39 @@ function responsePayload(response) {
 // v2.4.1：hongguoduanju.com 的 DNS 常只返回 IPv6（无 IPv6 出口时全部 EAI_AGAIN），
 // 但这些 IPv4 前端 + SNI 直连实测可用（200 + _ROUTER_DATA）。
 const HG_DIRECT_IPV4 = (process.env.DUANJU_DIRECT_IPV4 || '59.36.102.123,183.36.42.107').split(',').map(s => s.trim()).filter(Boolean);
+// v2.4.9：系统 DNS 只返回 IPv6（无 IPv6 出口）时 Node 直接 EAI_AGAIN。
+// 写死的 IPv4 会随 CDN 漂移失效，改为 DoH 动态解析（阿里 223.5.5.5 / dnspod），与内置 IP 合并后缓存 10 分钟。
+const HG_DOH_ENDPOINTS = [
+  'https://223.5.5.5/resolve?type=A&name=',
+  'https://doh.pub/dns-query?type=A&name=',
+];
+let _siteIpCache = { ips: [], expires: 0 };
+async function resolveSiteIps(host = 'hongguoduanju.com', force = false) {
+  const now = Date.now();
+  if (!force && _siteIpCache.ips.length && now < _siteIpCache.expires) return _siteIpCache.ips;
+  const seed = HG_DIRECT_IPV4.slice();
+  for (const base of HG_DOH_ENDPOINTS) {
+    try {
+      const response = await httpRequest(base + encodeURIComponent(host), {
+        method: 'GET', headers: { Accept: 'application/dns-json' }, timeout: 8000,
+      });
+      const body = responsePayload(response);
+      const raw = Buffer.isBuffer(body) ? body.toString('utf8') : String(body || '');
+      const json = JSON.parse(raw || '{}');
+      const ips = (Array.isArray(json && json.Answer) ? json.Answer : [])
+        .filter(a => Number(a && a.type) === 1 && /^\d+\.\d+\.\d+\.\d+$/.test(String((a && a.data) || '')))
+        .map(a => String(a.data));
+      if (ips.length) {
+        for (const ip of ips) if (!seed.includes(ip)) seed.push(ip);
+        break;
+      }
+    } catch (error) {
+      logStderr('info', `[hg][doh] ${host} 解析失败: ${error.message || error}`);
+    }
+  }
+  _siteIpCache = { ips: seed, expires: now + 10 * 60 * 1000 };
+  return seed;
+}
 function directIpUrl(url, ip) {
   try {
     const u = new URL(url);
@@ -3113,7 +3174,9 @@ async function getPageRaw(url, attempts = PAGE_ATTEMPTS) {
     }
   }
   // v2.4.1：域名请求全失败（多为 DNS 只返回 IPv6）→ IP 直连 + SNI 兜底。
-  for (const ip of HG_DIRECT_IPV4) {
+  // v2.4.9：IP 列表由 DoH 动态补齐（内置 IP 可能已漂移），并让跳转沿用同一 IP。
+  const directIps = await resolveSiteIps();
+  for (const ip of directIps) {
     const d = directIpUrl(url, ip);
     if (!d) break;
     try {
@@ -3125,6 +3188,7 @@ async function getPageRaw(url, attempts = PAGE_ATTEMPTS) {
           'Cache-Control': 'no-cache', Host: d.host,
         },
         servername: d.servername,
+        ipMap: { [d.host]: ip },
         timeout: 15000,
       });
       const status = Number(response?.status ?? response?.statusCode ?? 0);
@@ -3463,6 +3527,38 @@ function routeOf(id, page, extend = {}) {
   return `${path}?page=${page}`;
 }
 
+
+// v2.4.9：分类/榜单页的 loaderData 里自带权威分页信息
+// （loaderData.category_$.pagination = {total:800, pageNum:1, pageSize:24, totalPages:34}），
+// 旧代码用 list.length>=12 猜 page+1 会导致第 1 页给 2、第 2 页给 3，翻页器算错总页数。
+function paginationOf(data) {
+  const out = {};
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 5 || out.totalPages) return;
+    const pg = node.pagination;
+    if (pg && typeof pg === 'object') {
+      const totalPages = Number(pg.totalPages ?? pg.total_pages ?? pg.page_count);
+      if (totalPages > 0) {
+        out.totalPages = totalPages;
+        out.pageSize = Number(pg.pageSize ?? pg.page_size) || undefined;
+        out.total = Number(pg.total ?? pg.total_count ?? pg.totalCount) || undefined;
+        return;
+      }
+    }
+    for (const key of Object.keys(node)) walk(node[key], depth + 1);
+  };
+  walk(data, 0);
+  return out;
+}
+
+function categoryResultOf(data, list, page) {
+  const pg = paginationOf(data);
+  const limit = pg.pageSize || 20;
+  const pagecount = pg.totalPages || (list.length >= 12 ? page + 1 : page);
+  const total = pg.total || ((page - 1) * limit + list.length + (pagecount > page ? 1 : 0));
+  return { page, pagecount, limit, total, list };
+}
+
 async function loadCategory(page, id, extend) {
   const url = routeOf(id, page, extend);
   const cacheKey = `${page}|${url}`;
@@ -3488,7 +3584,7 @@ async function loadCategory(page, id, extend) {
     // 路由键会随官网版本变化；Python 版本会遍历整个状态树，这里保持同样的兜底。
     if (!list.length) list = collectItems(data);
     if (!list.length) extractHtmlItems(html, list, new Set(list.map((item) => item.vod_id)));
-    const result = { page, pagecount: list.length >= 12 ? page + 1 : page, limit: 20, total: list.length >= 12 ? 999 : list.length, list };
+    const result = categoryResultOf(data, list, page);
     if (list.length) setCategoryPageCache(cacheKey, result);
     return result;
   }
@@ -3496,7 +3592,7 @@ async function loadCategory(page, id, extend) {
   // recommendList 改名或嵌套层级变化的页面版本。
   const list = collectItems(data);
   if (!list.length) extractHtmlItems(html, list, new Set(list.map((item) => item.vod_id)));
-  const result = { page, pagecount: list.length >= 12 ? page + 1 : page, limit: 20, total: list.length >= 12 ? 999 : list.length, list };
+  const result = categoryResultOf(data, list, page);
   if (list.length) setCategoryPageCache(cacheKey, result);
   return result;
 }
@@ -3671,24 +3767,29 @@ async function detail(params, context) {
       // v2.4.2：appVideoDetail 内含 directory/all_items 兜底；若走兜底，元数据为空，
       // 用 SSR 详情补齐剧名/封面/简介，只替换分集列表（PR#146 场景）。
       const appDetail = await appVideoDetail(id);
+      const meta = _appSeriesMeta.get(id) || {};
+      const appCount = appDetail && Array.isArray(appDetail.vid_list) ? appDetail.vid_list.length : 0;
       let series;
-      if (appDetail && appDetail.vid_list && appDetail.vid_list.length > 3) {
-        if (appDetail.series_name || appDetail.series_cover) {
-          series = { ...appDetail, series_id: id, celebrities: [] };
-        } else {
-          let ssr = {};
-          try {
-            const data = await pageData(`${SITE}/detail?series_id=${encodeURIComponent(id)}`);
-            const fetched = seriesFromDetailPage(detailPageFrom(data));
-            if (fetched && typeof fetched === 'object') ssr = fetched;
-          } catch (_) { /* SSR 仅用于补元数据，失败不阻断完整分集 */ }
-          // 只取分集字段，避免 appDetail 的空剧名/封面覆盖 SSR 元数据。
-          series = {
-            ...ssr, series_id: id, celebrities: ssr.celebrities || [],
-            episode_cnt: appDetail.episode_cnt, vid_list: appDetail.vid_list,
-            episodes: appDetail.episodes,
-          };
-        }
+      // v2.4.9：App 通道只要有分集就直接用它，不再强求官网 SSR——
+      // App 搜索独有的剧集（episode_cnt=0 的短视频 / 已被官网下架）在官网上没有 _ROUTER_DATA，
+      // 旧逻辑会抛「红果页面没有路由数据」导致详情页整条失败。
+      if (appCount > 0) {
+        let ssr = {};
+        try {
+          const data = await pageData(`${SITE}/detail?series_id=${encodeURIComponent(id)}`);
+          const fetched = seriesFromDetailPage(detailPageFrom(data));
+          if (fetched && typeof fetched === 'object') ssr = fetched;
+        } catch (_) { /* SSR 仅用于补元数据，失败不阻断 App 分集 */ }
+        series = {
+          ...ssr,
+          series_id: id,
+          series_name: text(appDetail.series_name || ssr.series_name || meta.name),
+          series_cover: text(appDetail.series_cover || ssr.series_cover || meta.cover),
+          series_intro: text(appDetail.series_intro || ssr.series_intro || meta.intro),
+          celebrities: ssr.celebrities || [],
+          episode_cnt: appDetail.episode_cnt, vid_list: appDetail.vid_list,
+          episodes: appDetail.episodes,
+        };
         cacheSeriesDetail(id, series);
       } else {
         const data = await pageData(`${SITE}/detail?series_id=${encodeURIComponent(id)}`);
@@ -3711,7 +3812,7 @@ async function detail(params, context) {
       }));
       list.push({
         vod_id: id,
-        vod_name: text(series.series_name || series.series_title || series.title),
+        vod_name: text(series.series_name || series.series_title || series.title) || `剧集 ${id}`,
         vod_pic: normalizeCoverUrl(series.series_cover || series.cover || series.cover_url),
         vod_year: '', vod_area: '', vod_director: '', vod_actor: actors.join(','),
         vod_content: text(series.series_intro || series.description || series.intro), vod_remarks: text(series.episode_right_text || series.heatText),
@@ -4732,7 +4833,7 @@ async function play(params, context) {
     if (!rawId) throw new Error('playId 不能为空');
     await log('info', `[hg][play] 入口 playId=${rawId} flag=${flag} from=${context?.from || 'web'}`);
     if (/^https?:\/\//i.test(rawId)) {
-      return { urls: [{ name: flag, url: rawId }], flag, header: { 'User-Agent': MEDIA_UA }, parse: 0 };
+      return { url: rawId, urls: [{ name: flag, url: rawId }], flag, header: { 'User-Agent': MEDIA_UA }, parse: 0 };
     }
     const token = parseEpisodeToken(rawId);
     // v2.3.0：vid 允许纯数字或 v1_ 加密格式（APK videoId 字段为 String）。
@@ -4757,6 +4858,8 @@ async function play(params, context) {
     }
     await log('info', `[hg][play] vid=${token.kind === 'video' ? token.videoId : token.seriesId} 1080P 流地址 → ${url}`);
     return {
+      // v2.4.9：部分宿主只读单条 url，双字段输出（url 与 urls[0] 保持一致）。
+      url,
       urls: [{ name: `${requestedQuality}P`, url }],
       flag,
       header: { 'User-Agent': MEDIA_UA, Referer: 'https://novel.snssdk.com/' },
@@ -4764,7 +4867,7 @@ async function play(params, context) {
     };
   } catch (err) {
     await log('error', `[hg][play] 失败: ${err.message || err}`);
-    return { urls: [], flag, header: {}, parse: 0 };
+    return { url: '', urls: [], flag, header: {}, parse: 0 };
   }
 }
 
@@ -4777,35 +4880,541 @@ async function playSafe(params, context) {
   try {
     const result = await play(params, context);
     // 再校验一次结构，杜绝任何非对象返回值流向宿主。
-    if (result && typeof result === 'object' && !Array.isArray(result) && Array.isArray(result.urls)) return result;
+    if (result && typeof result === 'object' && !Array.isArray(result) && Array.isArray(result.urls)) {
+      if (!result.url) {
+        const first = result.urls.find(x => x && x.url);
+        if (first) result.url = first.url;
+      }
+      return result;
+    }
     throw new Error('play 返回结构异常');
   } catch (err) {
     try { await log('error', `[hg][playSafe] 兜底: ${err && err.message ? err.message : err}`); } catch (_) { /* ignore */ }
-    return { urls: [], flag: '1080P', header: {}, parse: 0 };
+    return { url: '', urls: [], flag: '1080P', header: {}, parse: 0 };
   }
+}
+
+/* ==================== App 搜索兜底（官网 403 / 444 / HTML 拦截） ====================
+ * 上游 0.16.35（#212「修复搜索 HTTP 444 与分页」）与 0.16.37（#223「恢复网站异常时的搜索、
+ * 翻页及剧集详情加载」）：官网 /api/search/result 会被 Cloudflare 拦成 HTTP 403 / 444，
+ * 或直接返回 HTML 拦截页。此时搜索必须切到 App 接口 /reading/bookapi/search/tab/v，
+ * 并带完整 v3 签名头（x-gorgon / x-helios / x-medusa），否则服务端静默返回空体。
+ * 参考 N3urda/hongguoTV Signer.kt / SearchPayload.kt / ContentRepository.appSearch（GPL-3.0-only）。
+ */
+const APP_SEARCH_API = 'https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v';
+const SEARCH_UA = 'com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)';
+// App 搜索的版本上下文与播放不同：上游 appSearch 把 version_code 系列固定回 72232 / 7.2.2.32。
+const SEARCH_DEVICE = {
+  device_platform: 'android', os: 'android', ssmix: 'a', cdid: '',
+  channel: 'update_64', aid: '8662', app_name: 'novelread',
+  version_code: '72232', version_name: '7.2.2.32', manifest_version_code: '72232', update_version_code: '72232',
+  resolution: '1280*2772', dpi: '520', device_type: '25053RT47C', device_brand: 'Redmi',
+  language: 'zh', os_api: '36', os_version: '16', ac: 'wifi', host_abi: 'arm64-v8a',
+  dragon_device_type: 'phone', pv_player: '72232', iid: '', device_id: '',
+};
+const SEARCH_TAB_SHORT = Number(process.env.HG_SEARCH_TAB) || 11;
+const SEARCH_CURSOR_TTL = 300000;
+const _appSearchCursors = new Map();
+// v2.4.9：App 搜索拿到的剧名/封面/简介按 series_id 缓存，供 App 独有剧集（官网无路由数据）补齐元数据。
+const _appSeriesMeta = new Map();
+
+function v3le32(v) { const b = Buffer.alloc(4); b.writeUInt32LE(u32(v)); return b; }
+function v3be32(v) { const b = Buffer.alloc(4); b.writeUInt32BE(u32(v)); return b; }
+function reverseBits8(n) {
+  let v = n & 255, out = 0;
+  for (let i = 0; i < 8; i++) { out = (out << 1) | (v & 1); v >>= 1; }
+  return out & 255;
+}
+// Kotlin URLEncoder.encode(value,"UTF-8")：仅字母数字与 -_.* 保留，空格转 %20。
+function v3Quote(v) {
+  return encodeURIComponent(String(v == null ? '' : v))
+    .replace(/[!'()]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+function v3EncodeQuery(values) {
+  return Object.entries(values).map(([k, v]) => `${v3Quote(k)}=${v3Quote(v)}`).join('&');
+}
+/** 上游 Signer.branch：三种哈希分支里只有 branch 0 被 v3 签名采用。 */
+function v3Branch(query, body, ts) {
+  const qsm3 = sm3(Buffer.from(query, 'utf8'));
+  const bodyMd5 = body && body.length ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16);
+  const iv = getIv(getIv(getIv(0x20230928, qsm3), bodyMd5), v3le32(ts));
+  const low = iv & 15;
+  return low - (((low * 171) >> 9) * 3);
+}
+/** x-gorgon（40 字节 hex：8404 + rand + 0x40 0x01 + 20 字节密文） */
+function gorgonSign(query, body, ts, random) {
+  const qmd5 = crypto.createHash('md5').update(Buffer.from(query, 'utf8')).digest();
+  const bmd5 = body && body.length ? crypto.createHash('md5').update(body).digest() : Buffer.alloc(16);
+  const input = Buffer.concat([
+    qmd5.subarray(0, 4), bmd5.subarray(0, 4), Buffer.alloc(4), v3le32(67503104), v3be32(ts),
+  ]);
+  const key = [0x4a, 0x40, 0x16, (random >> 8) & 255, 0x47, 0x6c, 1, random & 255];
+  const s = new Int32Array(256);
+  for (let i = 0; i < 256; i++) s[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i++) { j = (j + s[i] + key[i % 8]) & 255; s[i] = s[j]; }
+  j = 0;
+  const out = Buffer.alloc(input.length);
+  for (let n = 0; n < input.length; n++) {
+    const i = n + 1;
+    j += s[i];
+    const y = s[j & 255];
+    s[i] = y;
+    out[n] = input[n] ^ s[(y + y) & 255];
+  }
+  for (let i = 0; i < out.length; i++) {
+    const value = ((out[i] >>> 4) | (out[i] << 4)) & 255;
+    const next = out[i + 1 < out.length ? i + 1 : 0];
+    out[i] = (~(reverseBits8((next ^ value) & 255) ^ 20)) & 255;
+  }
+  return Buffer.concat([Buffer.from([0x84, 0x04, random & 255, (random >> 8) & 255, 0x40, 0x01]), out]).toString('hex');
+}
+// MASK64 / rotr64 复用文件顶部 Simon 段（L1777+）里的同名定义
+/** x-helios（34 轮 Feistel，明文 "${ts}-1588093228-8662"） */
+function heliosSign(ts) {
+  const random = crypto.randomBytes(4).readUInt32LE(0);
+  const hexAscii = Buffer.from(
+    crypto.createHash('md5').update(Buffer.concat([v3le32(random), Buffer.from('8662')])).digest('hex'), 'ascii');
+  const words = [];
+  for (let i = 0; i < 4; i++) words.push(hexAscii.readBigUInt64LE(i * 8));
+  const table = [words[0]];
+  let b0 = words.shift();
+  let b8 = words.shift();
+  for (let i = 0; i < 34; i++) {
+    let x8 = ((rotr64(b8, 8) + b0) & MASK64) ^ BigInt(i);
+    words.push(x8);
+    x8 = x8 ^ rotr64(b0, 61);
+    table.push(x8);
+    b0 = x8;
+    b8 = words.shift();
+  }
+  const plain = Buffer.from(`${ts}-1588093228-8662`, 'utf8');
+  const padding = 16 - (plain.length % 16);
+  const data = Buffer.concat([plain, Buffer.alloc(padding, padding)]);
+  const parts = [v3le32(random)];
+  for (let at = 0; at < data.length; at += 16) {
+    let a = data.readBigUInt64LE(at);
+    let b = data.readBigUInt64LE(at + 8);
+    for (let i = 0; i < 34; i++) {
+      b = table[i] ^ ((a + rotr64(b, 8)) & MASK64);
+      a = b ^ rotr64(a, 61);
+    }
+    const block = Buffer.alloc(16);
+    block.writeBigUInt64LE(a, 0);
+    block.writeBigUInt64LE(b, 8);
+    parts.push(block);
+  }
+  return Buffer.concat(parts).toString('base64');
+}
+// ---- v3 medusa：与上游 buildMedusa 逐字节对齐（proto/varint/xmxor/keyHash 均为上游实现，勿按"看得懂"改写）----
+function v3mdLe32(value) { const b = Buffer.alloc(4); b.writeUInt32LE(Number(value) >>> 0); return b; }
+function v3mdVarint(value) { let n = BigInt(value); const out = []; while (n > 127n) { out.push(Number((n & 127n) | 128n)); n >>= 7n; } out.push(Number(n)); return Buffer.from(out); }
+function v3mdZigzag(value) { const n = BigInt(value); return n < 0n ? ((-n) * 2n - 1n) : n * 2n; }
+function v3mdField(tag, value, type = 'string') {
+  if (value === undefined || value === null || value === '') return Buffer.alloc(0);
+  if (type === 'bytes' || type === 'string' || type === 'message') {
+    const body = type === 'bytes' ? Buffer.from(value) : type === 'message' ? value : Buffer.from(String(value));
+    return Buffer.concat([v3mdVarint((BigInt(tag) << 3n) | 2n), v3mdVarint(body.length), body]);
+  }
+  if (type === 'float') { const body = Buffer.alloc(4); body.writeFloatLE(Number(value)); return Buffer.concat([v3mdVarint((BigInt(tag) << 3n) | 5n), body]); }
+  return Buffer.concat([v3mdVarint(BigInt(tag) << 3n), v3mdVarint(type === 'sint' ? v3mdZigzag(value) : value)]);
+}
+function v3mdProto(fields) { return Buffer.concat(fields.map(([tag, value, type]) => v3mdField(tag, value, type))); }
+function v3mdDeviceProto(deviceId, version) {
+  return v3mdProto([[1, 1, 'sint'], [2, 2, 'sint'], [3, '8662'], [4, deviceId], [5, 'Ai6svO3PyrwDOUSmO6ZcResxu'], [6, '!noperm!'], [7, -888888, 'sint'], [8, -888888, 'sint'], [9, 3, 'sint'], [10, -888888, 'sint'], [11, '!notset!'], [12, 'Asia/Shanghai,8'], [13, 'zh_CN'], [14, 4, 'sint'], [16, 255.24993896484375, 'float'], [17, 35.58599090576172, 'float'], [18, 3.467449188232422, 'float'], [19, 3.467449188232422, 'float'], [20, 255.1754913330078, 'float'], [21, 42.17544174194336, 'float'], [22, '16'], [23, 41, 'sint'], [24, 36, 'sint'], [25, 1728388016635, 'sint'], [26, 1728388016635, 'sint'], [27, 1728388016635, 'sint'], [28, 1728388016637, 'sint'], [29, -1, 'sint'], [30, '25053RT47C'], [31, 'Redmi'], [32, '25053RT47C'], [33, '25053RT47C'], [34, 'Xiaomi'], [35, 'Redmi'], [36, 'Redmi'], [38, 31, 'sint']]);
+}
+function v3mdXmxor(data, key) {
+  const encoded = Buffer.alloc(data.length);
+  for (let i = 0; i < data.length; i += 1) {
+    const at = (i * 4) & 28; const d0 = key[at], d1 = key[at + 1];
+    let d2 = ((((data[i] << 4) | (data[i] >>> 4)) & 255) + d0);
+    d2 = (~d2) ^ d1;
+    d2 = ((d2 & 255) << 3) | ((d2 & 255) >>> 5); d2 &= 255;
+    d2 = (d2 + d1) & 255;
+    d2 = (d2 ^ d0) & 255;
+    encoded[data.length - i - 1] = (~d2) & 255;
+  }
+  let last = encoded[encoded.length - 1] ^ encoded[encoded.length - 2];
+  const first = encoded[0];
+  encoded[0] = (~last + first) & 255;
+  encoded[1] = ((encoded[0] ^ encoded[encoded.length - 1] ^ 254) + encoded[1]) & 255;
+  encoded[2] = (encoded[2] + ((last - first) ^ (((encoded[1] << 3) | (encoded[1] >>> 5)) & 255) ^ 2)) & 255;
+  for (let i = 0; i < encoded.length - 4; i += 1) {
+    const temp = (((encoded[i + 2] << 3) | (encoded[i + 2] >>> 5)) & 255) ^ encoded[i + 1] ^ (i + 3);
+    encoded[i + 3] = (~temp + encoded[i + 3]) & 255;
+  }
+  encoded[encoded.length - 1] ^= encoded[encoded.length - 2];
+  let sum = 0; for (let i = 0; i < encoded.length - 1; i += 1) sum += encoded[i + 1];
+  encoded[0] = ((encoded[0] ^ encoded[1]) + sum) & 255;
+  return encoded;
+}
+function v3mdKeyHash(signKey, random) {
+  const input = Buffer.concat([signKey, v3mdLe32(random), signKey]);
+  const hash = sm3(input);
+  const d1 = (random >> 16) & 255;
+  let d2 = ((d1 << 11) | (random >>> 24)) ^ (d1 >> 5) ^ d1;
+  d2 = (~d2) >>> 0;
+  return [hash, v3mdLe32(d2)];
+}
+function v3mdU32(value) { return Number(value) >>> 0; }
+
+function v3mdRor32(value, count) { const n = count & 31; const x = v3mdU32(value); return v3mdU32((x >>> n) | (x << (32 - n))); }
+
+function v3mdRol32(value, count) { const n = count & 31; const x = v3mdU32(value); return v3mdU32((x << n) | (x >>> (32 - n))); }
+
+function v3mdSumMd5(data) { let check = 0x20220420; for (let i = 0; i < 12; i += 1) { const temp = (i & 1) === 0 ? (check >>> 3) ^ check : (check >>> 5) ^ check; check = (i & 1) === 0 ? data[i] ^ (check << 7) : data[i] | (check << 11); if ((i & 1) !== 0) check = ~check; check = v3mdU32(check ^ temp); } return v3mdU32((check | 4) ^ 0x1000000); }
+
+const V3MD_SV = [0xa7aefe20,0x7149f1d6,0x47e4ca07,0xe9b58f67,0x93b924de,0xc614d0f5,0x38afe0ef,0xb2bbad73,0xe24444c3,0x9d3aec9b,0xdf7b37e4,0xd8b16d40,0xf8ac31b8,0x76b9a90b,0x31d833ee,0x953fce64,0x353595a4,0x4609c13b,0x36925008,0x8c6d0925,0x5df5c177,0x1cfbf52b,0x8a4fa7f0,0x114ca35e,0x8193f984,0x7a7a8733,0x316ab4d5,0x3c20cfc9,0xa6d84453,0x3a18500c,0x798ec47a,0x97a76b28,0x66c4ff96,0x51716443,0xdd2fc3b,0xb5696da7,0xbbeb3ac5,0x5c53d204,0xd32608ce,0x7279b9ec,0xf4188ecf,0xf7d793db,0x332cc491,0xab76ae15,0x9bebe727,0x18a01384,0x5be9f8a7,0x5f90a754,0x39b663c0,0x36673c83,0x7c92f514,0x9d7d94d7,0xe2e8d9aa,0x5f7e9ea9,0x7abd4551,0x569e05da,0x40a25632,0x3df5a9a5,0xbab37d80,0x454286dc,0x3f5d4e78,0x3d7b75d,0xb1fe4af7,0xa5ab26a3];
+
+const V3MD_ORDERS = Buffer.from('0f0704000908030a060b050d0e010c020f05080c0009020103070e060b0a0d04060500070c000a04080f010b0d09020e060b02050403080101070a000d0c090e0d070e0f0b0208030c0509010004060a0d0902060f0b0a040807000c0503010e0c090f07060f030e020d0405010b0a000c050a090e0802040407030f01060b000b0f0408020a0700090d06010e03050c0b060a0508020c03070f0e090d0001040906080f050800040a0b030d01020c0e090d0c0604070a03030f00080105020e01000d0f090a0b0e0402080703060c0501080a0c0f0905060b000304020e070d04080f000c0f0e0d0a01060207090503040205080d0b0a0606000e0f070c09030a08040f000b01060d0c0709030e05020a070b050f00020e0108030d0c0609040d070f08050f06040b0a0e0c090002030d0c020704010b0e0e08060f09050003','hex');
+function v3mdMd5Step(kind, a, b, c, d, m, shift, constant) { let f; if (kind === 0) f = (b & c) | ((~b) & d); else if (kind === 1) f = (b & d) | (c & (~d)); else if (kind === 2) f = b ^ c ^ d; else f = c ^ (b | (~d)); return v3mdU32(b + v3mdRol32(v3mdU32(a + f + m + constant), shift)); }
+function v3mdMd5Sum(message, countV2, orders, countV1) {
+    const sv = V3MD_SV.map((value) => v3mdRor32(value, countV1)); const start = [v3mdRor32(0x79e0f2fb, countV2), v3mdRor32(0xc8b52570, countV2), v3mdRor32(0xebc2f8cd, countV2), v3mdRor32(0x7c104d93, countV2)]; const endCount = (countV2 + 6) & 255; const end = [v3mdRor32(0x19be4866, endCount), v3mdRor32(0xe85986b4, endCount), v3mdRor32(0xe19b326e, endCount), v3mdRor32(0x71d1d7d4, endCount)]; const m = []; for (let i = 0; i < 16; i += 1) m.push(message.readUInt32LE(i * 4)); let [a,b,c,d] = start;
+    const run = (kind, order, shifts, offset) => { for (let i = 0; i < 16; i += 1) { const phase = i & 3; const next = phase === 0 ? v3mdMd5Step(kind,a,b,c,d,m[orders[offset + i]],shifts[i],sv[offset + i]) : phase === 1 ? v3mdMd5Step(kind,d,a,b,c,m[orders[offset + i]],shifts[i],sv[offset + i]) : phase === 2 ? v3mdMd5Step(kind,c,d,a,b,m[orders[offset + i]],shifts[i],sv[offset + i]) : v3mdMd5Step(kind,b,c,d,a,m[orders[offset + i]],shifts[i],sv[offset + i]); if (phase === 0) a = next; else if (phase === 1) d = next; else if (phase === 2) c = next; else b = next; } };
+    run(0, orders, [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22], 0);
+    run(1, orders, [5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20], 16);
+    run(2, orders, [4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23], 32);
+    run(3, orders, [6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21], 48);
+    const ret = Buffer.alloc(16); ret.writeUInt32LE(v3mdU32((start[0] + a) ^ end[0]), 0); ret.writeUInt32LE(v3mdU32((start[1] + b) ^ end[1]), 4); ret.writeUInt32LE(v3mdU32((start[2] + c) ^ end[2]), 8); ret.writeUInt32LE(v3mdU32((start[3] + d) ^ end[3]), 12); return Buffer.concat([ret, v3mdLe32(v3mdSumMd5(ret))]);
+}
+
+
+
+function v3mdBranch2F13(iv, querySm3, bodyMd5, tsBytes, khronos) { const v = (iv & 13) * 86; const ivV0 = ((v >>> 15) & 255) + ((v >>> 8) & 255); const n1 = [0x8980f29b,0xeb549c7f,0xb08726db,0xd40cb5e6,0xe8f559e4][ivV0]; const countV1 = (n1 + khronos + 1) & 255; const countV2 = v3mdU32(n1 + khronos); const shift = (countV2 + 5) & 7; const seed = [0x84,0x96,0x77,0x9d,0xd4,0x15,0x0b,0xf8]; const pad = Buffer.from(seed.map((value) => ((value | (value << 8)) >> shift) & 255)); const input = Buffer.concat([querySm3,bodyMd5,tsBytes,pad,Buffer.from('a0010000','hex')]); return v3mdMd5Sum(input,countV2,V3MD_ORDERS.subarray(ivV0 << 6,(ivV0 + 1) << 6),countV1); }
+
+function v3mdBxor(a, b) { const out = Buffer.alloc(Math.min(a.length, b.length)); for (let i = 0; i < out.length; i += 1) out[i] = a[i] ^ b[i]; return out; }
+
+function v3mdQueryBodyTs(querySm3, bodyMd5, tsBytes, khronos) {
+    const iv = getIv(getIv(getIv(0x20230928, querySm3), bodyMd5), tsBytes); const low = iv & 15; const ivV0 = (low * 171) >> 9; const branch = low - ivV0 * 3;
+    if (branch === 2) return v3mdBranch2F13(iv, querySm3, bodyMd5, tsBytes, khronos);
+    if (branch !== 0) return Buffer.concat([querySm3.subarray(0, 16), bodyMd5, v3mdLe32(v3mdSumMd5(Buffer.concat([querySm3, bodyMd5]))) ]);
+    const ivV1List = [0xc4a78580, 0xb3c0fd39, 0xc58c5686, 0xc9aa3ba7, 0xf5a7adf2, 0x963c2ed1]; const ivV1 = ivV1List[ivV0]; const countV1 = (ivV1 + khronos + 1) & 255; const countV2 = v3mdU32(ivV1 + khronos);
+    const tt02 = [0xebb64faf,0x7aadcc2,0xcf3187bf,0xe01138ff,0x6d0bfcff,0x5a30a3be,0xb41ad638,0x34180eb8,0xf233eb6f,0xb1a584cc,0xccc30dc7,0x47d1db51,0xd55653de,0x70a84fa1,0x57473c12,0xf76f0288,0x2c077f0a,0xda0dcad0,0xfbb86f6c,0xfdc4cf00,0x688a020d,0xe676c6a6,0x8cd6338b,0x1a3c8d0e,0xcce8b06b,0x6ad0ed0b,0xa0522717,0xdc71ac83,0x2285db71,0xd5b4dda6,0x736f8650,0x6560306c,0x617ce2a6,0xe423417e,0xa40e143,0x544e4032,0x88dffb2a,0x716c1ae0,0x4c467a88,0x5b23bb3,0xe1d0b866,0xbaa3dcb8,0xae3374d3,0xc3381a50,0x1702f75b,0xfe6da368,0xf0b4cf48,0x4e0ffbb8,0x72aad10d,0x26c53a3d,0xf2bce0f6,0xb4557581,0x4a257fdd,0x8c3182a2,0xab0b3b86,0x3d5dfb14,0x4f103634,0xd37b52d7,0x444eff16,0xeb0a33d1,0x6ca86f6e,0x284ba7,0x8387cfa,0x5fb37586];
+    const tt = tt02.map((value) => v3mdRor32(value, countV1)); const n0 = (countV2 + 2) & 7; const seed = [0xfa,0x45,0x61,0xd7]; const pad = Buffer.from(seed.map((value) => ((value | (value << 8)) >> n0) & 255));
+    const data = Buffer.concat([querySm3, bodyMd5, tsBytes, pad, Buffer.from('00000000000001a0','hex')]); const di = []; for (let i = 0; i < data.length; i += 4) di.push(data.readUInt32BE(i)); let di0 = di[0]; for (let i = 0; i < 112; i += 1) { const di1 = di[i + 1]; const di14 = di[i + 14]; const r1 = v3mdRol32(di1, 14) ^ v3mdRol32(di1, 25) ^ (di1 >>> 3); const r2 = v3mdRol32(di14, 13) ^ v3mdRol32(di14, 15) ^ (di14 >>> 10); di.push(v3mdU32(di0 + di[i + 9] + r1 + r2)); di0 = di1; }
+    const init = [0x7aba4fc8,0x67166507,0x6403fa00,0x340f512f,984304912,3005047866,2874125293,2152413264].map((v) => v3mdRor32(v, countV2 & 31)); const chosen = [[101,5,7,6,3,2,1,0,5,4,3],[96,0,6,7,5,3,2,1,5,4,4],[96,7,6,2,1,4,0,5,4,3,5],[99,3,6,2,4,5,1,0,0,7,6],[96,0,5,6,7,3,1,2,5,4,4],[100,2,0,3,5,4,6,7,2,1,5]][ivV0]; let d = init.slice(); for (let i = 0; i < chosen[0]; i += 1) { const base = ivV1 + i; const n0v = di[base & 127]; const n1 = ((d[chosen[3]] ^ d[chosen[4]]) & d[chosen[1]]) ^ d[chosen[3]]; const n2 = v3mdRol32(d[chosen[1]],26)^v3mdRol32(d[chosen[1]],21)^v3mdRol32(d[chosen[1]],7); const n4 = v3mdU32(n0v+n1+n2+tt[base&63]+d[chosen[5]]); const n5=v3mdRol32(d[chosen[2]],30)^v3mdRol32(d[chosen[2]],19)^v3mdRol32(d[chosen[2]],10); const n6=(d[chosen[2]]&d[chosen[6]])|((d[chosen[2]]|d[chosen[6]])&d[chosen[7]]); const n7=v3mdU32(n5+n6); const old=d[chosen[9]]; d.unshift(d.pop()); d[chosen[10]]=v3mdU32(n7+n4); d[chosen[8]]=v3mdU32(old+n4); }
+    const ret = Buffer.alloc(32); for (let i = 0; i < 8; i += 1) ret.writeUInt32BE(v3mdU32(d[i]+init[i]), i*4); const folded = v3mdBxor(ret.subarray(0,16), ret.subarray(16)); folded.copy(ret,0); return Buffer.concat([ret.subarray(0,16), v3mdLe32(v3mdSumMd5(ret.subarray(0,16)))]);
+}
+
+const V3MD_SBOX = Buffer.from('+n0Ia5xZs0sEXznQOEqRmQBnpiCf9U2Ccybu3xhmgzOAAxn72f6uqqmwUsYL83klTni0NqxdGieeiNu9PGPsSRXBMB/cuFbUbM3KCUPINaPvHvSW0vwOcnuUhNHqRVpiAj/TEoE0K91+5ijypUYTATsh9mE3KSoN7Yyvv51cuyR2D3XkU4nhmI2xmmVwT1RMWKtub4sjxAcRDLrPoKSO2AU9FLLadMPX577Wf95IFj6FkKFVt3dCIsmGUC4X+WQxLJvxbRxEaOPpqJOXyzJX6+Vxaq3AzMfF/WAdoi1Hp+JRaV56zgpBtpWP97mH4DoGEIq1+FvV8LyS/3wvwugbQOwb2r26mJEMsiuDQTRn+wrYdrVGBVlhI3WQhyrjUBVMrLF5667llUcEaPCGPVGLD8qO5LlO8hKCvA7V9+8oJc9bXelqVQLhM76T5/WtnT45JKji+hdX0HoNCDDWuKON/QeaxB5uImSX0h2wv0VmP2zd2yeApxHcpsVS+MC2yFwAc2B7oBkTqsk1SEvTpM2fmfMQREBUfin0Bh+iq6EvPPavhWI2IX9e3yAas7Tm/3KEj2UmlFp36kN4x0rMLBRrxuh0U/zUHM4xcAMYjJY4MonxOl/X+alpt2M3WMI7w3HLnpIBigtNiJu7T21v4P6lSd5WFgntnMEt7oF92XzRLkJbTcGmXepE/UVOG6E/0YnhfS+q26utWcuxzpooyeD2cDlK1/8w9d28VzsRjbLuALbmGlp8+d7EzS6Au7lMpZ+ECMZvQmzwJ+eLOpxR+2chdUExp8ogQyq3v9l68rX4jCwjg0+PYKAEEzcU4wHFY2ZcdIHfWL1okD3SszT0GZMyKdZJrg1L2AeerB4tC0C4crp2EHGo5FYdSP7lwkeR2ocmnR+Ia8CYviUJlzOjhRZef9xuVOn3qcjow3fQgivsAmKKkg4+sA8F8/GWeDiGNhg8JM8KtFPMYWWkx5TVFX5t73kiNRJqjlIGVXtGZFCV4gzt0xcDopuZ6xz8r9Rzafpf9ywev8jh8592gHFIqpStZPuJxmDDMrNN0uBE3V+oscdoIzTJbRJ/t+sVvqnReJOgDJKk10fjisJwqyZBmnmn2BSFj8BvVtCMEbkuPOKdzw7eA11GPs04Qw8zWtkaZWwiO/wwpojqN6K0jY5RnNZA7vn4hPSul+nKCkVnVwQvg1zVxcSCtqORmB9KrJaBbssbCQivGJVJfVTt+hYxOtq4ZvWl8f4QAQZ0zGPffCgl9s6yT4vlvIdpu4YhBwA25wtQWZsc6GJYGWHyvSdeuh3mmUI9DSq13Fsp8C1MU3tqc04/df9LoTUXVXI5INOw/e8C7Hd+5CvbkMEFnnrUUmskEw==','base64');
+
+function v3mdMatrix(bytes) { return Array.from({ length: 4 }, (_v, i) => Array.from(bytes.subarray(i * 4, i * 4 + 4))); }
+
+function v3mdFlat(rows) { return Buffer.from(rows.flat()); }
+
+function v3mdAesMix(rows) { for (let i = 0; i < 4; i += 1) { const t=rows[0][i]^rows[1][i]^rows[2][i]^rows[3][i]; const u=rows[0][i]; const xt=(x)=>((x<<1)^((x&128)?0x1b:0))&255; rows[0][i]^=t^xt(rows[0][i]^rows[1][i]); rows[1][i]^=t^xt(rows[1][i]^rows[2][i]); rows[2][i]^=t^xt(rows[2][i]^rows[3][i]); rows[3][i]^=t^xt(rows[3][i]^u); } }
+
+function v3mdXorBytes(a, b) { const out = Buffer.from(a); for (let i = 0; i < out.length; i += 1) out[i] ^= b[i % b.length]; return out; }
+
+class V3MDAes {
+    constructor(key, khronos) { this.wordSize=khronos&3; this.box=V3MD_SBOX.subarray(this.wordSize*256,(this.wordSize+1)*256); this.con=[[1,0,2,3],[1,3,0,2],[0,1,3,2],[1,0,2,3]][this.wordSize]; this.con2=[[1,0,2,3],[2,0,3,1],[0,1,3,2],[1,0,2,3]][this.wordSize]; this.order=[[0,9,14,11,4,13,2,7,8,1,6,15,12,5,10,3],[0,9,14,15,4,13,2,7,8,1,6,3,12,5,10,11],[0,9,14,7,4,13,2,11,8,1,6,3,12,5,10,15],[0,9,14,11,4,13,2,7,8,1,6,15,12,5,10,3]][this.wordSize]; const init=[0xca025ddc,0x823dc546,0xc9420583,0xc298225f][this.wordSize]; const initial=Buffer.alloc(16); for(let i=0;i<4;i+=1)initial.writeUInt32LE(init,i*4); const mk=v3mdXorBytes(initial,key); const expanded=Buffer.concat([mk,Buffer.alloc(32)]); let rounds=8; for(let i=4;i<12;i+=1){let at=4*(i-1);let a=expanded[at],b=expanded[at+1],c=expanded[at+2],d=expanded[at+3];if((i&3)===0){const t=(u32(init>>((rounds&24)))^this.box[b])&255;b=this.box[c];c=this.box[d];d=this.box[a];a=t;}rounds+=2;expanded[at+4]=a^expanded[at-12];expanded[at+5]=b^expanded[at-11];expanded[at+6]=c^expanded[at-10];expanded[at+7]=d^expanded[at-9];} this.keys=Array.from({length:12},(_v,i)=>Array.from(expanded.subarray(i*4,i*4+4))); }
+    add(rows,key) { for(let i=0;i<4;i+=1) for(let j=0;j<4;j+=1) rows[i][j]^=key[i][j]; }
+    addCon(rows, keys) { for(let i=0;i<4;i+=1) for(let j=0;j<4;j+=1) rows[i][j]^=keys[i][this.con2[j]]; }
+    sub(rows) { for(let i=0;i<4;i+=1) for(let j=0;j<4;j+=1) rows[i][j]=this.box[rows[i][j]]; const old=rows.map((x)=>x.slice()); for(let i=0;i<4;i+=1) rows[i]=old[this.con2[i]]; }
+    shift(rows) { const b=v3mdFlat(rows); for(let i=0;i<16;i+=1) rows[Math.floor(i/4)][i%4]=b[this.order[i]]; }
+    shiftCon(rows) { const old=rows.map((x)=>x.slice()); for(let i=0;i<4;i+=1) rows[i]=this.con2.map((x)=>old[i][x]); }
+    block(value) { const rows=v3mdMatrix(value); this.addCon(rows,this.keys.slice(0,4)); for(let i=1;i<3;i+=1){this.sub(rows);this.shift(rows);if(i===1){this.shiftCon(rows);v3mdAesMix(rows);}this.addCon(rows,this.keys.slice(i*4));}this.add(rows,this.keys.slice(4));return v3mdFlat(rows); }
+    encrypt(data, iv) { const source=Buffer.from(data); const plaintext=Buffer.alloc(32); for(let i=0;i<31;i+=1){const at=i*8;const n0=(source[at]>>4)&2;const n1=n0|(source[at+1]&64);const n2=n1|((source[at+2]>>2)&1);const n3=n2|((source[at+3]<<3)&128);const n4=n3|((source[at+4]>>1)&4);const n5=n4|((source[at+5]<<3)&16);const n6=n5|((source[at+6]<<5)&32);plaintext[i]=n6|((source[at+7]>>4)&8);} plaintext[31]=1; const blocks=[]; let previous=Buffer.from(iv); for(let i=0;i<plaintext.length;i+=16){const value=this.block(v3mdXorBytes(plaintext.subarray(i,i+16),previous));blocks.push(value);previous=value;} const key=Buffer.concat(blocks); const out=Buffer.from(source); for(let i=0;i<31;i+=1){const at=i*8; const k=key[i]; out[at]&=0xdf;out[at]|=(k<<4)&32;out[at+1]&=0xbf;out[at+1]|=k&64;out[at+2]&=0xfb;out[at+2]|=(k<<2)&4;out[at+3]&=0xef;out[at+3]|=(k>>3)&16;out[at+4]&=0xf7;out[at+4]|=(k+k)&8;out[at+5]&=0xfd;out[at+5]|=(k>>3)&2;out[at+6]&=0xfe;out[at+6]|=(k>>5)&1;out[at+7]&=0x7f;out[at+7]|=(k<<4)&128;} return Buffer.concat([key.subarray(-1),out]); }
+}
+
+function v3mdRand32() { return Math.floor(Math.random() * 0x100000000); }
+/** 生成 v3 搜索的 x-medusa；布局照抄上游 buildMedusa，任何字段增减都会被服务端判为无效。 */
+function searchMedusa(url, khronos, identity) {
+  const deviceId = String((identity && identity.device_id) || '');
+  const version = String((identity && identity.version_name) || '7.2.2.32');
+  const query = String(url).split('?')[1] || '';
+  const bodyMd5 = Buffer.alloc(16);
+  const querySm3 = sm3(query);
+  const ts = v3mdLe32(khronos);
+  const queryBodyTs = v3mdQueryBodyTs(querySm3, bodyMd5, ts, khronos);
+  const nested = v3mdProto([[1, 111, 'sint'], [2, 10, 'sint'], [3, 694367, 'sint'], [5, 586952199, 'sint']]);
+  const messageRand = v3mdRand32();
+  const env = v3mdProto([
+    [1, Math.floor(Math.random() * 21) + 100, 'sint'], [2, 146331399, 'sint'], [3, 146331396, 'sint'], [5, 7, 'sint'],
+    [6, 'v04.06.04.03-bugfix'], [7, Math.floor(Math.random() * 2000) + 10001, 'sint'],
+    [12, v3mdDeviceProto(deviceId, version), 'message'],
+    [13, v3mdProto([[1, Math.floor(Date.now() / 1000), 'sint'], [2, -2, 'sint'], [4, 200, 'sint']]), 'message'],
+    [14, version],
+  ]);
+  const queryHash = sm3(Buffer.concat([Buffer.from(query), bodyMd5, Buffer.from('none')]));
+  const message = v3mdProto([
+    [1, Buffer.from('f7e85ffad7d7dc3bd62ac87057cf6118', 'hex'), 'bytes'], [2, 3, 'sint'], [3, messageRand, 'sint'],
+    [4, '8662'], [5, deviceId], [6, '1588093228'], [7, version], [8, 'v04.06.04-ml-android'], [9, 67503104, 'sint'],
+    [10, Buffer.from('4001000000000000', 'hex'), 'bytes'], [12, khronos, 'sint'], [13, queryBodyTs, 'bytes'],
+    [14, querySm3.subarray(0, 6), 'bytes'], [15, nested, 'message'], [16, 'AXYQOS6n2m60x1fVZHIrH3iol'],
+    [17, khronos, 'sint'], [19, queryHash, 'bytes'], [20, 'none'], [21, 312, 'sint'], [23, env, 'message'],
+    [24, '{"cmr":16777216,"cmr2":16777216,"un_h":1879194040,"vpn":0,"kd":0,"fkd":3672518972,"pd":-1872573247,"dyn":"","do":0,"tk":true}'],
+  ]);
+  const random = v3mdRand32();
+  const [hash, seed] = v3mdKeyHash(Buffer.from('8ebdfa3806ecc5cee79423e6029ed82540bc2218bb7eaef71cb691f7aa8aa2f5', 'hex'), random);
+  let transformed = v3mdXmxor(message, hash);
+  transformed = Buffer.concat([Buffer.from('4001000000000000', 'hex'), transformed]).reverse();
+  for (let i = 0; i < transformed.length; i += 1) transformed[i] ^= seed[(~i) & 3];
+  const check = ((querySm3[0] & 63) << 14) | 0x18000001 | ((queryBodyTs[0] & 63) << 8);
+  const packed = Buffer.concat([Buffer.from([0x35]), v3mdLe32(v3mdRand32()), v3mdLe32(check >>> 0), transformed, Buffer.from([random >> 16, random >> 24])]);
+  const encrypted = new V3MDAes(Buffer.from('f1593376766ea98d34f31b057a9d5be4', 'hex'), khronos).encrypt(packed, Buffer.from('1fe109a4125283f418de9e051a969e12', 'hex'));
+  const versionBytes = Buffer.from('03000000f7e85ffad7d7dc3bd62ac87057cf6118', 'hex');
+  const prefix = Buffer.alloc(20);
+  for (let i = 0; i < 20; i += 4) prefix.writeUInt32LE((versionBytes.readUInt32LE(i) ^ khronos) >>> 0, i);
+  return Buffer.concat([prefix, Buffer.from([random & 255, (random >> 8) & 255, 0, 1]), encrypted]).toString('base64');
+}
+
+/** 生成带完整 v3 签名头的 App 请求（GET，无 body） */
+function signAppV3(base, values, identity) {
+  const nowMs = Date.now();
+  const ts = Math.floor(nowMs / 1000) | 0;
+  for (let offset = 0; offset < 128; offset++) {
+    const ticket = nowMs + offset;
+    const params = Object.assign({}, values, { ts: String(ts), _rticket: String(ticket) });
+    const query = v3EncodeQuery(params);
+    if (v3Branch(query, null, ts) !== 0) continue;
+    const random = crypto.randomBytes(2).readUInt16LE(0);
+    const url = `${base}?${query}`;
+    return {
+      url,
+      headers: {
+        'User-Agent': SEARCH_UA,
+        Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'Accept-Language': 'zh-CN',
+        'x-ss-req-ticket': String(ticket),
+        'x-tt-request-tag': 't=0;n=0',
+        'passport-sdk-version': '50561',
+        'sdk-version': '2',
+        'x-xs-from-web': '0',
+        'x-khronos': String(ts),
+        'x-ladon': v3be32(ts).toString('base64'),
+        'x-argus': v3le32(ts).toString('base64'),
+        'x-gorgon': gorgonSign(query, null, ts, random),
+        'x-helios': heliosSign(ts),
+        'x-medusa': searchMedusa(url, ts, identity || values),
+        'x-tt-dt': '',
+      },
+      ts,
+      query,
+    };
+  }
+  throw new Error('无法生成 App 搜索签名');
+}
+
+function normalizeSearchTitle(value) {
+  return String(value == null ? '' : value).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+/** 上游 SearchPayload.prioritize：服务端已做拼音匹配，过滤不能把结果吃光。 */
+function prioritizeSearchItems(items, keyword) {
+  const q = normalizeSearchTitle(keyword);
+  if (!q || /^[a-z0-9]+$/.test(q)) return items;
+  const seriesQuery = q.replace(/第[零〇一二三四五六七八九十百千万两0-9]+[季部集]/g, '');
+  const kept = items.filter(it => {
+    const title = normalizeSearchTitle(it.vod_name);
+    return title.includes(q) || (seriesQuery.length >= 2 && title.includes(seriesQuery));
+  });
+  return kept.length ? kept : items;
+}
+
+/** 解析 App 搜索响应（search_tabs → tab.data → cell/视频），输出与官网 searchList 同形。 */
+function parseAppSearchTab(raw, keyword) {
+  const source = String(raw == null ? '' : raw).replace(/^\uFEFF/, '').trim();
+  if (!source) throw new Error('App 搜索返回空内容');
+  const data = objectOf(JSON.parse(source));
+  const code = Number(data.code != null ? data.code : data.Code);
+  if (code !== 0) throw new Error(`App 搜索错误码 ${code}`);
+  const nested = objectOf(data.data);
+  const tabs = Array.isArray(data.search_tabs) ? data.search_tabs
+    : (Array.isArray(nested.search_tabs) ? nested.search_tabs : []);
+  if (!tabs.length) throw new Error('App 搜索缺少 search_tabs');
+  const tab = tabs.find(t => t && Number(t.tab_type) === SEARCH_TAB_SHORT)
+    || tabs.find(t => t && Array.isArray(t.data) && t.data.some(c => c && (c.video_data || c.lynx_data)));
+  if (!tab || !Array.isArray(tab.data)) {
+    return { searchList: [], hasMore: false, searchId: '', passback: '', nextOffset: null };
+  }
+  const rows = [];
+  for (const cell of tab.data) {
+    if (!cell || typeof cell !== 'object') continue;
+    const cells = [cell];
+    let embedded = cell.lynx_data;
+    if (typeof embedded === 'string') { try { embedded = JSON.parse(embedded); } catch (_) { embedded = null; } }
+    const embeddedData = objectOf(embedded).cell_data;
+    if (Array.isArray(embeddedData)) cells.push(...embeddedData);
+    for (const row of cells) {
+      if (!row || typeof row !== 'object') continue;
+      const videos = Array.isArray(row.video_data) ? row.video_data
+        : (row.video_data && typeof row.video_data === 'object' ? [row.video_data] : []);
+      for (const video of videos) {
+        if (!video || typeof video !== 'object') continue;
+        const id = text(video.series_id) || text(row.book_id) || text(row.search_result_id);
+        if (!/^[0-9]{1,30}$/.test(id)) continue;
+        const highlight = objectOf(objectOf(row.search_high_light).title).text;
+        const name = text(video.series_name) || text(video.series_title) || text(video.title)
+          || text(highlight) || text(row.cell_name);
+        if (!name) continue;
+        rows.push({
+          video_data: {
+            series_id: id,
+            series_name: name,
+            series_cover: text(video.cover) || text(video.cover_url) || text(video.series_cover),
+            series_intro: text(video.video_desc) || text(video.series_intro),
+            episode_cnt: Number(video.episode_cnt) || 0,
+          },
+        });
+      }
+    }
+  }
+  const seen = new Set();
+  const unique = [];
+  for (const row of rows) {
+    const id = row.video_data.series_id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    unique.push(row);
+  }
+  const hasMore = (() => {
+    const raw = tab.has_more;
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw === 'number') return raw !== 0;
+    if (typeof raw === 'string') return raw === '1' || raw.toLowerCase() === 'true';
+    return false;
+  })();
+  return {
+    searchList: prioritizeSearchItems(unique.map(row => ({ ...row, vod_name: row.video_data.series_name })), keyword)
+      .map(row => ({ video_data: row.video_data })),
+    hasMore,
+    searchId: text(tab.search_id),
+    passback: text(tab.passback),
+    nextOffset: Number.isFinite(Number(tab.next_offset)) ? Number(tab.next_offset) : null,
+  };
+}
+
+/** App 搜索用的设备身份：实测内置静态设备一律返回 0 字节空体，必须现注册一台匿名设备。 */
+let _searchIdentity = null;
+let _searchIdentityInflight = null;
+async function searchIdentity(force) {
+  const preset = String(process.env.DUANJU_DEVICE_ID || '').trim();
+  const dev = getDevice();
+  if (preset) return { device_id: dev.device_id, iid: dev.iid, cdid: dev.cdid, cookie: dev.cookie, version_name: '7.2.2.32' };
+  if (!force && _searchIdentity && Date.now() - _searchIdentity.at < 3600 * 1000) return _searchIdentity;
+  if (_searchIdentityInflight) return _searchIdentityInflight;
+  _searchIdentityInflight = (async () => {
+    const reg = await registerPlaybackDevice(force === true);
+    _searchIdentity = reg
+      ? { device_id: reg.device_id, iid: reg.install_id, cdid: dev.cdid, cookie: reg.cookie || dev.cookie, version_name: '7.2.2.32', at: Date.now() }
+      : { device_id: dev.device_id, iid: dev.iid, cdid: dev.cdid, cookie: dev.cookie, version_name: '7.2.2.32', at: Date.now() };
+    return _searchIdentity;
+  })().finally(() => { _searchIdentityInflight = null; });
+  return _searchIdentityInflight;
+}
+
+/** 官网搜索被拦截时的 App 通道；游标（search_id/passback）跨调用复用以支持翻页。 */
+async function appSearchPage(keyword, page) {
+  const query = text(keyword);
+  if (!query) return { searchList: [], totalCount: 0, totalPages: 1 };
+  const attemptPage = async (identity) => {
+    const now = Date.now();
+    const cursor = _appSearchCursors.get(query);
+    const values = Object.assign({}, SEARCH_DEVICE, {
+      device_id: identity.device_id, iid: identity.iid, cdid: identity.cdid,
+    });
+    let offset = 0;
+    if (page > 1) {
+      if (!cursor || !cursor.searchId || now - cursor.updatedAt > SEARCH_CURSOR_TTL) {
+        throw new Error('App 搜索游标已过期，请从第 1 页重新搜索');
+      }
+      if (!cursor.hasMore) return { searchList: [], totalCount: 0, totalPages: page };
+      offset = cursor.nextOffset != null ? cursor.nextOffset : cursor.offset;
+      values.search_id = cursor.searchId;
+      if (cursor.passback) values.passback = cursor.passback;
+    }
+    Object.assign(values, {
+      offset: String(offset),
+      query,
+      count: '20',
+      tab_type: String(SEARCH_TAB_SHORT),
+      bookshelf_search_plan: '4',
+      use_correct: 'true',
+      user_is_login: '0',
+    });
+    const signed = signAppV3(APP_SEARCH_API, values, identity);
+    const headers = Object.assign({}, signed.headers);
+    if (identity.cookie) headers.Cookie = identity.cookie;
+    const res = await httpRequest(signed.url, { headers, timeout: 20000 });
+    const status = Number(res.status);
+    if (status !== 200) throw new Error(`App 搜索 HTTP ${status}`);
+    const parsed = parseAppSearchTab(res.data, query);
+    for (const item of (parsed && parsed.searchList) || []) {
+      const v = item && item.video_data ? item.video_data : null;
+      if (!v || !v.series_id) continue;
+      _appSeriesMeta.set(String(v.series_id), {
+        name: text(v.series_name || v.series_title), cover: text(v.series_cover || v.cover),
+        intro: text(v.series_intro || v.series_intro_text),
+      });
+    }
+    _appSearchCursors.set(query, {
+      searchId: parsed.searchId,
+      passback: parsed.passback,
+      nextOffset: parsed.nextOffset,
+      offset,
+      hasMore: parsed.hasMore,
+      updatedAt: Date.now(),
+    });
+    while (_appSearchCursors.size > 60) _appSearchCursors.delete(_appSearchCursors.keys().next().value);
+    const list = parsed.searchList;
+    return {
+      searchList: list,
+      totalCount: (page - 1) * 20 + list.length + (parsed.hasMore ? 1 : 0),
+      totalPages: parsed.hasMore ? page + 1 : page,
+    };
+  };
+  let first = null;
+  try {
+    first = await attemptPage(await searchIdentity(false));
+    if (first.searchList.length) return first;
+  } catch (err) {
+    if (/游标已过期/.test(String(err && err.message))) throw err;
+    first = first || null;
+  }
+  // 空体多半是设备身份失效：换一台新注册设备重试一次（上游 rotate("search-risk") 的等价处理）
+  await log('warn', `[hg][search] App 通道空结果，换新注册设备重试 query=${query} page=${page}`);
+  _searchIdentity = null;
+  const retry = await attemptPage(await searchIdentity(true));
+  return retry.searchList.length ? retry : (first || retry);
+}
+
+/** 官网搜索的拦截判定：403/444 或正文是 HTML 拦截页。 */
+function blockedSearchReason(status, body) {
+  if (status === 403 || status === 444) return `HTTP ${status}`;
+  const head = String(body == null ? '' : body).trimStart().slice(0, 64).toLowerCase();
+  if (head.startsWith('<') || head.includes('<!doctype html')) return 'HTML 拦截页';
+  return '';
 }
 
 async function searchLoaderApi(keyword, page) {
   const query = text(keyword);
   if (!query) return { searchList: [], totalCount: 0, totalPages: 1 };
   const headers = { 'User-Agent': UA, Accept: 'application/json, text/plain, */*', Referer: `${SITE}/` };
-  // 官网同款前置请求：先取 ttwid（首访）与 suggestion keyword
+  // 官网同款前置请求：先取 ttwid（首访）与 suggestion keyword（失败不阻断）
   try { await httpRequest(SITE + '/', { headers, timeout: 10000 }); } catch (_) { /* 忽略 */ }
   let sug = '';
   try {
     const r = await httpRequest(`${SITE}/api/search/suggestion/?aid=8662&query=${encodeURIComponent(query)}`, { headers, timeout: 10000 });
     if (Number(r.status) === 200) {
-      const rows = (objectOf(r.data).suggestionList) || [];
-      if (rows.length && rows[0] && rows[0].keyword) sug = text(rows[0].keyword);
+      const rows = objectOf(r.data).suggestionList;
+      if (Array.isArray(rows) && rows.length && rows[0] && rows[0].keyword) sug = text(rows[0].keyword);
     }
   } catch (_) { /* 忽略 */ }
   const qs = new URLSearchParams({ aid: '8662', query, page: String(Math.max(1, Number(page) || 1)) });
   if (sug) qs.set('keyword', sug);
+  let reason = '';
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const r = await httpRequest(`${SITE}/api/search/result?${qs.toString()}`, { headers, timeout: 20000 });
-      if (Number(r.status) === 200) {
+      const status = Number(r.status);
+      const blocked = blockedSearchReason(status, r.data);
+      if (blocked) { reason = `官网搜索被拦截(${blocked})`; break; }
+      if (status === 200) {
         const data = objectOf(r.data);
+        if (data.pageNum != null && Number(data.pageNum) !== Number(page)) {
+          reason = `官网搜索页码不匹配(${data.pageNum}≠${page})`;
+          break;
+        }
         const rows = Array.isArray(data.searchList) ? data.searchList : [];
         if (rows.length) {
           return {
@@ -4814,11 +5423,26 @@ async function searchLoaderApi(keyword, page) {
             totalPages: Math.max(1, Number(data.totalPages) || 1),
           };
         }
+        reason = '官网搜索返回 0 条';
+        break;
       }
-    } catch (_) { /* 退避重试 */ }
+      reason = `官网搜索 HTTP ${status}`;
+    } catch (err) { reason = err && err.message ? err.message : String(err); }
     await sleep(600 * (attempt + 1));
   }
-  await log('warn', `[hg][search] 官网搜索接口无结果 query=${query} page=${page}，回退 SSR`);
+  // v2.5.0：官网被 CF 拦成 403/444/HTML 或返回 0 条时，改走 App 搜索（完整 v3 签名）
+  if (reason) await log('warn', `[hg][search] ${reason} query=${query} page=${page}，切 App 搜索通道`);
+  try {
+    const app = await appSearchPage(query, page);
+    const rows = Array.isArray(app.searchList) ? app.searchList : [];
+    if (rows.length) {
+      await log('info', `[hg][search] App 通道返回 ${rows.length} 条 query=${query} page=${page}`);
+      return app;
+    }
+    await log('warn', `[hg][search] App 通道无结果 query=${query} page=${page}，回退 SSR`);
+  } catch (err) {
+    await log('warn', `[hg][search] App 通道失败: ${err && err.message ? err.message : err}，回退 SSR`);
+  }
   return searchLoader(keyword);
 }
 
