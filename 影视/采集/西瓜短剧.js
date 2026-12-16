@@ -2,7 +2,7 @@
 // @name 西瓜短剧
 // @author omnibox-spider
 // @description 西瓜短剧（xgshort.com / 站群 xiguaduanju.cc 等 74 个备用域名）OmniBox 采集源：自研 netshort 模板纯 SSR。首页 6 个内容块（最受欢迎 + 5 分类 ×10）、分类 /category/{slug}/page/{n}/（36 条/页，pagecount 由「第 N 页 · 共 M 部」推算）、搜索 /search/?keyword=（仅 10 条单页）、详情 /watch/details/{id}-io.html 内嵌 dmWatchMeta + 选集按钮（data-ep-src 直给 /play/{id}/{n}.m3u8，免费集 200/AES-128 cloudfront，付费集 402 金币）、播放 m3u8 直出 parse=0；内置自动游客注册（POST /account/guest {"failed":true} 取 dfv_token JWT）与 CF 拦截域名轮换
-// @version 1.0.0
+// @version 1.1.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/西瓜短剧.js
 
 /**
@@ -58,6 +58,11 @@
  *                         dfv_token=JWT(HS384, exp≈15 天) + __Host-df_dc_old_session/browser。
  *     带 Cookie 访问 /account/me 可验号。本脚本在首次抓取时自动注册，token 落 OmniBox 缓存。
  *
+ * 【v1.1.0 修复】宿主报 `json: cannot unmarshal string into Go value of type models.SpiderHomeResponse`：
+ *   (a) 缺 `require("omnibox_sdk")` / `require("spider_runner")` 与 `runner.run(module.exports)`，
+ *       宿主拿不到 handler；(b) 宿主 SDK 的 log 会写 stdout 污染响应 JSON。
+ *   现补 runner 注册 + 双层 stdout 守卫（process.stdout.write + fs.writeSync fd1）。
+ *
  * 【环境变量】
  *   XGS_HOSTS      域名池，逗号分隔（默认 xgshort.com + 6 个备用域）
  *   XGS_HOST       单域名（兼容旧写法，等价于 XGS_HOSTS）
@@ -65,6 +70,93 @@
  *   XGS_CACHE_TTL  列表/详情缓存秒数（默认 240）
  *   XGS_DEBUG=1    打印详细日志
  */
+
+
+/* ------------------------------------------------------------------ *
+ * stdout 消毒守卫（必须在 require("omnibox_sdk") 之前安装）
+ * 宿主通过 node 子进程 stdout 读 handler 返回的 JSON；部分宿主版本的
+ * omnibox_sdk.log 会把日志以 JSON.stringify(字符串) 写进同一个 stdout，
+ * Go 侧先读到字符串就报：
+ *   json: cannot unmarshal string into Go value of type models.SpiderHomeResponse
+ * 规则：完整 JSON 且为 string/number/boolean/null、或纯文本行 -> stderr；
+ *       完整 JSON 且为 object/array（且不是 {level,message} 日志信封）-> stdout。
+ * 双层：process.stdout.write + fs.writeSync/write 的 fd 1 重定向。
+ * ------------------------------------------------------------------ */
+(function installStdoutGuard() {
+  try {
+    if (typeof process === "undefined" || !process || !process.stdout || process.stdout.__xgsGuard) return;
+    process.stdout.__xgsGuard = true;
+    try {
+      const fs = require("fs");
+      if (fs && !fs.__xgsFdGuard) {
+        fs.__xgsFdGuard = true;
+        const origWriteSync = fs.writeSync.bind(fs);
+        const origWrite = fs.write.bind(fs);
+        fs.writeSync = function (fd, ...rest) { if (fd === 1) fd = 2; return origWriteSync(fd, ...rest); };
+        fs.write = function (fd, ...rest) { if (fd === 1) fd = 2; return origWrite(fd, ...rest); };
+      }
+    } catch (_) {}
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    const state = { inJson: false, pending: "" };
+    const toErr = (chunk, encoding, cb) => { try { return origErr(chunk, encoding, cb); } catch (_) { return true; } };
+    const parseOk = (t) => { try { JSON.parse(t); return true; } catch (_) { return false; } };
+    const looksJson = (t) => /^\s*\{/.test(t) || /^\s*\[\s*(?:\{|-?\d|"|true|false|null|\])/.test(t);
+    const looksScalar = (t) => /^\s*"/.test(t) || /^\s*(?:-?\d+(?:\.\d+)?|true|false|null)\s*$/.test(t);
+    const LOG_KEYS = new Set(["level", "message", "msg", "time", "timestamp", "ts", "logger", "caller", "error", "stack"]);
+    const isLogEnvelope = (v) => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      const keys = Object.keys(v);
+      if (!keys.length) return false;
+      if (!keys.every((k) => LOG_KEYS.has(k))) return false;
+      return keys.includes("level") || keys.includes("message") || keys.includes("msg");
+    };
+    const MAX_PENDING = 4 * 1024 * 1024;
+    const flushPending = () => {
+      if (!state.pending) return;
+      const text2 = state.pending;
+      state.pending = "";
+      if (parseOk(text2)) {
+        let v;
+        try { v = JSON.parse(text2); } catch (_) { v = undefined; }
+        if (v !== null && typeof v === "object" && !isLogEnvelope(v)) { origOut(text2); return; }
+      }
+      toErr(text2);
+    };
+    process.stdout.write = function (chunk, encoding, cb) {
+      const text2 = String(chunk == null ? "" : chunk);
+      if (state.inJson) {
+        state.pending += text2;
+        if (parseOk(state.pending)) { state.inJson = false; flushPending(); }
+        else if (state.pending.length > MAX_PENDING) { state.inJson = false; flushPending(); }
+        return true;
+      }
+      if (looksScalar(text2)) return toErr(chunk, encoding, cb);
+      if (looksJson(text2)) {
+        if (parseOk(text2)) {
+          let v;
+          try { v = JSON.parse(text2); } catch (_) { v = undefined; }
+          if (v !== null && typeof v === "object" && !isLogEnvelope(v)) return origOut(chunk, encoding, cb);
+          return toErr(chunk, encoding, cb);
+        }
+        state.inJson = true;
+        state.pending = text2;
+        return true;
+      }
+      return toErr(chunk, encoding, cb);
+    };
+    if (typeof process.on === "function") {
+      process.on("exit", () => { if (state.inJson && state.pending) { state.inJson = false; flushPending(); } });
+    }
+  } catch (_) {}
+})();
+
+let OmniBox = null;
+let runner = null;
+try { OmniBox = require('omnibox_sdk'); } catch (_) { OmniBox = null; }
+try { runner = require('spider_runner'); } catch (_) { runner = null; }
+if (!OmniBox && typeof global !== 'undefined' && global.OmniBox) OmniBox = global.OmniBox;
+if (!OmniBox) OmniBox = { log() {}, getCache: async () => null, setCache: async () => {} };
 
 const https = require('node:https');
 const http = require('node:http');
@@ -725,11 +817,16 @@ async function play(params) {
 
 module.exports = { home, category, detail, search, play };
 
-if (require.main === module) {
+// 交给宿主 runner 注册方法（缺这一步宿主拿不到 handler，会报
+// "json: cannot unmarshal string into Go value of type models.SpiderHomeResponse"）
+if (runner && typeof runner.run === 'function') {
+  try { runner.run(module.exports); } catch (e) { log('error', 'runner.run 失败: ' + (e && e.message)); }
+} else if (require.main === module) {
+  // 本地直跑：node 西瓜短剧.js home '{"key":"value"}'（仅调试用）
   (async () => {
     const fn = process.argv[2] || 'home';
     const params = process.argv[3] ? JSON.parse(process.argv[3]) : { keyword: '娇妻', videoId: 'f9693b8abd034434', categoryId: 'real', page: 1 };
     const out = await module.exports[fn](params, {});
-    process.stdout.write(JSON.stringify(out, null, 2).slice(0, 4000) + '\n');
+    process.stderr.write(JSON.stringify(out).slice(0, 1200) + '\n');
   })();
 }
