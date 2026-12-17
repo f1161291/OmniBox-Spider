@@ -1,7 +1,7 @@
 // @name 色花堂
 // @author OmniBox
-// @description 色花堂（18sht.com）：MacCMS 风格前台，HTML 卡片取列表，详情 div#mse[data-url] 取 m3u8 直链（parse=0）。封面 new2.qnlycc.cn AES 加密图内联 data URI（兼容 OK影视）。分类/搜索/分页/详情全通。
-// @version 1.0.3
+// @description 色花堂（18sht.com）：MacCMS 风格前台，HTML 卡片取列表，详情 div#mse[data-url] 取 m3u8 直链（parse=0）。封面 new2.qnlycc.cn AES 加密图内联 data URI（兼容 OK影视）。分类/搜索/分页/详情全通。v1.0.4 修"视频加载不出来"：playId 编码防 &auth_key 透传截断、补 legacy vod_play_from/vod_play_url、detail 入参兼容 video_id/vod_id。
+// @version 1.0.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/色花堂.js
 // @dependencies axios, crypto
 /**
@@ -49,6 +49,14 @@ function decodeHtml(s) {
 }
 function clean(s) { return decodeHtml(String(s || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim(); }
 function absUrl(u) { try { return new URL(String(u || '').trim(), BASE).href; } catch (_) { return ''; } }
+
+// m3u8 直链带 &auth_key=... 长参数，宿主透传 playId 时易被截断。编码进 playId，play 直接解码直返。
+function encodePlayId(url) { return 'sht$' + Buffer.from(JSON.stringify({ u: url })).toString('base64'); }
+function decodePlayId(raw) {
+  const s = String(raw || '').trim();
+  if (!s.startsWith('sht$')) return '';
+  try { const o = JSON.parse(Buffer.from(s.slice(4), 'base64').toString('utf8')); return o && o.u ? o.u : ''; } catch (_) { return ''; }
+}
 
 async function fetchHtml(path) {
   const res = await axios.get(BASE + path, {
@@ -304,7 +312,7 @@ async function search(params, context) {
 }
 
 async function detail(params, context) {
-  const vid = String((params && (params.videoId ?? params.id)) || '').trim();
+  const vid = String((params && (params.videoId ?? params.video_id ?? params.vod_id ?? params.id ?? params.ids)) || '').trim();
   log('info', `detail 入口 vid=${vid}`);
   if (!vid) return { list: [] };
   try {
@@ -329,14 +337,18 @@ async function detail(params, context) {
           const epHtml = await fetchHtml(`/duanju/drama-${num}/${epNum}/`);
           const epLd = (epHtml.match(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/i) || [])[1] || '';
           const epMeta = JSON.parse(epLd);
-          if (epMeta.contentUrl) episodes.push({ name: `第${epNum}集`, playId: text(epMeta.contentUrl) });
+          if (epMeta.contentUrl) episodes.push({ name: `第${epNum}集`, playId: encodePlayId(text(epMeta.contentUrl)) });
         } catch (_) {}
       }
       let finalPic = pic;
       if (pic) { try { finalPic = await resolveCover(pic); } catch (_) {} }
       const sources = episodes.length ? [{ name: '默认线路', episodes }] : [];
       log('info', `detail(短剧) 返回 vid=${vid} eps=${episodes.length}`);
-      return { list: [{ vod_id: vid, vod_name: title, vod_pic: finalPic, vod_content: desc, type_name: 'AI短剧', vod_play_sources: sources.length ? sources : undefined }] };
+      return { list: [{ vod_id: vid, vod_name: title, vod_pic: finalPic, vod_content: desc, type_name: 'AI短剧',
+        vod_play_sources: sources.length ? sources : undefined,
+        vod_play_from: sources.length ? '默认线路' : '',
+        vod_play_url: episodes.map(e => `${e.name}$${e.playId}`).join('#'),
+      }] };
     }
     const html = await fetchHtml(`/video/${vid}/`);
     // 播放器 div#mse 属性
@@ -352,13 +364,16 @@ async function detail(params, context) {
     // 简介
     const desc = clean((html.match(/class="[^"]*(?:vod_content|video-desc|description)[^"]*"[^>]*>([\s\S]*?)<\/div>/i) || [])[1] || '');
     const sources = [];
-    if (urlMain) sources.push({ name: '主线路', episodes: [{ name: '正片', playId: urlMain }] });
-    if (urlHevc && urlHevc !== urlMain) sources.push({ name: 'H265', episodes: [{ name: '正片', playId: urlHevc }] });
+    if (urlMain) sources.push({ name: '主线路', episodes: [{ name: '正片', playId: encodePlayId(urlMain) }] });
+    if (urlHevc && urlHevc !== urlMain) sources.push({ name: 'H265', episodes: [{ name: '正片', playId: encodePlayId(urlHevc) }] });
     let finalPic = poster;
     if (poster) { try { finalPic = await resolveCover(poster); } catch (_) {} }
     const item = {
       vod_id: vid, vod_name: title, vod_pic: finalPic, vod_content: desc,
       type_name: '', vod_play_sources: sources.length ? sources : undefined,
+      // legacy 双写：部分宿主/端只读 vod_play_from + vod_play_url，缺它就不显示线路 → "视频加载不出来"
+      vod_play_from: sources.map(s => s.name).join('$$$'),
+      vod_play_url: sources.map(s => s.episodes.map(e => `${e.name}$${e.playId}`).join('#')).join('$$$'),
     };
     log('info', `detail 返回 vid=${vid} title=${title.slice(0, 20)} sources=${sources.length}`);
     return { list: [item] };
@@ -372,9 +387,11 @@ async function play(params, context) {
   const header = { 'User-Agent': UA, Referer: BASE + '/', Origin: BASE };
   if (!raw) return { urls: [], flag, header, parse: 0 };
   try {
-    const url = decodeHtml(raw);
+    // 优先解码 detail 编码的 playId，避免长 &auth_key URL 经宿主透传被截断
+    const decoded = decodePlayId(raw);
+    const url = decodeHtml(decoded || raw);
     const parse = /\.(m3u8|mp4)(\?|$)/i.test(url) ? 0 : 1;
-    log('info', `play 输出 parse=${parse}`);
+    log('info', `play 输出 parse=${parse} decoded=${!!decoded} url=${url.slice(0, 80)}`);
     return { urls: [{ name: '正片', url }], flag, header, parse };
   } catch (e) { log('error', `play 失败: ${e.message}`); return { urls: [], flag, header, parse: 0 }; }
 }
