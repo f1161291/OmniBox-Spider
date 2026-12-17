@@ -1,7 +1,7 @@
 // @name 色花堂
 // @author OmniBox
-// @description 色花堂（18sht.com）：MacCMS 风格前台，HTML 卡片取列表，详情 div#mse[data-url] 取 m3u8 直链（parse=0）。封面 new2.qnlycc.cn AES 加密图内联 data URI（兼容 OK影视）。分类/搜索/分页/详情全通。v1.0.4 修"视频加载不出来"：playId 编码防 &auth_key 透传截断、补 legacy vod_play_from/vod_play_url、detail 入参兼容 video_id/vod_id。
-// @version 1.0.5
+// @description 色花堂（18sht.com）：MacCMS 风格前台，HTML 卡片取列表，详情 div#mse[data-url] 取 m3u8 直链（parse=0）。封面 new2.qnlycc.cn AES 加密图内联 data URI（兼容 OK影视）。分类/搜索/分页/详情全通。v1.0.4 修"视频加载不出来"：playId 编码防 &auth_key 透传截断、补 legacy vod_play_from/vod_play_url、detail 入参兼容 video_id/vod_id。v1.0.6 修"视频加载不出来"：黑料图文详情路由 /{slug}/{id}/ + 播放器 .ql-video-mse、二级分类分页 /{route}/{N}/、列表过滤顶部"热门搜索"热榜污染、搜索翻页 /tag/{kw}/page/N/、play 补单值 url。
+// @version 1.0.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/色花堂.js
 // @dependencies axios, crypto
 /**
@@ -202,11 +202,18 @@ const SUBCATEGORIES = {
 // 注意：本站分页栏多为 JS 渲染，HTML 里通常只有 page/2 一个链接，无法据此得出总页数；
 // 因此策略是「本页有数据 => 还有下一页」，并给一个足够大的上限，让宿主可以持续翻页。
 const MAX_PAGES = 9999;
-function parsePagination(html, currentPage, hasData) {
+function parsePagination(html, currentPage, hasData, route) {
   let maxLink = 0;
-  const re = /href="(?:https?:\/\/[^"]*)?\/[^"]*?\/page\/(\d+)\//gi;
-  let m;
-  while ((m = re.exec(html))) { const n = Number(m[1]); if (n > maxLink) maxLink = n; }
+  const res = [/href="(?:https?:\/\/[^"]*)?\/[^"]*?\/page\/(\d+)\//gi];
+  // 二级路由的分页是 /{route}/{N}/（无 page 段），也要认
+  if (route) {
+    const esc = String(route).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    res.push(new RegExp(`href="(?:https?://[^"]*)?/${esc}/(\\d+)/"`, 'gi'));
+  }
+  for (const re of res) {
+    let m;
+    while ((m = re.exec(html))) { const n = Number(m[1]); if (n > maxLink) maxLink = n; }
+  }
   if (!hasData) return { pagecount: currentPage, maxLink };
   const pagecount = Math.max(maxLink > currentPage ? maxLink : currentPage + 1, currentPage + 1);
   return { pagecount: Math.min(pagecount, MAX_PAGES), maxLink };
@@ -256,19 +263,40 @@ function parseArticleList(html, slug) {
   const out = [];
   const seen = new Set();
   // 支持两类详情路径：/{slug}/{数字}/（黑料、小说）与 /{slug}/drama-{数字}/（AI短剧）
-  const re = new RegExp(`<a[^>]*href="/${slug}/(?:drama-)?(\\d+)/"[^>]*>([\\s\\S]{0,600}?)</a>`, 'gi');
+  // 【关键】页面顶部「热门搜索」也用 /{slug}/{id}/ 链接，裸匹配 href 会把热榜插到列表最前
+  //（用户点到的就是热榜那条）。只认真实列表卡片：锚点后 1800 字符内必须有 post-item 卡片。
+  const re = new RegExp(`<a[^>]*href="/${slug}/(?:drama-)?(\\d+)/"[^>]*>`, 'gi');
   let m;
   while ((m = re.exec(html))) {
     const id = m[1];
     if (seen.has(id)) continue;
-    const block = m[2];
-    const name = clean(block);
+    const block = html.slice(m.index, m.index + 1800);
+    if (!/post-item|post-item-title/.test(block)) continue;
+    const tm = block.match(/post-item-title[^>]*>([\s\S]{0,200}?)<\/h2>/i)
+      || block.match(/<img[^>]*alt="([^"]*)"/i);
+    let name = clean(tm ? tm[1] : '');
+    if (!name) name = clean(block.replace(/<[^>]*>/g, ' ')).slice(0, 80);
     if (!name || name.length < 3) continue;
-    const pic = decodeHtml((block.match(/(?:data-src|data-original|src)="([^"]+)"/i) || [])[1] || '');
+    const pic = decodeHtml((block.match(/(?:data-src|data-fallback-src|data-original|src)="([^"]+)"/i) || [])[1] || '');
     seen.add(id);
     out.push({ vod_id: `${slug}:${id}`, vod_name: name.slice(0, 80), vod_pic: pic ? absUrl(pic) : '', vod_remarks: '' });
   }
   return out;
+}
+
+// 分页 URL 因路由层级不同：一级 /video/page/N/、二级 /video/hd/N/（/video/hd/page/N/ 会 404）、
+// 标签 /tag/xx/page/N/。按候选顺序试，404 换另一种，避免整类翻页 404。
+async function fetchCategoryHtml(route, page) {
+  if (page <= 1) return fetchHtml(`/${route}/`);
+  const segs = route.split('/').filter(Boolean);
+  const cands = (route.startsWith('tag/') || segs.length <= 1)
+    ? [`/${route}/page/${page}/`, `/${route}/${page}/`]
+    : [`/${route}/${page}/`, `/${route}/page/${page}/`];
+  let lastErr = null;
+  for (const p of cands) {
+    try { return await fetchHtml(p); } catch (e) { lastErr = e; log('info', `分页候选失败 ${p}: ${e.message}`); }
+  }
+  throw lastErr || new Error('分页失败');
 }
 
 async function category(params, context) {
@@ -280,8 +308,7 @@ async function category(params, context) {
   try {
     // 目标路径：优先 filters.sub，否则直接用 categoryId（CLASSES 的 type_id 本身就是站点真实路径）
     const route = sub || rawId;
-    const path = page <= 1 ? `/${route}/` : `/${route}/page/${page}/`;
-    const html = await fetchHtml(path);
+    const html = await fetchCategoryHtml(route, page);
     let list = parseList(html);
     // 视频卡片为空时，尝试图文文章卡片（黑料/短剧/小说）
     if (!list.length) {
@@ -294,7 +321,7 @@ async function category(params, context) {
       log('info', `[category] ${route} 无内容卡片，回退视频推荐 ${list.length} 条`);
     }
     await resolveCovers(list);
-    const pg = parsePagination(html, page, list.length > 0);
+    const pg = parsePagination(html, page, list.length > 0, route);
     log('info', `category 返回 id=${rawId} route=${route} page=${page} list=${list.length} pagecount=${pg.pagecount}`);
     return { page, pagecount: pg.pagecount, total: list.length, list, filters: { [rawId]: buildCategoryFilters()[rawId] || [] } };
   } catch (e) { log('error', `category 失败: ${e.message}`); return { page, pagecount: 0, total: 0, list: [] }; }
@@ -306,11 +333,21 @@ async function search(params, context) {
   log('info', `search 入口 kw=${kw} page=${page}`);
   if (!kw) return { page: 1, pagecount: 0, total: 0, list: [] };
   try {
-    const path = page <= 1 ? `/video/search/${encodeURIComponent(kw)}/` : `/video/search/${encodeURIComponent(kw)}/page/${page}/`;
-    const html = await fetchHtml(path);
+    const ekw = encodeURIComponent(kw);
+    // 搜索结果的翻页在站点上是 /tag/{kw}/page/N/（/video/search/{kw}/page/N/ 会 404，
+    // /video/search/{kw}/N/ 只是第 1 页的副本）。按候选顺序试。
+    const cands = page <= 1
+      ? [`/video/search/${ekw}/`]
+      : [`/tag/${ekw}/page/${page}/`, `/video/search/${ekw}/page/${page}/`, `/video/search/${ekw}/${page}/`];
+    let html = '';
+    let lastErr = null;
+    for (const p of cands) {
+      try { html = await fetchHtml(p); break; } catch (e) { lastErr = e; log('info', `搜索分页候选失败 ${p}: ${e.message}`); }
+    }
+    if (!html) throw lastErr || new Error('搜索失败');
     const list = parseList(html);
     await resolveCovers(list);
-    const pg = parsePagination(html, page, list.length > 0);
+    const pg = parsePagination(html, page, list.length > 0, `tag/${ekw}`);
     log('info', `search 返回 kw=${kw} list=${list.length} pagecount=${pg.pagecount}`);
     return { page, pagecount: pg.pagecount, total: list.length, list };
   } catch (e) { log('error', `search 失败: ${e.message}`); return { page: 1, pagecount: 0, total: 0, list: [] }; }
@@ -355,14 +392,19 @@ async function detail(params, context) {
         vod_play_url: episodes.map(e => `${e.name}$${e.playId}`).join('#'),
       }] };
     }
-    const html = await fetchHtml(`/video/${vid}/`);
-    // 播放器 div#mse 属性
-    const mse = html.match(/<div[^>]*id="mse"[^>]*>/i) || [];
+    // 图文（黑料）详情路由是 /{slug}/{id}/（vod_id 形如 heiliao-chigua:1891773638），
+    // 视频详情是 /video/{id}/。两者播放器标签不同：视频 div#mse，图文 div.ql-video-mse。
+    const artMatch = vid.match(/^([a-z0-9-]+):(\d+)$/i);
+    const detailPath = artMatch ? `/${artMatch[1]}/${artMatch[2]}/` : `/video/${vid}/`;
+    const html = await fetchHtml(detailPath);
+    // 播放器标签：优先 id="mse"，再退任意带 data-url 的标签（图文 ql-video-mse）
+    const mse = html.match(/<div[^>]*id="mse"[^>]*>/i) || html.match(/<div[^>]*data-url="[^"]+"[^>]*>/i) || [];
     const tag = mse[0] || '';
     const attr = (name) => decodeHtml((tag.match(new RegExp(`data-${name}="([^"]*)"`, 'i')) || [])[1] || '');
     const urlMain = attr('url');
     const urlHevc = attr('url-hevc');
-    const poster = attr('poster');
+    let poster = attr('poster');
+    if (!poster) poster = decodeHtml((html.match(/property="og:image"[^>]*content="([^"]+)"/i) || [])[1] || '');
     // 标题
     const title = clean((html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1]
       || (html.match(/<title>([^<]*)/i) || [])[1] || '').split(/[-|]/)[0];
@@ -390,15 +432,15 @@ async function play(params, context) {
   const raw = String((params && (params.playId ?? params.url ?? params.id)) || '').trim();
   log('info', `play 入口 flag=${flag} url=${raw.slice(0, 80)}`);
   const header = { 'User-Agent': UA, Referer: BASE + '/', Origin: BASE };
-  if (!raw) return { urls: [], flag, header, parse: 0 };
+  if (!raw) return { url: '', urls: [], flag, header, parse: 0 };
   try {
     // 优先解码 detail 编码的 playId，避免长 &auth_key URL 经宿主透传被截断
     const decoded = decodePlayId(raw);
     const url = decodeHtml(decoded || raw);
     const parse = /\.(m3u8|mp4)(\?|$)/i.test(url) ? 0 : 1;
     log('info', `play 输出 parse=${parse} decoded=${!!decoded} url=${url.slice(0, 80)}`);
-    return { urls: [{ name: '正片', url }], flag, header, parse };
-  } catch (e) { log('error', `play 失败: ${e.message}`); return { urls: [], flag, header, parse: 0 }; }
+    return { url, urls: [{ name: '正片', url }], flag, header, parse };
+  } catch (e) { log('error', `play 失败: ${e.message}`); return { url: '', urls: [], flag, header, parse: 0 }; }
 }
 
 module.exports = { home, category, detail, search, play };
