@@ -1,6 +1,6 @@
 // @name AVPLE
-// @version 1.0.1
-// @description avple.tv 采集源：主域 HTML/API 被 CF 拦截，列表改走可直连的 sitemap（含完整元数据），详情/播放优先取 __NEXT_DATA__.instance.play 拼 CDN m3u8，可选 FlareSolverr 兜底。v1.0.1 修"详情页没有播放按键"——被 CF 拦拿不到 playPath 时也返回占位线路（playId 只带 vid），play 阶段用 vid 即时重试，保证 UI 渲染出播放按钮。
+// @version 1.0.2
+// @description avple.tv 采集源：主域 HTML/API 被 CF 拦截，列表改走可直连的 sitemap（含完整元数据），详情/播放优先取 __NEXT_DATA__.instance.play 拼 CDN m3u8。v1.0.2 修"获取不到播放地址"：新增 Chrome TLS 指纹通道（对齐 JA3/JA4，绕 CF bot score）、本地 FlareSolverr 自动发现、公共 reader 代理兜底、播放地址缓存（拿到一次即可复播）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/AVPLE.js
 // @dependencies 无（原生 https，零第三方依赖）
 
@@ -30,7 +30,12 @@
  *  - AVPLE_UA                浏览器 UA
  *  - AVPLE_SITEMAP_MAX       搜索最多读取的 sitemap 文件数（默认 8）
  *  - AVPLE_PAGE_SIZE         每页条数（默认 24）
- *  - AVPLE_FLARESOLVERR_URL  FlareSolverr 地址（可选，用于绕过详情页 CF）
+ *  - AVPLE_FLARESOLVERR_URL  FlareSolverr 地址（可选，用于绕过详情页 CF；不填会自动探测 127.0.0.1:8191）
+ *  - AVPLE_CF_COOKIE         浏览器 F12 复制的 cf_clearance 值（同 IP + 同 UA 才有效，配合 AVPLE_CF_UA）
+ *  - AVPLE_CF_UA             与 cf_clearance 同浏览器的 UA
+ *  - AVPLE_TLS_FIRST         默认 1：先走 Chrome TLS 指纹通道（对齐 JA3/JA4 的 cipher/curve/sigalgs/ALPN）
+ *  - AVPLE_READERS           默认 1：最后尝试公共 reader 代理（jina/codetabs/allorigins/corsproxy）
+ *  - AVPLE_READER_URL        自定义 reader 代理，{url} 为占位符
  *  - AVPLE_CF_PAGE_TTL       FlareSolverr 页面缓存 TTL 秒（默认 3600）
  *  - AVPLE_CF_AUTO           设为 0 关闭自动 FlareSolverr（默认 1）
  *  - AVPLE_TIMEOUT           单次请求超时毫秒（默认 30000）
@@ -41,7 +46,7 @@ const https = require('https');
 const http = require('http');
 const zlib = require('zlib');
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.0.2';
 const LOG_TAG = '[avple]';
 
 let OmniBox;
@@ -151,10 +156,11 @@ function rawRequest(url, opts) {
     try { u = new URL(url); } catch (e) { return resolve({ statusCode: 0, body: '', error: 'bad url' }); }
     const mod = u.protocol === 'http:' ? http : https;
     const headers = Object.assign({
-      'User-Agent': UA,
+      'User-Agent': UA_OVERRIDE,
       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'zh-CN,zh;q=0.9',
       'Accept-Encoding': 'gzip, deflate, br',
+      ...(CF_COOKIE ? { 'Cookie': /cf_clearance=/.test(CF_COOKIE) ? CF_COOKIE : `cf_clearance=${CF_COOKIE}` } : {}),
     }, opts.headers || {});
     let req;
     try {
@@ -188,6 +194,116 @@ function rawRequest(url, opts) {
   });
 }
 
+// ---------- Chrome TLS 指纹原生 HTTPS（绕 CF 的 bot score：JA3/JA4 对齐）----------
+// 教训 #87：同一出口 IP，浏览器 200 / Node 403 常见根因是 TLS 指纹（cipher 顺序、
+// 椭圆曲线、签名算法、ALPN）与 Chrome 差异大，被 CF 判成脚本流量直接给挑战页。
+// Node 无法控制扩展顺序，但 cipher/curve/sigalgs/ALPN 对齐能把指纹拉近 Chrome。
+const CHROME_TLS = {
+  ciphers: [
+    'TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256',
+    'ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256',
+    'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES256-GCM-SHA384',
+    'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
+    'ECDHE-RSA-AES128-SHA', 'ECDHE-RSA-AES256-SHA',
+    'AES128-GCM-SHA256', 'AES256-GCM-SHA384', 'AES128-SHA', 'AES256-SHA',
+  ].join(':'),
+  ecdhCurve: 'X25519:P-256:P-384',
+  sigalgs: [
+    'rsa_pss_rsae_sha256', 'rsa_pss_rsae_sha384', 'rsa_pss_rsae_sha512',
+    'ecdsa_secp256r1_sha256', 'rsa_pkcs1_sha256',
+    'ecdsa_secp384r1_sha384', 'rsa_pkcs1_sha384', 'rsa_pkcs1_sha512',
+  ].join(':'),
+  minVersion: 'TLSv1.2',
+  maxVersion: 'TLSv1.3',
+  ALPNProtocols: ['http/1.1'],
+};
+const TLS_FIRST = String(process.env.AVPLE_TLS_FIRST || '1') !== '0';
+// 可选：从浏览器 F12 复制 cf_clearance（需同 IP + 同 UA 才有效），或整串 Cookie
+const CF_COOKIE = String(process.env.AVPLE_CF_COOKIE || '').trim();
+const CF_UA = String(process.env.AVPLE_CF_UA || '').trim();
+const UA_OVERRIDE = CF_UA || UA;
+
+function chromeGet(url, opts) {
+  opts = opts || {};
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return resolve({ statusCode: 0, body: '', error: 'bad url' }); }
+    if (u.protocol === 'http:') return resolve({ statusCode: 0, body: '', error: 'skip http' });
+    const headers = Object.assign({
+      'User-Agent': UA_OVERRIDE,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Accept-Encoding': 'gzip, deflate, br',
+      'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+      'sec-fetch-dest': 'document',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-site': 'none',
+      'sec-fetch-user': '?1',
+      'upgrade-insecure-requests': '1',
+      'Referer': `${SITE}/`,
+      ...(CF_COOKIE ? { 'Cookie': /cf_clearance=/.test(CF_COOKIE) ? CF_COOKIE : `cf_clearance=${CF_COOKIE}` } : {}),
+    }, opts.headers || {});
+    const extra = Object.assign({}, CHROME_TLS, {
+      method: opts.method || 'GET', headers, timeout: opts.timeout || TIMEOUT,
+      servername: u.hostname, rejectUnauthorized: false,
+    });
+    if (u.port) extra.port = Number(u.port);
+    let req;
+    try {
+      req = https.request(url, extra, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          let buf = Buffer.concat(chunks);
+          const enc = String(res.headers['content-encoding'] || '');
+          try {
+            if (/gzip/.test(enc)) buf = zlib.gunzipSync(buf);
+            else if (/deflate/.test(enc)) buf = zlib.inflateSync(buf);
+            else if (/br/.test(enc)) buf = zlib.brotliDecompressSync(buf);
+          } catch (_) {}
+          resolve({ statusCode: res.statusCode || 0, body: buf.toString('utf8'), headers: res.headers || {}, url });
+        });
+      });
+    } catch (e) { return resolve({ statusCode: 0, body: '', error: String(e && e.message || e) }); }
+    req.on('error', (e) => resolve({ statusCode: 0, body: '', error: String(e && e.message || e) }));
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} resolve({ statusCode: 0, body: '', error: 'timeout' }); });
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+// ---------- 公共 reader 代理（云端取页，最后兜底）----------
+// 注意：匿名 r.jina.ai 常被强制走 curl 引擎不执行 JS，返回的仍是 CF 挑战页（教训 #104），
+// 这里统一用 isBlocked 校验，拿不到真页面就换下一个，不当作成功。
+function readerChannels(url) {
+  const e = encodeURIComponent(url);
+  const out = [];
+  if (String(process.env.AVPLE_READERS || '1') !== '0') {
+    out.push({ name: 'jina', url: `https://r.jina.ai/${url}`, headers: { 'X-Return-Format': 'html' } });
+    out.push({ name: 'codetabs', url: `https://api.codetabs.com/v1/proxy?quest=${e}` });
+    out.push({ name: 'allorigins', url: `https://api.allorigins.win/raw?url=${e}` });
+    out.push({ name: 'corsproxy', url: `https://corsproxy.io/?${e}` });
+  }
+  const custom = String(process.env.AVPLE_READER_URL || '').trim();
+  if (custom) out.unshift({ name: 'custom', url: custom.includes('{url}') ? custom.replace('{url}', e) : `${custom}${e}` });
+  return out;
+}
+async function readerGet(url) {
+  for (const ch of readerChannels(url)) {
+    try {
+      const r = await rawRequest(ch.url, { timeout: 8000, headers: ch.headers || {} });
+      if (r.statusCode >= 200 && r.statusCode < 400 && !isBlocked(r.statusCode, r.body) && /__NEXT_DATA__|<video/i.test(r.body)) {
+        await log('info', `reader 通道成功 channel=${ch.name} len=${r.body.length}`);
+        return { statusCode: 200, body: r.body, headers: {}, _reader: ch.name };
+      }
+      await log('warn', `reader 通道失败 channel=${ch.name} status=${r.statusCode} len=${(r.body || '').length}`);
+    } catch (e) { await log('warn', `reader 通道异常 channel=${ch.name} err=${e && e.message || e}`); }
+  }
+  return null;
+}
+
 // ---------- 读取响应体（兼容宿主多种返回结构）----------
 function readBody(res) {
   if (!res) return '';
@@ -215,7 +331,7 @@ function statusOf(res) {
 async function sdkGet(url) {
   if (!OmniBox || typeof OmniBox.request !== 'function') return null;
   try {
-    const r = await OmniBox.request(url, { method: 'GET', headers: { 'User-Agent': UA, 'Referer': `${SITE}/` } });
+    const r = await OmniBox.request(url, { method: 'GET', headers: Object.assign({ 'User-Agent': UA_OVERRIDE, 'Referer': `${SITE}/` }, CF_COOKIE ? { 'Cookie': /cf_clearance=/.test(CF_COOKIE) ? CF_COOKIE : `cf_clearance=${CF_COOKIE}` } : {}) });
     return { statusCode: statusOf(r), body: readBody(r) };
   } catch (_) { return null; }
 }
@@ -240,12 +356,13 @@ async function setCachedCfCookie(value) {
   try { await OmniBox.setCache(CF_CACHE_KEY, value, CF_PAGE_TTL); } catch (_) {}
 }
 
-async function fetchCfViaFlare(url) {
-  if (!FLARE) return null;
+async function fetchCfViaFlare(url, base) {
+  const FLARE_BASE = base || FLARE;
+  if (!FLARE_BASE) return null;
   const t0 = Date.now();
   try {
     const payload = JSON.stringify({ cmd: 'request.get', url, maxTimeout: 45000 });
-    const r = await rawRequest(`${FLARE}/v1`, {
+    const r = await rawRequest(`${FLARE_BASE}/v1`, {
       method: 'POST', timeout: 60000,
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: payload,
@@ -270,36 +387,95 @@ async function fetchCfViaFlare(url) {
 }
 
 // 统一取页面：直连 -> SDK -> FlareSolverr(页面缓存) -> 下次直连带 cf_clearance
+// 自动发现本地 FlareSolverr（默认端口 8191）：用户装了就能用，没装不阻塞
+let _flarePromise = null;
+async function resolveFlare() {
+  if (FLARE) return FLARE;
+  if (!CF_AUTO) return '';
+  if (!_flarePromise) {
+    _flarePromise = (async () => {
+      const candidates = [
+        'http://127.0.0.1:8191', 'http://localhost:8191',
+        'http://192.168.1.1:8191', 'http://127.0.0.1:8191/v1',
+      ];
+      for (const c of candidates) {
+        const base = c.replace(/\/v1$/, '');
+        try {
+          const r = await rawRequest(`${base}/v1`, {
+            method: 'POST', timeout: 2500,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cmd: 'request.get', url: 'https://example.com', maxTimeout: 5000 }),
+          });
+          if (r.statusCode >= 200 && r.statusCode < 400 && /"status"\s*:\s*"ok"/.test(r.body || '')) {
+            await log('info', `发现本地 FlareSolverr ${base}`);
+            return base;
+          }
+        } catch (_) {}
+      }
+      return '';
+    })();
+  }
+  const f = await _flarePromise;
+  return f || '';
+}
+
 async function fetchHtml(url, opts) {
   opts = opts || {};
   let last = null;
-  // 1) 直连
-  const direct = await rawRequest(url, opts);
-  last = direct;
-  if (direct.statusCode >= 200 && direct.statusCode < 400 && !isBlocked(direct.statusCode, direct.body)) {
-    return direct;
+  const ok = (r) => r && r.statusCode >= 200 && r.statusCode < 400 && !isBlocked(r.statusCode, r.body);
+
+  // 0) CF 页面缓存（FlareSolverr 成功后写入，避免重复挑战）
+  if (CF_AUTO) {
+    const cached = await getCachedPage(url);
+    if (cached && cached.body && !isBlocked(cached.statusCode || 200, cached.body)) {
+      await log('info', `命中 CF 页面缓存 url=${url} len=${cached.body.length}`);
+      return cached;
+    }
   }
-  await log('warn', `直连被拦 url=${url} status=${direct.statusCode} len=${direct.body.length}`);
-  // 2) SDK 通道
+
+  // 1) Chrome TLS 指纹直连（CF bot score 判定看 JA3/JA4，Node 默认指纹极易吃挑战页）
+  if (TLS_FIRST) {
+    const tlsResp = await chromeGet(url, opts);
+    if (ok(tlsResp)) {
+      await log('info', `Chrome TLS 通道成功 url=${url} status=${tlsResp.statusCode} len=${tlsResp.body.length}`);
+      return tlsResp;
+    }
+    if (tlsResp && tlsResp.statusCode) {
+      await log('warn', `Chrome TLS 被拦 url=${url} status=${tlsResp.statusCode} len=${(tlsResp.body || '').length}`);
+      last = tlsResp;
+    }
+  }
+
+  // 2) 直连
+  const direct = await rawRequest(url, opts);
+  if (ok(direct)) return direct;
+  if (direct && direct.statusCode) last = direct;
+  await log('warn', `直连被拦 url=${url} status=${direct.statusCode} len=${(direct.body || '').length}`);
+
+  // 3) SDK 通道（宿主 Go/HTTP 客户端，可能带自己的 cookie/出口）
   const viaSdk = await sdkGet(url);
-  if (viaSdk && viaSdk.statusCode >= 200 && viaSdk.statusCode < 400 && !isBlocked(viaSdk.statusCode, viaSdk.body)) {
+  if (ok(viaSdk)) {
     await log('info', `SDK 通道成功 url=${url} len=${viaSdk.body.length}`);
     return viaSdk;
   }
   if (viaSdk) last = viaSdk;
-  // 3) FlareSolverr（页面级缓存）
-  if (FLARE && CF_AUTO) {
-    const cached = await getCachedPage(url);
-    if (cached) {
-      await log('info', `命中 CF 页面缓存 url=${url} len=${cached.body.length}`);
-      return cached;
-    }
-    const flare = await fetchCfViaFlare(url);
-    if (flare && flare.body) {
-      await setCachedPage(url, flare);
-      return flare;
+
+  // 4) FlareSolverr（env 指定或本地自动发现；页面级缓存）
+  if (CF_AUTO) {
+    const flareBase = await resolveFlare();
+    if (flareBase) {
+      const flare = await fetchCfViaFlare(url, flareBase);
+      if (flare && flare.body) {
+        await setCachedPage(url, flare);
+        return flare;
+      }
     }
   }
+
+  // 5) 公共 reader 代理（云端取页，最后兜底）
+  const rd = await readerGet(url);
+  if (rd) return rd;
+
   await log('warn', `取页面失败 url=${url} status=${last && last.statusCode} err=${last && last.error || ''}`);
   return last || { statusCode: 0, body: '' };
 }
@@ -435,6 +611,22 @@ function decodePlayId(playId) {
   return { url: /^https?:\/\//.test(s) ? s : '', vid: s };
 }
 
+// ---------- 播放地址缓存（一旦拿到 m3u8 就存起来，CF 拦了也能复播）----------
+const PLAY_CACHE_PREFIX = 'avple:play:';
+async function getPlayCache(vid) {
+  if (!vid || !OmniBox || typeof OmniBox.getCache !== 'function') return '';
+  try {
+    const v = await OmniBox.getCache(PLAY_CACHE_PREFIX + vid);
+    if (typeof v === 'string' && /^https?:\/\//.test(v)) return v;
+    if (v && typeof v === 'object' && typeof v.url === 'string') return v.url;
+  } catch (_) {}
+  return '';
+}
+async function setPlayCache(vid, url) {
+  if (!vid || !url || !OmniBox || typeof OmniBox.setCache !== 'function') return;
+  try { await OmniBox.setCache(PLAY_CACHE_PREFIX + vid, url, 6 * 3600); } catch (_) {}
+}
+
 // ---------- 参数兼容 ----------
 function firstParam(p, keys) {
   p = p || {};
@@ -460,7 +652,7 @@ function keywordOf(p) {
 // ==================== 五方法 ====================
 async function home(params, context) {
   try {
-    await log('info', `home 入口 params=${JSON.stringify(params || {})}`);
+    await log('info', `home 入口 v=${SCRIPT_VERSION} params=${JSON.stringify(params || {})}`);
     const list = await getSitemapList(0);
     const pageItems = list.slice(0, PAGE_SIZE).map(toVod);
     return {
@@ -611,6 +803,7 @@ async function detail(params, context) {
     }
 
     const playUrls = buildPlayUrls(playPath);
+    if (playUrls.length) await setPlayCache(vid, playUrls[0].url);
     const vod = {
       vod_id: vid,
       vod_name: title,
@@ -648,9 +841,14 @@ async function play(params, context) {
     await log('info', `play 入口 playId=${String(playId).slice(0, 80)}`);
     let info = decodePlayId(playId);
     if (!info.url) {
-      // playId 只是 vid：尝试即时请求详情页取 play
+      // playId 只是 vid：先查播放地址缓存，再即时请求详情页取 play
       const vid = info.vid || normalizeVodId(params);
-      if (vid) {
+      const cachedUrl = await getPlayCache(vid);
+      if (cachedUrl) {
+        await log('info', `play 命中地址缓存 vid=${vid}`);
+        info.url = cachedUrl;
+      }
+      if (vid && !info.url) {
         const html = (await fetchHtml(`${SITE}/video/${encodeURIComponent(vid)}`)).body || '';
         const pp = pageProps(extractNextData(html));
         const inst = pp.instance || {};
@@ -660,11 +858,11 @@ async function play(params, context) {
           if (pm) p = pm[1];
         }
         const urls = buildPlayUrls(p);
-        if (urls.length) info.url = urls[0].url;
+        if (urls.length) { info.url = urls[0].url; await setPlayCache(vid, info.url); }
       }
     }
     if (!info.url) {
-      await log('warn', 'play 无法解析播放地址');
+      await log('warn', 'play 无法解析播放地址（详情页被 CF 拦；可设 AVPLE_CF_COOKIE=cf_clearance 值 或 AVPLE_FLARESOLVERR_URL=http://127.0.0.1:8191）');
       return { url: '', urls: [], parse: 0 };
     }
     const header = JSON.stringify({
