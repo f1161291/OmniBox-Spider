@@ -1,7 +1,7 @@
 // @name AVHU
-// @version 1.0.3
+// @version 1.0.4
 // @author omnibox-spider
-// @description 91热爆（avhu.com，KVS/91rb 系，前端 rb 主题）采集源：首页/分类/搜索/详情/播放五方法。已按要求剔除 VIP 专区与 VIP 内容：分类表不含 VIP 入口、列表过滤所有 VIP 卡片、详情/播放拒绝 VIP 锁定视频。play 走 /public/play-url?ref={data-play} 拿 m3u8 直链，parse=0。v1.0.2 修"没有详情页"：resolveVod 支持 id/slug 与纯数字（301 跟随），detail 把 m3u8 编码进 playId 直接返，免二次请求/301。
+// @description 91热爆（avhu.com，KVS/91rb 系，前端 rb 主题）采集源：首页/分类/搜索/详情/播放五方法。VIP 处理：分类表不含 VIP 入口、列表过滤所有 VIP 卡片；详情不再因 play-url 返回 40301 而剔除（v1.0.4：宿主侧 40301 常是访客配额/IP 判定，剔除会导致"没有详情页"），VIP 限制留到 play 返回空。play 走 /public/play-url?ref={data-play} 拿 m3u8 直链，parse=0。v1.0.2 修"没有详情页"：resolveVod 支持 id/slug 与纯数字（301 跟随），detail 把 m3u8 编码进 playId 直接返，免二次请求/301。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/AVHU.js
 
 /**
@@ -427,11 +427,14 @@ async function detail(params, context) {
     const d = parseDetail(html, v.url);
     if (d.vip) { await log("info", `detail VIP 内容剔除（HTML标记）id=${v.id}`); return { list: [] }; }
     if (!d.dataPlay) { await log("info", `detail 无 dataPlay，剔除 id=${v.id}`); return { list: [] }; }
-    // 主动验证 play-url：只有【明确 VIP 信号】才剔除内容（code=40301/vip_locked）。
-    // 【关键】网络失败/超时返回 null 不能当 VIP 剔除——宿主环境网络抖动会让全站 detail 空 list → "没有详情页"。
-    // fail-open：拿不到 m3u8 时仍返回详情，playId 退化存 dataPlay 数字，play() 时再实时取一次。
+    // 主动验证 play-url。注意：40301 不一定代表内容本身是 VIP —— 宿主侧同一 ref 常因访客配额
+    // （guest_quota/user_quota）或 IP 判定返回 40301，而列表卡片并无 VIP 标记（首页已按 rb-badge--vip 过滤）。
+    // detail 不再因此剔除内容，否则整站详情页全空 → 用户看到"没有详情页"；VIP 限制留到 play() 返回空。
+    // 网络失败/超时返回 null 同样不剔除（fail-open，playId 退化存 dataPlay 数字，play() 时再实时取）。
     const check = await fetchPlayUrl(d.dataPlay);
-    if (check && check.vip === true) { await log("info", `detail VIP 内容剔除 id=${v.id} ref=${d.dataPlay}`); return { list: [] }; }
+    if (check && check.vip === true) {
+      await log("warn", `detail play-url 返回 VIP 限制(40301)，仍返回详情页 id=${v.id} ref=${d.dataPlay}`);
+    }
     await log("info", `detail 解析 name=${d.name} ref=${d.dataPlay} pic=${d.pic ? "有" : "无"} 可用链=${check && check.play_url ? "有" : "无(退化到play时取)"}`);
     // 有真实 m3u8 就编码直返（免二次请求）；否则退化用 dataPlay 数字当 playId，play() 里再取。
     const playValue = check && check.play_url ? encodePlayId(check.play_url, v.id) : d.dataPlay;
