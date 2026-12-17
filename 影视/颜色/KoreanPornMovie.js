@@ -1,392 +1,536 @@
 // @name Korean Porn Movie
-// @author 宝宝巴士
-// @description koreanpornmovie.com：WordPress 视频站；首页/分类/标签/搜索/分页；卡片 article 取标题/封面/时长；详情页 itemprop="contentUrl" 直取 mp4 直链（HTTP 200 + Range 206 实测可播）
-// @version 1.0.1
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/KoreanPornMovie.js
+// @version 1.0.2
+// @author omnibox-spider (基于 宝宝巴士 v1.0.1 重写)
+// @description KoreanPornMovie(koreanpornmovie.com，WordPress+Cloudflare)采集源：首页/最新分页/tag分类/搜索/详情/播放五方法；列表解析 <article> 卡片，详情从 meta itemprop=contentUrl 提取 koreanporn.stream mp4 直链(206 Range)，parse=0 直出。三通道取网页(宿主SDK→原生fetch→云端reader) + 200软拦截内容特征校验；vod_id 用页面 slug，标题/封面解码 HTML 实体；detail/play 入参全兼容(videoId/video_id/vod_id/vodId/id/ids)。日志走 OmniBox.log + stderr 双写。
+// @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/KoreanPornMovie.js
+
 /**
- * ============================================================================
- * Korean Porn Movie（koreanpornmovie.com）OmniBox 采集源
- * ============================================================================
- *
- * 【站点事实（2026-11-18 实测）】
- *   WordPress 视频站，服务端渲染 HTML。
- *   首页：/                       （75 个 article 卡片）
- *   分类：/category/{slug}/       实测 /category/korean/ 44 条
- *   标签：/tag/{slug}/
- *   搜索：/?s={关键词}             （GET，form#searchform）
- *   分页：/{路径}/page/{n}/        实测 /page/2/ 75 条
- *   详情：/{slug}/
- *
- * 【列表卡片】
- *   <article data-video-id="video_1" data-post-id="10389"
- *            data-main-thumb="https://.../xxx.jpg"
- *            class="loop-video thumb-block video-preview-item ...">
- *     <a href="https://koreanpornmovie.com/{slug}/" title="标题">
- *       <img class="video-main-thumb" src="封面">
- *       <span class="duration"><i class="fa fa-clock-o"></i>01:02:54</span>
- *       <header class="entry-header"><span>标题</span></header>
- *     </a>
- *   </article>
- *   注意：部分 article 带 data-trailer（xvideos-cdn 预览片），不是正片，忽略。
- *
- * 【详情 / 播放】
- *   详情页 <meta itemprop="contentUrl" content="https://koreanporn.stream/xxx.mp4">
- *   就是真实 mp4 直链（实测 HTTP 200，97MB，支持 Range 206）。
- *   另有 itemprop="duration"（ISO8601，如 P0DT1H2M54S）、
- *        itemprop="thumbnailUrl"、itemprop="uploadDate"、og:image。
- *   play() 直接 parse=0 返回 mp4 直链，带 Referer。
+ * 实站事实（2026-12-18 实测，改代码前先读这段）
+ * 1) 主域 koreanpornmovie.com，Cloudflare，DNS 仅 IPv6(2606:4700::) 但出口可达；HTTP 200 ~138KB。
+ *    可用 KPM_HOST 覆盖（逗号分隔域名池）。server=cloudflare，未见 CF 挑战页。
+ * 2) 列表卡片：<article data-video-id data-main-thumb data-post-id="ID" class="loop-video ...">
+ *    内 <a href="https://koreanpornmovie.com/{slug}/" title="标题"> + <img class=video-main-thumb src alt>
+ *    + <span class="duration"><i .../>01:14:50</span>。详情 URL 是 /{slug}/（slug 即 vod_id，无数字 id）。
+ *    卡片标题优先 a[title]，其次 img[alt]；封面优先 img.video-main-thumb[src]，其次 data-main-thumb。
+ * 3) 主列表容器 <div class="videos-list">；首页 75 卡片/页。搜索页顶部有演员结果区(<li wpst-search-actor>)，
+ *    不是 <article>，按 article 解析不会混入。按 href/data-post-id 去重。
+ * 4) 详情 /{slug}/：og:title 标题；封面 itemprop=thumbnailUrl(或 og:image)；时长 itemprop=duration(ISO8601
+ *    如 P0DT1H39M35S)；**播放地址在 <meta itemprop="contentUrl" content="https://koreanporn.stream/...mp4">**，
+ *    iframe srcdoc 内 <source src> 与之一致。mp4 直链实测 200/206 Range、无鉴权 → parse=0 直出。
+ *    部分图文帖无 contentUrl → play 返回空 urls。
+ * 5) 分类走 tag：/tag/{slug}/ + /tag/{slug}/page/{N}/（如 /tag/korean/page/12/）。tag 页 62 卡片/页。
+ *    home.class 给最新 + 常用 tag(korean/milf/asian/amateur/18-movies/4k)。
+ * 6) 搜索 /?s={urlencode(kw)}，分页 /page/{N}/?s={kw}（标题 "You searched for X | Page 2 of 11"）。
+ *    解析主列表 article，pagecount 取 /page/N/ 最大值。
+ * 7) 日志走 OmniBox.log + stderr 双写，绝不写 stdout；缺 SDK 时安全降级。
  *
  * 【环境变量】
- *   KPM_HOST   站点地址，默认 https://koreanpornmovie.com
- *   KPM_UA     自定义 User-Agent
- * ============================================================================
+ *  KPM_HOST      域名池，逗号分隔，默认 https://koreanpornmovie.com
+ *  KPM_TIMEOUT   单请求超时毫秒，默认 15000
  */
 
-const https = require('https');
-const http = require('http');
-const zlib = require('zlib');
-
 let OmniBox;
-try { OmniBox = require('omnibox_sdk'); }
-catch (_) {
-  OmniBox = {
-    log() {},
-    getCache() { return null; },
-    setCache() { return Promise.resolve(); },
-    deleteCache() { return Promise.resolve(); },
-  };
+try {
+  OmniBox = require("omnibox_sdk");
+} catch (_) {
+  OmniBox = { log() {} };
 }
 let runner;
-try { runner = require('spider_runner'); }
-catch (_) { runner = { run() {} }; }
+try {
+  runner = require("spider_runner");
+} catch (_) {
+  runner = { run() {} };
+}
 
-const PREFIX = '[kpm]';
-function logI(m) { try { Promise.resolve(OmniBox.log('info', `${PREFIX} ${m}`)).catch(() => {}); } catch (_) {} }
-function logE(m) { try { Promise.resolve(OmniBox.log('error', `${PREFIX} ${m}`)).catch(() => {}); } catch (_) {} }
-
-const HOST = String(process.env.KPM_HOST || 'https://koreanpornmovie.com').replace(/\/+$/, '');
-const UA = String(process.env.KPM_UA || '').trim()
-  || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
-/* ---------------- HTTP ---------------- */
-function decompress(buf, encoding) {
-  const enc = String(encoding || '').toLowerCase();
+const SCRIPT_VERSION = "1.0.2";
+const PREFIX = "[kpm]";
+function log(level, message) {
+  const line = `${PREFIX} ${message}`;
   try {
-    if (enc.includes('br')) return zlib.brotliDecompressSync(buf);
-    if (enc.includes('gzip')) return zlib.gunzipSync(buf);
-    if (enc.includes('deflate')) return zlib.inflateSync(buf);
+    if (OmniBox && typeof OmniBox.log === "function") {
+      const p = OmniBox.log(level, line);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return;
+    }
   } catch (_) {}
-  return buf;
+  try { process.stderr.write(`[${level}] ${line}\n`); } catch (_) {}
 }
-function nodeRequest(urlStr, options = {}, redirects = 0) {
-  return new Promise((resolve, reject) => {
-    if (redirects > 4) return reject(new Error('重定向过多'));
-    let u;
-    try { u = new URL(urlStr); } catch (e) { return reject(e); }
-    const isHttps = u.protocol === 'https:';
-    const client = isHttps ? https : http;
-    const headers = Object.assign({
-      'User-Agent': UA,
-      'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      'Accept-Encoding': 'gzip, deflate, br',
-      'Referer': `${u.origin}/`,
-    }, options.headers || {});
-    const req = client.request({
-      protocol: u.protocol,
-      hostname: u.hostname,
-      port: u.port || (isHttps ? 443 : 80),
-      path: u.pathname + u.search,
-      method: 'GET',
-      headers,
-      timeout: options.timeout || 20000,
-      rejectUnauthorized: false,
-    }, (res) => {
-      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-        res.resume();
-        return nodeRequest(new URL(res.headers.location, u.href).href, options, redirects + 1)
-          .then(resolve).catch(reject);
-      }
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({
-        statusCode: res.statusCode,
-        headers: res.headers,
-        body: decompress(Buffer.concat(chunks), res.headers['content-encoding']).toString('utf-8'),
-      }));
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(new Error('请求超时')); });
-    req.end();
+
+function normalizeHost(raw) {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  const withProto = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+  try { const u = new URL(withProto); return `${u.protocol}//${u.host}`; }
+  catch (_) { return ""; }
+}
+function parseHosts() {
+  const env = process.env.KPM_HOST || "";
+  const arr = String(env).split(",").map(normalizeHost).filter(Boolean);
+  return arr.length ? arr : ["https://koreanpornmovie.com"];
+}
+const HOSTS = parseHosts();
+const TIMEOUT = Math.max(3000, Number(process.env.KPM_TIMEOUT || 15000) || 15000);
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const HEADERS = {
+  "User-Agent": UA,
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+
+const hostHealth = Object.create(null);
+function hostState(host) {
+  return hostHealth[host] || (hostHealth[host] = { fail: 0, blockUntil: 0 });
+}
+function isBlockedPage(status, body) {
+  if (status === 403 || status === 444 || status === 429) return true;
+  if (/Attention Required!|Cloudflare Ray ID|cf-browser-verification|Just a moment/i.test(String(body || "").slice(0, 4000))) return true;
+  return false;
+}
+function looksLikeSite(body) {
+  const s = String(body || "");
+  if (/Attention Required|Just a moment|you have been blocked|cf-chl|challenge-platform|Verify you are human/i.test(s)) return false;
+  return /videos-list|data-post-id|wpst-search|koreanpornmovie|itemprop=["']contentUrl/i.test(s);
+}
+function pickHosts() {
+  const now = Date.now();
+  const healthy = HOSTS.filter(h => {
+    const s = hostState(h);
+    return !(s.fail >= 2 && s.blockUntil > now);
   });
+  const list = healthy.length ? healthy : HOSTS.slice();
+  return list.slice().sort((a, b) => hostState(a).fail - hostState(b).fail);
 }
-async function fetchHtml(url) {
-  if (OmniBox && typeof OmniBox.request === 'function') {
+
+function bodyOf(r) {
+  if (r == null) return "";
+  if (typeof r === "string") return r;
+  if (Buffer.isBuffer(r)) return r.toString("utf8");
+  for (const k of ["body", "data", "content", "text"]) {
+    if (r[k] != null) return typeof r[k] === "string" ? r[k] : String(r[k]);
+  }
+  return "";
+}
+function statusOf(r) {
+  if (!r) return 0;
+  return Number(r.statusCode || r.status || r.code) || 0;
+}
+
+async function nativeGet(url) {
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), TIMEOUT);
+    let r;
     try {
-      const r = await OmniBox.request(url, {
-        method: 'GET',
-        headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
-        timeout: 20000,
-      });
-      const body = typeof r.body === 'string' ? r.body : JSON.stringify(r.body || '');
-      if (body) return body;
+      r = await fetch(url, { method: "GET", headers: HEADERS, signal: ctl.signal, redirect: "follow" });
+    } finally {
+      clearTimeout(timer);
+    }
+    const text = await r.text();
+    return { statusCode: r.status, body: text, headers: {} };
+  } catch (e) {
+    return { statusCode: 0, body: "", error: String(e && e.message || e) };
+  }
+}
+
+async function readerGet(url) {
+  const targets = [
+    u => `https://r.jina.ai/${u}`,
+    u => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+  ];
+  for (const build of targets) {
+    try {
+      const r = await nativeGet(build(url));
+      if (r.statusCode === 200 && r.body && r.body.length > 200) {
+        let text = r.body;
+        if (/^\s*```/.test(text)) text = text.replace(/^\s*```[^\n]*\n?/, "").replace(/```\s*$/, "");
+        return { statusCode: 200, body: text, headers: {} };
+      }
     } catch (_) {}
   }
-  const r = await nodeRequest(url);
-  return String(r.body || '');
+  return { statusCode: 0, body: "", error: "reader all failed" };
 }
 
-/* ---------------- 工具 ---------------- */
-function cleanText(s) {
-  return String(s || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+/** 三通道串行取网页：宿主 SDK → 原生 fetch → 云端 reader */
+async function requestRaw(url) {
+  const trail = [];
+  try {
+    if (OmniBox && typeof OmniBox.request === "function") {
+      const r = await OmniBox.request(url, { method: "GET", headers: HEADERS, timeout: TIMEOUT });
+      const sc = statusOf(r), body = bodyOf(r);
+      if (sc === 200 && body && !isBlockedPage(200, body)) return { statusCode: 200, body, headers: (r && r.headers) || {} };
+      trail.push(`sdk:${sc}${isBlockedPage(sc, body) ? "(CF)" : ""}`);
+    }
+  } catch (e) {
+    trail.push(`sdk-err:${String(e && e.message || e).slice(0, 40)}`);
+  }
+  const n = await nativeGet(url);
+  if (n.statusCode === 200 && n.body && n.body.length > 200 && !isBlockedPage(200, n.body)) {
+    return { statusCode: 200, body: n.body, headers: {} };
+  }
+  trail.push(`native:${n.statusCode}${n.error ? ":" + n.error.slice(0, 30) : ""}`);
+  const g = await readerGet(url);
+  if (g.statusCode === 200 && g.body && g.body.length > 200 && !isBlockedPage(200, g.body)) {
+    return { statusCode: 200, body: g.body, headers: {}, viaReader: true };
+  }
+  trail.push("reader:fail");
+  return { statusCode: 0, body: "", error: trail.join(" | ") };
 }
-function absUrl(u) {
-  let s = String(u || '').replace(/&amp;/gi, '&').trim();
-  if (!s) return '';
-  s = s.replace(/\\\//g, '/');
-  if (s.startsWith('//')) return 'https:' + s;
-  if (s.startsWith('/')) return HOST + s;
-  if (!/^https?:\/\//i.test(s)) return HOST + '/' + s;
+
+async function fetchSite(pathname, tag, needSiteCheck) {
+  const hosts = pickHosts();
+  const trail = [];
+  for (const host of hosts) {
+    const url = /^https?:\/\//i.test(pathname) ? pathname : host + pathname;
+    const r = await requestRaw(url);
+    if (r.statusCode === 200 && r.body && r.body.length > 200 && !isBlockedPage(200, r.body)) {
+      if (needSiteCheck !== false && !looksLikeSite(r.body)) {
+        const st = hostState(host);
+        st.fail += 1;
+        st.blockUntil = Date.now() + 60000;
+        const peek = String(r.body).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+        trail.push(`${host}=200但无内容特征(${peek})`);
+        log("warn", `${tag || "fetch"} ${host} ${pathname} 200 len=${r.body.length} 但无本站内容特征，换域名；片段="${peek}"`);
+        continue;
+      }
+      hostState(host).fail = 0;
+      log("info", `${tag || "fetch"} ${host} ${pathname} 200 len=${r.body.length}${r.viaReader ? " viaReader" : ""}`);
+      return { body: r.body, host, url };
+    }
+    const st = hostState(host);
+    st.fail += 1;
+    if (isBlockedPage(r.statusCode, r.body)) st.blockUntil = Date.now() + 60000;
+    const why = r.error ? `ERR:${r.error}` : `HTTP:${r.statusCode}${isBlockedPage(r.statusCode, r.body) ? "(CF拦截)" : ""}`;
+    trail.push(`${host}=${why}`);
+    log("warn", `${tag || "fetch"} ${host} ${pathname} ${why}`);
+  }
+  log("error", `${tag || "fetch"} 全部域名失败 ${pathname} :: ${trail.join("; ")}`);
+  return null;
+}
+
+function absUrl(host, maybeUrl) {
+  const u = String(maybeUrl || "").trim();
+  if (!u) return "";
+  if (/^https?:\/\//i.test(u)) return u;
+  try { return new URL(u, host).href; } catch (_) { return host + u; }
+}
+function cleanText(v) {
+  return String(v == null ? "" : v)
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#160;|&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"')
+    .replace(/&#0?39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ").trim();
+}
+function decodeEntities(s) {
+  return String(s || "")
+    .replace(/&#(\d+);/g, (_, d) => { try { return String.fromCodePoint(Number(d)); } catch (_) { return _; } })
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch (_) { return _; } })
+    .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ");
+}
+function metaContent(html, attr, name) {
+  const re = new RegExp(`<meta[^>]*${attr}=["']${name}["'][^>]*content=["']([^"']*)["']`, "i");
+  const m = html.match(re);
+  if (m) return decodeEntities(m[1]);
+  const re2 = new RegExp(`<meta[^>]*content=["']([^"']*)["'][^>]*${attr}=["']${name}["']`, "i");
+  const m2 = html.match(re2);
+  return m2 ? decodeEntities(m2[1]) : "";
+}
+
+/** 从卡片/URL 提取 slug（详情 URL 形如 /{slug}/，slug 即 vod_id） */
+function videoIdFrom(raw) {
+  const s = String(raw || "").trim();
+  if (/\.(m3u8|mp4)(\?|$)/i.test(s)) return "";
+  let m = s.match(/koreanpornmovie\.com\/([^\/?#]+)/i);
+  if (m) return decodeURIComponent(m[1]);
+  m = s.match(/\/([^\/?#]+)\/?$/);
+  if (m) return decodeURIComponent(m[1]);
   return s;
 }
-/** ISO8601 时长 → mm:ss / hh:mm:ss */
-function parseDuration(iso) {
-  const m = /P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/i.exec(String(iso || ''));
-  if (!m) return '';
-  const d = Number(m[1] || 0), h = Number(m[2] || 0), mi = Number(m[3] || 0), s = Number(m[4] || 0);
-  const total = d * 86400 + h * 3600 + mi * 60 + s;
-  if (!total) return '';
-  const hh = Math.floor(total / 3600);
-  const mm = Math.floor((total % 3600) / 60);
-  const ss = String(total % 60).padStart(2, '0');
-  return hh > 0 ? `${hh}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`;
-}
 
-/* ---------------- 分类 ---------------- */
-const CLASSES = [
-  { type_id: 'home', type_name: '首页推荐' },
-  { type_id: 'korean', type_name: '韩国' },
-  { type_id: 'korean-adult-movies', type_name: '韩国成人' },
-  { type_id: 'asian-erotic', type_name: '亚洲情色' },
-  { type_id: 'celebrity-porn-movies', type_name: '名人' },
-  { type_id: 'korean-erotic', type_name: '韩国情色' },
-];
+/** 主列表卡片解析：article 块内 a[href]+title / img.video-main-thumb[src] / span.duration */
+function parseList(html, host) {
+  const out = [];
+  const seen = Object.create(null);
+  const blocks = String(html || "").match(/<article\b[\s\S]*?<\/article>/gi) || [];
+  for (const block of blocks) {
+    let href = "", title = "";
+    const aM1 = block.match(/<a[^>]+href=["']([^"']+)["'][^>]*title=["']([^"']*)["']/i);
+    if (aM1) { href = aM1[1]; title = aM1[2]; }
+    else {
+      const aM2 = block.match(/<a[^>]+title=["']([^"']*)["'][^>]*href=["']([^"']+)["']/i);
+      if (aM2) { title = aM2[1]; href = aM2[2]; }
+    }
+    if (!href) {
+      const h = block.match(/<a[^>]+href=["'](https?:\/\/[^"']+\/[^"']+\/)["']/i);
+      if (h) href = h[1];
+    }
+    if (!href || !/\/[^/]+\/?$/.test(href)) continue;
+    // 排除非视频导航链接
+    if (/\/(page|tag|actor|actors|tags|category|feed|comments|contact|dmca)\//i.test(href)) continue;
+    const id = videoIdFrom(href);
+    if (!id || seen[id]) continue;
+    seen[id] = 1;
 
-/* ---------------- 列表解析 ---------------- */
-function parseList(html) {
-  const s = String(html || '');
-  const list = [];
-  const seen = new Set();
-  const re = /<article\b([^>]*)>([\s\S]{0,2000}?)<\/article>/gi;
-  let m;
-  while ((m = re.exec(s)) !== null) {
-    const attrs = m[1];
-    const block = m[2];
+    let pic = "";
+    const imgM = block.match(/<img[^>]+class=["'][^"']*video-main-thumb[^"']*["'][^>]*src=["']([^"']+)["']/i)
+      || block.match(/<img[^>]+src=["']([^"']+)["'][^>]*class=["'][^"']*video-main-thumb/i);
+    if (imgM) pic = imgM[1];
+    if (!pic) {
+      const dm = block.match(/data-main-thumb=["']([^"']+)["']/i);
+      if (dm) pic = dm[1];
+    }
+    if (!pic) {
+      const anyImg = block.match(/<img[^>]+src=["']([^"']+\.(?:jpg|jpeg|png|webp))["']/i);
+      if (anyImg) pic = anyImg[1];
+    }
 
-    const hrefM = /\bhref="([^"]+)"/i.exec(block);
-    const titleM = /\btitle="([^"]+)"/i.exec(block);
-    if (!hrefM) continue;
-    const url = absUrl(hrefM[1]);
-    const title = cleanText((titleM && titleM[1]) || '');
-    if (!title) continue;
+    if (!title) {
+      const altM = block.match(/<img[^>]+alt=["']([^"']+)["']/i);
+      if (altM) title = altM[1];
+    }
+    const durM = block.match(/class=["']duration["'][^>]*>([\s\S]*?)<\/span>/i);
+    const dur = durM ? cleanText(durM[1]) : "";
 
-    const idM = /data-post-id="(\d+)"/i.exec(attrs);
-    const id = idM ? idM[1] : (url.match(/\/(\d+)(\/|$)/) || [])[1] || url;
-
-    // 封面：优先 data-main-thumb，再 img.video-main-thumb / img[src]
-    let pic = '';
-    const dt = /data-main-thumb="([^"]+)"/i.exec(attrs);
-    const im = /<img[^>]*\b(?:data-src|src)="([^"]+)"/i.exec(block);
-    pic = absUrl((dt && dt[1]) || (im && im[1]) || '');
-    // 跳过占位小图（如 1x1）
-    if (/placeholder|1x1|blank/i.test(pic)) pic = '';
-
-    const durM = /<span[^>]*class="[^"]*duration[^"]*"[^>]*>([\s\S]{0,80}?)<\/span>/i.exec(block);
-    const duration = cleanText(durM ? durM[1] : '');
-
-    if (seen.has(String(id))) continue;
-    seen.add(String(id));
-    list.push({
-      vod_id: String(id),
-      vod_name: title,
-      vod_pic: pic,
-      vod_remarks: duration,
-      vod_tag: 'video',
-      vod_url: url,
+    out.push({
+      vod_id: id,
+      vod_name: decodeEntities(title).trim() || id,
+      vod_pic: absUrl(host, pic),
+      type_id: "latest",
+      type_name: "最新",
+      vod_remarks: dur,
     });
   }
-  return list;
+  return out;
 }
+
+/** pagecount：取 /page/N/ 链接最大值 */
 function parsePageCount(html) {
-  const s = String(html || '');
+  const s = String(html || "");
   let max = 1;
-  const re = /\/page\/(\d+)\//g;
+  const re = /\/page\/(\d+)\//gi;
   let m;
   while ((m = re.exec(s)) !== null) {
     const n = Number(m[1]);
-    if (n > max && n < 100000) max = n;
+    if (n > max) max = n;
   }
   return max;
 }
 
-/* ---------------- 详情 ---------------- */
-async function fetchDetail(idOrUrl) {
-  const raw = String(idOrUrl || '').trim();
-  if (!raw) return null;
-  // 数字 id → 从首页/搜索找 URL 不可行；直接用 /?p={id} 兜底
-  let pageUrl = /^https?:\/\//i.test(raw) ? raw : (/^\d+$/.test(raw) ? `${HOST}/?p=${raw}` : `${HOST}/${raw}`);
-  const html = await fetchHtml(pageUrl);
-  if (!html) return null;
-
-  const tm = /<meta[^>]*property="og:title"[^>]*content="([^"]+)"/i.exec(html)
-    || /<title[^>]*>([^<]*)<\/title>/i.exec(html);
-  let title = cleanText(tm ? tm[1] : '');
-  title = title.replace(/\s*\|\s*Korean Porn.*$/i, '').trim();
-
-  const picM = /<meta[^>]*property="og:image"[^>]*content="([^"]+)"/i.exec(html)
-    || /itemprop="thumbnailUrl"[^>]*content="([^"]+)"/i.exec(html);
-  const pic = absUrl(picM ? picM[1] : '');
-
-  const durM = /itemprop="duration"[^>]*content="([^"]+)"/i.exec(html);
-  const duration = parseDuration(durM ? durM[1] : '');
-
-  const dateM = /itemprop="uploadDate"[^>]*content="([^"]+)"/i.exec(html);
-  const date = dateM ? String(dateM[1]).slice(0, 10) : '';
-
-  // 播放直链：itemprop="contentUrl"
-  let media = '';
-  const cu = /itemprop="contentUrl"[^>]*content="([^"]+)"/i.exec(html);
-  if (cu) media = absUrl(cu[1]);
-  if (!media) {
-    const rawMp4 = /(https?:\/\/[^"'\s]+\.mp4[^"'\s]*)/i.exec(html);
-    if (rawMp4) media = absUrl(rawMp4[1]);
-  }
-
-  const vod = {
-    vod_id: raw,
-    vod_name: title || `视频 ${raw}`,
-    vod_pic: pic,
-    vod_remarks: [duration, date].filter(Boolean).join(' / '),
-    vod_content: cleanText((/<meta[^>]*name="description"[^>]*content="([^"]*)"/i.exec(html) || [])[1] || ''),
-    vod_play_sources: media ? [{ name: 'KoreanPorn', episodes: [{ name: '正片', playId: media }] }] : [],
-    vod_url: pageUrl,
-  };
-  if (media) {
-    vod.vod_play_from = 'KoreanPorn';
-    vod.vod_play_url = `正片$${media}`;
-  }
-  return vod;
+/** 详情播放地址：<meta itemprop="contentUrl" content="mp4直链">，iframe srcdoc 内 source src 兜底 */
+function parseContentUrl(html) {
+  const s = String(html || "");
+  let m = s.match(/<meta[^>]*itemprop=["']contentUrl["'][^>]*content=["']([^"']+)["']/i)
+    || s.match(/<meta[^>]*content=["']([^"']+)["'][^>]*itemprop=["']contentUrl["']/i);
+  if (m) return decodeEntities(m[1]).replace(/&quot;/g, "");
+  // 兜底1：iframe srcdoc 里的 <source src="...">（HTML 实体双重转义）
+  let dec = s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  m = dec.match(/<source[^>]+src=["']([^"']+\.(?:mp4|m3u8)[^"']*)["']/i);
+  if (m) return decodeEntities(m[1]);
+  // 兜底2：任意 mp4/m3u8 直链（排除 trailer 预览）
+  m = s.match(/(https?:\/\/[^"' <>]+\.(?:mp4|m3u8)[^"' <>]*)/i);
+  if (m && !/videopreview|trailer/i.test(m[1])) return decodeEntities(m[1]);
+  return "";
 }
 
-/* ---------------- 播放 ---------------- */
-async function play(params, context) {
-  const p = params || {};
-  const raw = String(p.playId || p.id || p.url || '').trim();
-  logI(`play playId=${raw.slice(0, 110)} from=${(context && context.from) || 'web'}`);
-  if (!raw) return { parse: 0, jx: 0, urls: [] };
-
-  const header = { 'User-Agent': UA, Referer: `${HOST}/` };
-  if (/\.(mp4|m3u8|ts)(\?|$)/i.test(raw)) {
-    return { parse: 0, jx: 0, flag: 'KoreanPorn', url: raw, urls: [{ name: '正片', url: raw }], header };
-  }
-  // 详情页 URL / slug → 现场解析
-  if (/\.html\//i.test(raw) || /\/\d+\/?$/.test(raw) || (!/^https?:\/\//i.test(raw))) {
-    try {
-      const v = await fetchDetail(raw);
-      const first = v && v.vod_play_sources[0] && v.vod_play_sources[0].episodes[0];
-      if (first) return {
-        parse: 0, jx: 0, flag: 'KoreanPorn',
-        url: first.playId,
-        urls: [{ name: '正片', url: first.playId }],
-        header,
-      };
-    } catch (e) {
-      logI(`[play] 解析失败: ${e.message}`);
-    }
-  }
-  return { parse: 1, jx: 0, flag: 'KoreanPorn', url: raw, urls: [{ name: '正片', url: raw }], header };
+/** ISO8601 时长 P0DT1H39M35S → 秒 */
+function isoDurationToSec(v) {
+  const s = String(v || "");
+  if (!s || s[0] !== "P") return 0;
+  const h = (s.match(/(\d+)H/) || [])[1] || 0;
+  const m = (s.match(/(\d+)M/) || [])[1] || 0;
+  const sec = (s.match(/(\d+)S/) || [])[1] || 0;
+  const d = (s.match(/(\d+)D/) || [])[1] || 0;
+  return Number(d) * 86400 + Number(h) * 3600 + Number(m) * 60 + Number(sec);
 }
 
-/* ---------------- 五方法 ---------------- */
+const CATEGORY_DEFS = [
+  { type_id: "latest", type_name: "最新" },
+  { type_id: "korean", type_name: "韩国" },
+  { type_id: "milf", type_name: "熟女" },
+  { type_id: "asian", type_name: "亚洲" },
+  { type_id: "amateur", type_name: "素人" },
+  { type_id: "18-movies", type_name: "18+" },
+  { type_id: "4k", type_name: "4K" },
+];
+
+function buildLegacyPlayFields(sources) {
+  const from = [], url = [];
+  for (const s of sources || []) {
+    const eps = (s.episodes || []).map(ep => `${ep.name}$${ep.playId}`).join("#");
+    if (!eps) continue;
+    from.push(s.name || "默认");
+    url.push(eps);
+  }
+  return { vod_play_from: from.join("$$$"), vod_play_url: url.join("$$$") };
+}
+
 async function home(params, context) {
   try {
-    logI(`home from=${(context && context.from) || 'web'}`);
-    const html = await fetchHtml(`${HOST}/`);
-    const list = parseList(html);
-    logI(`home 返回 ${list.length} 条`);
-    return { class: CLASSES, filters: {}, list, parse: 0, jx: 0 };
+    log("info", `home 入口 v=${SCRIPT_VERSION} from=${(context && context.from) || "web"}`);
+    const r = await fetchSite("/", "home");
+    if (!r) return { class: [], list: [] };
+    const list = parseList(r.body, r.host);
+    log("info", `home 完成 卡片=${list.length} 末页=${parsePageCount(r.body)}`);
+    return { class: CATEGORY_DEFS, list };
   } catch (e) {
-    logE(`home 失败: ${e.message}`);
-    return { class: CLASSES, filters: {}, list: [], parse: 0, jx: 0 };
+    log("error", `home 失败 ${e && e.message || e}`);
+    return { class: [], list: [] };
   }
 }
 
 async function category(params, context) {
-  const p = params || {};
-  const typeId = String(p.categoryId || p.type_id || p.tid || 'home').trim();
-  const page = Math.max(1, Number(p.page || 1));
   try {
-    logI(`category type=${typeId} page=${page}`);
-    let path = '/';
-    if (typeId === 'korean') path = '/category/korean/';
-    else if (typeId !== 'home') path = `/tag/${encodeURIComponent(typeId)}/`;
-    if (page > 1) path = `${path.replace(/\/+$/, '')}/page/${page}/`;
-    const html = await fetchHtml(`${HOST}${path}`);
-    const list = parseList(html);
-    const pagecount = parsePageCount(html);
-    logI(`category 返回 ${list.length} 条，pagecount=${pagecount}`);
-    return { page, pagecount, total: pagecount * list.length, limit: list.length, list };
+    const page = Math.max(1, Number(params && params.page) || 1);
+    const tid = String((params && (params.type_id || params.typeId || params.id || params.categoryId)) || "latest").trim() || "latest";
+    log("info", `category 入口 type=${tid} page=${page}`);
+    let path;
+    if (tid === "latest" || tid === "all") {
+      path = page > 1 ? `/page/${page}/` : "/";
+    } else {
+      const tag = encodeURIComponent(tid);
+      path = page > 1 ? `/tag/${tag}/page/${page}/` : `/tag/${tag}/`;
+    }
+    const r = await fetchSite(path, "category");
+    if (!r) return { page, pagecount: 0, total: 0, list: [] };
+    const list = parseList(r.body, r.host);
+    const pagecount = parsePageCount(r.body);
+    log("info", `category 完成 type=${tid} page=${page} 卡片=${list.length} pagecount=${pagecount}`);
+    return { page, pagecount, total: pagecount * list.length, limit: list.length || 30, list };
   } catch (e) {
-    logE(`category 失败: ${e.message}`);
-    return { page, pagecount: 0, total: 0, limit: 0, list: [] };
-  }
-}
-
-async function detail(params, context) {
-  const p = params || {};
-  const raw = typeof params === 'string' ? params : (p.vod_id || p.id || p.videoId || '');
-  logI(`detail id=${String(raw).slice(0, 80)}`);
-  if (!raw) return { list: [] };
-  try {
-    const v = await fetchDetail(raw);
-    if (!v) return { list: [] };
-    logI(`detail 成功: ${String(v.vod_name).slice(0, 40)}，线路 ${v.vod_play_sources.length}`);
-    return { list: [v] };
-  } catch (e) {
-    logE(`detail 失败: ${e.message}`);
-    return { list: [] };
+    log("error", `category 失败 ${e && e.message || e}`);
+    const page = Math.max(1, Number(params && params.page) || 1);
+    return { page, pagecount: 0, total: 0, list: [] };
   }
 }
 
 async function search(params, context) {
-  const p = params || {};
-  const wd = String(p.wd || p.keyword || p.k || '').trim();
-  const page = Math.max(1, Number(p.page || 1));
-  logI(`search wd=${wd} page=${page}`);
-  if (!wd) return { page: 1, pagecount: 0, total: 0, limit: 0, list: [] };
   try {
-    let url = `${HOST}/?s=${encodeURIComponent(wd)}`;
-    if (page > 1) url += `&paged=${page}`;
-    const html = await fetchHtml(url);
-    const list = parseList(html);
-    const pagecount = parsePageCount(html);
-    logI(`search 返回 ${list.length} 条`);
-    return { page, pagecount, total: pagecount * list.length, limit: list.length, list };
+    const kw = String((params && (params.keyword || params.wd)) || "").trim();
+    const page = Math.max(1, Number(params && params.page) || 1);
+    if (!kw) return { page: 1, pagecount: 0, total: 0, list: [] };
+    log("info", `search 入口 kw=${kw} page=${page}`);
+    const q = encodeURIComponent(kw);
+    const path = page > 1 ? `/page/${page}/?s=${q}` : `/?s=${q}`;
+    const r = await fetchSite(path, "search");
+    if (!r) return { page, pagecount: 0, total: 0, list: [] };
+    const list = parseList(r.body, r.host);
+    const pagecount = Math.max(1, parsePageCount(r.body));
+    log("info", `search 完成 kw=${kw} 卡片=${list.length} pagecount=${pagecount}`);
+    return { page, pagecount, total: pagecount * list.length, list };
   } catch (e) {
-    logE(`search 失败: ${e.message}`);
-    return { page, pagecount: 0, total: 0, limit: 0, list: [] };
+    log("error", `search 失败 ${e && e.message || e}`);
+    return { page: 1, pagecount: 0, total: 0, list: [] };
   }
 }
 
-const exported = { home, category, detail, search, play };
-module.exports = exported;
-runner.run(exported);
+/** 抓详情并整理成 vod（detail/play 共用） */
+async function loadDetail(id, host) {
+  const r = await fetchSite(`/${encodeURIComponent(id)}/`, "detail");
+  if (!r) return null;
+  const html = r.body;
+  let name = metaContent(html, "property", "og:title");
+  if (!name) {
+    const tM = html.match(/<title>([^<]*)<\/title>/i);
+    if (tM) name = cleanText(tM[1]).replace(/\s*\|\s*Korean Porn\s*$/i, "").trim();
+  }
+  let pic = metaContent(html, "itemprop", "thumbnailUrl");
+  if (!pic || /social|logo|placeholder/i.test(pic)) pic = metaContent(html, "property", "og:image");
+  if (pic) pic = absUrl(r.host, pic);
+
+  const durM = html.match(/itemprop=["']duration["'][^>]*content=["']([^"']*)["']/i);
+  const durSec = durM ? isoDurationToSec(durM[1]) : 0;
+  const dateM = html.match(/itemprop=["']uploadDate["'][^>]*content=["']([^"']*)["']/i);
+  const date = dateM ? String(dateM[1]).slice(0, 10) : "";
+
+  let desc = metaContent(html, "name", "description");
+  if (!desc) desc = "";
+
+  const playUrl = parseContentUrl(html);
+  return { id, name: name || id, pic, durSec, date, desc, playUrl, host: r.host };
+}
+
+async function detail(params, context) {
+  try {
+    const raw = String((params && (params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids)) || "").trim();
+    const id = videoIdFrom(raw);
+    if (!id) { log("warn", `detail 无效 videoId=${raw}`); return { list: [] }; }
+    log("info", `detail 入口 id=${id}`);
+    const d = await loadDetail(id);
+    if (!d) return { list: [] };
+
+    const episodes = [];
+    if (d.playUrl) episodes.push({ name: "正片", playId: d.playUrl });
+    const sources = episodes.length ? [{ name: "kpm", episodes }] : [];
+
+    const vod = {
+      vod_id: id,
+      vod_name: d.name,
+      vod_pic: d.pic,
+      type_id: "latest",
+      type_name: "最新",
+      vod_remarks: d.durSec ? `${Math.round(d.durSec / 60)}分钟` : d.date,
+      vod_year: d.date ? d.date.slice(0, 4) : "",
+      vod_content: d.desc,
+      vod_play_sources: sources,
+      ...buildLegacyPlayFields(sources),
+    };
+    log("info", `detail 完成 id=${id} title=${vod.vod_name.slice(0, 40)} eps=${episodes.length} playUrl=${d.playUrl ? "yes" : "no"}`);
+    return { list: [vod] };
+  } catch (e) {
+    log("error", `detail 失败 ${e && e.message || e}`);
+    return { list: [] };
+  }
+}
+
+async function play(params, context) {
+  try {
+    const raw = String((params && (params.playId || params.url || params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids)) || "").trim();
+    if (!raw) { log("warn", "play playId 为空"); return { urls: [], flag: "kpm", parse: 0 }; }
+    log("info", `play 入口 playId=${raw.slice(0, 120)}`);
+
+    let url = "";
+    if (/^https?:\/\//i.test(raw) && /\.(mp4|m3u8)(\?|$)/i.test(raw)) {
+      url = raw;
+    } else {
+      const id = videoIdFrom(raw);
+      if (!id) {
+        log("warn", `play 无法识别 playId=${raw}`);
+        return { urls: [], flag: "kpm", parse: 0 };
+      }
+      const d = await loadDetail(id);
+      if (d) url = d.playUrl;
+    }
+
+    if (!url) {
+      log("warn", `play 无地址 playId=${raw}`);
+      return { urls: [], flag: "kpm", parse: 0 };
+    }
+    const header = { "User-Agent": UA, "Referer": HOSTS[0] + "/" };
+    log("info", `play 完成 url=${url.slice(0, 120)} parse=0`);
+    return { urls: [{ name: "正片", url }], flag: "kpm", header, parse: 0 };
+  } catch (e) {
+    log("error", `play 失败 ${e && e.message || e}`);
+    return { urls: [], flag: "kpm", parse: 0 };
+  }
+}
+
+module.exports = { home, category, detail, search, play };
+
+if (runner && typeof runner.run === "function") {
+  runner.run(module.exports);
+} else if (require.main === module) {
+  const method = process.argv[2] || "home";
+  const arg = process.argv[3] || "";
+  const fn = module.exports[method];
+  if (typeof fn === "function") {
+    let parsed = {};
+    try { parsed = arg ? JSON.parse(arg) : {}; } catch (_) { parsed = { keyword: arg }; }
+    Promise.resolve(fn(parsed, { from: "web" })).then(r => {
+      process.stderr.write(`RESULT ${method} ${JSON.stringify(r)}\n`);
+    });
+  }
+}
