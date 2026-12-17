@@ -94,16 +94,87 @@ function pickHosts() {
   return list.slice().sort((a, b) => hostState(a).fail - hostState(b).fail);
 }
 
-async function requestRaw(url) {
+/** 从 SDK/原生返回的多种结构里取正文（宿主 SDK 返回体结构因版本而异，#118/#122 教训） */
+function bodyOf(r) {
+  if (r == null) return "";
+  if (typeof r === "string") return r;
+  if (Buffer.isBuffer(r)) return r.toString("utf8");
+  for (const k of ["body", "data", "content", "text"]) {
+    if (r[k] != null) return typeof r[k] === "string" ? r[k] : String(r[k]);
+  }
+  return "";
+}
+function statusOf(r) {
+  if (r == null) return 0;
+  if (typeof r === "number") return r;
+  return Number(r.statusCode || r.status || r.code) || 0;
+}
+
+/** 原生 https 兜底通道（宿主 SDK 不可用时用；Node 18+ 内置 fetch） */
+async function nativeGet(url) {
   try {
-    if (OmniBox && typeof OmniBox.request === "function") {
-      const r = await OmniBox.request(url, { method: "GET", headers: HEADERS, timeout: TIMEOUT });
-      return { statusCode: Number(r && r.statusCode) || 0, body: String((r && r.body) || ""), headers: r && r.headers || {} };
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), TIMEOUT);
+    let r;
+    try {
+      r = await fetch(url, { method: "GET", headers: HEADERS, signal: ctl.signal, redirect: "follow" });
+    } finally {
+      clearTimeout(timer);
     }
+    const text = await r.text();
+    return { statusCode: r.status, body: text, headers: {} };
   } catch (e) {
     return { statusCode: 0, body: "", error: String(e && e.message || e) };
   }
-  return { statusCode: 0, body: "", error: "no request capability" };
+}
+
+/** 云端 reader 兜底（宿主出口被 CF 硬封时，r.jina.ai 等云端代理可能仍可达） */
+async function readerGet(url) {
+  const targets = [
+    u => `https://r.jina.ai/${u}`,
+    u => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
+  ];
+  for (const build of targets) {
+    try {
+      const r = await nativeGet(build(url));
+      if (r.statusCode === 200 && r.body && r.body.length > 200) {
+        let text = r.body;
+        // r.jina.ai 偶发 ```markdown 围栏
+        if (/^\s*```/.test(text)) text = text.replace(/^\s*```[^\n]*\n?/, "").replace(/```\s*$/, "");
+        return { statusCode: 200, body: text, headers: {} };
+      }
+    } catch (_) {}
+  }
+  return { statusCode: 0, body: "", error: "reader all failed" };
+}
+
+/** 三通道串行的取网页：宿主 SDK → 原生 fetch → 云端 reader */
+async function requestRaw(url) {
+  const trail = [];
+  // 通道1：宿主 SDK
+  try {
+    if (OmniBox && typeof OmniBox.request === "function") {
+      const r = await OmniBox.request(url, { method: "GET", headers: HEADERS, timeout: TIMEOUT });
+      const sc = statusOf(r), body = bodyOf(r);
+      if (sc === 200 && body) return { statusCode: 200, body, headers: r && r.headers || {} };
+      trail.push(`sdk:${sc}${isBlockedPage(sc, body) ? "(CF)" : ""}`);
+    }
+  } catch (e) {
+    trail.push(`sdk-err:${String(e && e.message || e).slice(0, 40)}`);
+  }
+  // 通道2：原生 fetch
+  const n = await nativeGet(url);
+  if (n.statusCode === 200 && n.body && n.body.length > 200 && !isBlockedPage(200, n.body)) {
+    return { statusCode: 200, body: n.body, headers: {} };
+  }
+  trail.push(`native:${n.statusCode}${n.error ? ":" + n.error.slice(0, 30) : ""}`);
+  // 通道3：云端 reader
+  const g = await readerGet(url);
+  if (g.statusCode === 200 && g.body && g.body.length > 200 && !isBlockedPage(200, g.body)) {
+    return { statusCode: 200, body: g.body, headers: {}, viaReader: true };
+  }
+  trail.push("reader:fail");
+  return { statusCode: 0, body: "", error: trail.join(" | ") };
 }
 
 /** 抓取站内路径，逐域名容灾；返回 {body, host} 或 null */
