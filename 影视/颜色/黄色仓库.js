@@ -1,5 +1,5 @@
 // @name 黄色仓库
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description 黄色仓库（hscangku.com 发布页 → 落地 444.015hsck.cc，苹果CMS 伪装自定义路由）采集源：首页/分类/搜索/详情/播放五方法。详情 JS 下发 AK 密钥，POST /static/count.php 拿 base64 播放地址，解码得 m3u8 直链（parse=0）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黄色仓库.js
@@ -46,7 +46,12 @@ const https = require("https");
 const zlib = require("zlib");
 
 const PREFIX = "[hsc]";
-const HOST = String(process.env.HSC_HOST || "https://444.015hsck.cc").trim().replace(/\/+$/, "");
+const HOST = String(process.env.HSC_HOST || "https://111.016hsck.cc").trim().replace(/\/+$/, ""); // 默认兜底（分发链动态发现优先）
+// 静态候选池：落地域名在多个主域/数字前缀间轮换，分发失败时仍有可轮换候选
+const STATIC_HOSTS = (process.env.HSC_STATIC_HOSTS ? String(process.env.HSC_STATIC_HOSTS).split(",") : [
+  "https://111.016hsck.cc", "https://444.015hsck.cc", "https://111.015hsck.cc",
+  "https://444.016hsck.cc", "https://www.015hsck.cc", "https://015hsck.cc", "https://016hsck.cc",
+]).map(h => String(h).trim().replace(/\/+$/, "")).filter(Boolean);
 const ENTRY = String(process.env.HSC_ENTRY || "http://hscangku.com").trim().replace(/\/+$/, "");
 const CACHE_TTL = (() => { const n = Number(process.env.HSC_CACHE_TTL); return Number.isFinite(n) && n >= 0 ? n : 300; })();
 const TIMEOUT = Math.max(5000, Number(process.env.HSC_TIMEOUT || 15000) || 15000);
@@ -110,6 +115,10 @@ function rawRequest(urlStr, opts = {}, redirect = 0) {
     }, (res) => {
       const code = res.statusCode || 0;
       if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
+        if (opts.noFollow) { // 不跟随：直接返回 3xx 响应，供调用方读取 Location
+          res.resume();
+          return resolve({ status: code, body: Buffer.alloc(0), headers: res.headers, url: u.href });
+        }
         res.resume();
         const next = new URL(res.headers.location, u.href).href;
         return resolve(rawRequest(next, opts, redirect + 1));
@@ -151,13 +160,14 @@ async function cacheSet(key, val, ttl) {
   try { await OmniBox.setCache(key, val, ttl); } catch (_) {}
 }
 
-/** 走发布页分发链，收集本次出现的落地域名（可能有多个） */
+/** 走发布页分发链，收集本次出现的落地域名。跳板域名也动态轮换，noFollow 拿 302 Location 避免跟随到坏节点 */
 async function discoverHosts() {
   const found = [];
   try {
-    const r = await requestRetry(ENTRY + "/", {}, 2);
+    const r = await requestRetry(ENTRY + "/", {}, 3);
     const body = (r.body || Buffer.alloc(0)).toString("utf8");
-    const dm = body.match(/strU\s*=\s*"([^"]+)"/) || body.match(/(https?:\/\/[^"'\s]+:8899\/\?u=[^"'\s]+)/);
+    // 入口 JS: strU="https://32dXXX.com:8899/?u="+window.location+"&p="+...
+    const dm = body.match(/strU\s*=\s*"([^"]+)"/) || body.match(/(https?:\/\/[^"'\s]+:8899\/)/);
     if (!dm) return found;
     const uVal = encodeURIComponent(ENTRY + "/");
     const pVal = encodeURIComponent("/");
@@ -167,24 +177,24 @@ async function discoverHosts() {
       .replace(/\+\s*window\.location(\.pathname)?\s*\+\s*window\.location\.search.*$/, "");
     if (dispatch.indexOf("?u=") >= 0 && !/[?&]u=[^&]+/.test(dispatch)) dispatch += uVal;
     if (dispatch.indexOf("&p=") >= 0 && !/[?&]p=[^&]+/.test(dispatch)) dispatch += "&p=" + pVal;
-    try {
-      const r2 = await rawRequest(dispatch, {}, 0); // 不跟随，拿 302 Location
-      const cand = [];
-      const loc = r2.headers && r2.headers.location;
-      if (loc) cand.push(loc);
-      if (r2.url && r2.url !== dispatch) cand.push(r2.url);
-      for (const c of cand) {
-        try {
-          const u = new URL(c, dispatch);
+    // 多次 noFollow 探测，收集所有出现过的落地域名（每次分发可能给不同节点）
+    for (let i = 0; i < 3; i++) {
+      try {
+        const r2 = await rawRequest(dispatch, { noFollow: true }, 0);
+        const loc = r2.headers && r2.headers.location;
+        if (loc) {
+          const u = new URL(loc, dispatch);
           if (/^https?:$/.test(u.protocol) && !/:8899/.test(u.port) && !/32d\d+\.com/.test(u.hostname)) {
             const h = `${u.protocol}//${u.host}`;
             if (found.indexOf(h) < 0) found.push(h);
           }
-        } catch (_) {}
+        }
+      } catch (e) {
+        await log("warn", `分发探测#${i}异常: ${e.message}`);
       }
-    } catch (e) {
-      await log("warn", `分发请求异常: ${e.message}`);
+      if (found.length >= 3) break;
     }
+    if (found.length) await log("info", `分发发现落地域名: ${found.join(" | ")}`);
   } catch (e) {
     await log("warn", `入口请求异常: ${e.message}`);
   }
@@ -206,7 +216,8 @@ async function ensureHosts() {
   };
   push(cached);
   if (Array.isArray(cachedPool)) cachedPool.forEach(push);
-  found.forEach(push);
+  found.forEach(push);   // 本次分发动态发现的落地域名优先
+  STATIC_HOSTS.forEach(push); // 静态候选兜底，保证池不止一个坏节点
   push(HOST);
   _hostPool = pool;
   await log("info", `落地域名池(${pool.length}): ${pool.join(" | ")}`);
