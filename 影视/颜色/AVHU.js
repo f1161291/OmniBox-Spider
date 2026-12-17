@@ -1,7 +1,7 @@
 // @name AVHU
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
-// @description 91热爆（avhu.com，KVS/91rb 系，前端 rb 主题）采集源：首页/分类/搜索/详情/播放五方法。已按要求剔除 VIP 专区与 VIP 内容：分类表不含 VIP 入口、列表过滤所有 VIP 卡片、详情/播放拒绝 VIP 锁定视频。play 走 /public/play-url?ref={data-play} 拿 m3u8 直链，parse=0。
+// @description 91热爆（avhu.com，KVS/91rb 系，前端 rb 主题）采集源：首页/分类/搜索/详情/播放五方法。已按要求剔除 VIP 专区与 VIP 内容：分类表不含 VIP 入口、列表过滤所有 VIP 卡片、详情/播放拒绝 VIP 锁定视频。play 走 /public/play-url?ref={data-play} 拿 m3u8 直链，parse=0。v1.0.2 修"没有详情页"：resolveVod 支持 id/slug 与纯数字（301 跟随），detail 把 m3u8 编码进 playId 直接返，免二次请求/301。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/AVHU.js
 
 /**
@@ -75,7 +75,11 @@ function absUrl(u, base) {
   if (!s || /^data:/i.test(s)) return "";
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith("//")) return `http:${s}`;
-  if (s.startsWith("/")) return `http://${(base || HOST).replace(/^https?:\/\//i, "")}${s}`;
+  // 相对 Location / 路径：只取 base 的 origin，不能带 base 的 path（否则路径重复 → 404）
+  if (s.startsWith("/")) {
+    try { const bu = new URL(base || HOST); return `${bu.protocol}//${bu.host}${s}`; }
+    catch (_) { return `${HOST}${s}`; }
+  }
   try { return new URL(s, base || HOST).href; } catch (_) { return `${base || HOST}/${s}`; }
 }
 function isVipBlock(blk) {
@@ -107,20 +111,33 @@ async function readResponseBody(res) {
   return String(b);
 }
 
+/**
+ * 宿主 request 不跟随 3xx：/videos/{id}/ 会 301 到规范 URL，必须在此跟随 Location，
+ * 否则 readResponseBody 抛 HTTP 301 → detail/play 空 → 宿主报"没有详情页"。
+ */
+async function requestFollow(url, opts, depth) {
+  depth = depth || 0;
+  if (typeof OmniBox.request !== "function") {
+    return { statusCode: 200, body: await nodeGet(url), headers: {} };
+  }
+  const res = await OmniBox.request(url, opts);
+  const code = Number(res && res.statusCode);
+  const loc = res && res.headers && (res.headers.location || res.headers.Location);
+  if (code >= 300 && code < 400 && loc && depth < 5) {
+    return requestFollow(absUrl(loc, url), opts, depth + 1);
+  }
+  return res;
+}
+
 /** 缓存 + HTTP 文本请求 */
 async function fetchText(url, ttl) {
   const key = `avhu:page:${url}`;
   if (CACHE_TTL > 0 && OmniBox.getCache) {
     try { const c = await OmniBox.getCache(key); if (c) return String(c); } catch (_) {}
   }
-  let html = "";
   const opts = { headers: { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9" } };
-  if (typeof OmniBox.request === "function") {
-    const res = await OmniBox.request(url, opts);
-    html = await readResponseBody(res);
-  } else {
-    html = await nodeGet(url);
-  }
+  let html = "";
+  try { html = await readResponseBody(await requestFollow(url, opts)); } catch (_) { html = ""; }
   if (html && CACHE_TTL > 0 && OmniBox.setCache) {
     try { await OmniBox.setCache(key, html, ttl == null ? CACHE_TTL : ttl); } catch (_) {}
   }
@@ -275,14 +292,9 @@ async function fetchPlayUrl(ref) {
   const url = `${HOST}/public/play-url?ref=${encodeURIComponent(ref)}&domain=${encodeURIComponent(HOST.replace(/^https?:\/\//i, ""))}`;
   let json = null;
   try {
-    if (typeof OmniBox.request === "function") {
-      const res = await OmniBox.request(url, { headers: { "User-Agent": UA } });
-      const text = await readResponseBody(res);
-      json = text ? JSON.parse(text) : null;
-    } else {
-      const text = await nodeGet(url);
-      json = text ? JSON.parse(text) : null;
-    }
+    const res = await requestFollow(url, { headers: { "User-Agent": UA } });
+    const text = await readResponseBody(res);
+    json = text ? JSON.parse(text) : null;
   } catch (e) { await log("warn", `play-url 请求失败 ref=${ref} err=${e && e.message}`); return null; }
   const code = json && Number(json.code);
   const data = (json && json.data) || {};
@@ -301,17 +313,35 @@ async function fetchPlayUrl(ref) {
   return out;
 }
 
-/** 统一 vodId → 详情页 URL 与 id */
+/**
+ * 统一 vodId → 详情页 URL 与 id。
+ * 关键：站点 `/videos/{id}/`（无 slug）会 301 到 `/videos/{id}/{slug}/`，
+ * 宿主 SDK 的 request 不跟随 301 时会抛 HTTP 301 → detail/play 全失败（"没有详情页"）。
+ * 因此凡只有纯数字 id 时，标记 needFollow=true，交由 fetchText 跟随 Location 拿规范 URL。
+ */
 function resolveVod(raw) {
   const s = decodeURIComponent(String(raw || "").trim());
-  if (!s) return { id: "", url: "" };
+  if (!s) return { id: "", url: "", needFollow: false };
   let path = s;
   if (/^https?:\/\//i.test(s)) { try { path = new URL(s).pathname; } catch (_) { path = s; } }
-  const m = path.match(/\/videos\/(\d+)\/([^/]*)\/?/);
-  if (m) return { id: `${m[1]}/${m[2]}`.replace(/\/$/, ""), url: `${HOST}/videos/${m[1]}/${m[2]}/` };
+  const m = path.match(/\/videos\/(\d+)\/([^/]+)\/?/);
+  if (m) return { id: `${m[1]}/${m[2]}`, url: `${HOST}/videos/${m[1]}/${m[2]}/`, needFollow: false };
+  // 已是 id/slug 形式（detail 生成的 playId）
+  const ms = path.match(/^(\d+)\/([^/]+)\/?$/);
+  if (ms) return { id: `${ms[1]}/${ms[2]}`, url: `${HOST}/videos/${ms[1]}/${ms[2]}/`, needFollow: false };
   const one = path.match(/(\d+)/);
-  if (one) return { id: one[1], url: `${HOST}/videos/${one[1]}/` };
-  return { id: "", url: "" };
+  if (one) return { id: one[1], url: `${HOST}/videos/${one[1]}/`, needFollow: true };
+  return { id: "", url: "", needFollow: false };
+}
+
+/** m3u8 编码进 playId：avhu$<base64({u,v})>，play 直接解码，彻底免二次请求/301 */
+function encodePlayId(url, id) {
+  return "avhu$" + Buffer.from(JSON.stringify({ u: url, v: id })).toString("base64");
+}
+function decodePlayId(raw) {
+  const s = String(raw || "").trim();
+  if (!s.startsWith("avhu$")) return null;
+  try { const o = JSON.parse(Buffer.from(s.slice(5), "base64").toString("utf8")); return o && o.u ? o : null; } catch (_) { return null; }
 }
 
 async function home(params, context) {
@@ -394,7 +424,8 @@ async function detail(params, context) {
     const check = await fetchPlayUrl(d.dataPlay);
     if (!check) { await log("info", `detail VIP 或不可播内容剔除 id=${v.id} ref=${d.dataPlay}`); return { list: [] }; }
     await log("info", `detail 解析 name=${d.name} ref=${d.dataPlay} pic=${d.pic ? "有" : "无"}`);
-    const episodes = [{ name: "正片", playId: v.id }];
+    // detail 已拿到真实 m3u8，直接编码进 playId：play 解码即返，彻底免二次请求/301/VIP API 抖动
+    const episodes = [{ name: "正片", playId: encodePlayId(check.play_url, v.id) }];
     const vod = {
       vod_id: v.id,
       vod_name: d.name || v.id,
@@ -419,6 +450,13 @@ async function play(params, context) {
   const raw = p.video_id || p.vod_id || p.id || p.videoId || p.playId || p.ids || "";
   await log("info", `play 开始 raw=${String(raw).slice(0, 120)}`);
   try {
+    // 优先：detail 已编码的真实 m3u8，直接返回，免二次请求/301
+    const enc = decodePlayId(raw);
+    if (enc) {
+      const url = absUrl(enc.u, HOST);
+      await log("info", `play 解码直返 id=${enc.v || ""} url=${url.slice(0, 120)}`);
+      return { urls: [{ name: "正片", url }], flag: "avhu", parse: 0, header: `Referer:${HOST}/` };
+    }
     let ref = "";
     let v = resolveVod(raw);
     // playId 可能是详情 ID，也可能是 data-play 数字本身
