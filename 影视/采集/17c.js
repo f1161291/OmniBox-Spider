@@ -1,7 +1,7 @@
 // @name 17c
 // @author OmniBox
 // @description 17c（17c.com 最新落地站）：多域名池 + AES-128-CBC 加密接口。首页/分类/搜索/详情/播放全通；分类树与所有接口响应均 AES 解密，播放取 m3u8 直链（parse=0，需站点 Referer）。
-// @version 1.0.1
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/17c.js
 // @dependencies axios, crypto
 /**
@@ -19,6 +19,10 @@
  *   - 详情：getDetail?viewKey= → data{ title,description,duration,poster,playUrl,downloadUrl,hits }
  *   - 播放：getPlayUrl?viewKey= → data{ playUrl, sourceInfoListVO[{playDomain,imgDomain,name}] }
  *           完整地址 = playDomain + playUrl；m3u8 需 Referer: {站点}/ 否则 403
+ * 【v1.0.2 封面修复】图床(mgsam.nvvlhn.com)防盗链把 sign 与签发它的落地站域名绑定：
+ *   Referer 必须与拿 sign 的域名一致(如 1tym.s62jh2yfmg.cc 签的图，配其它域名全 403)。
+ *   修复：①apiGet 成功记录 lastGoodHost，resolveCover 构造多 Referer 候选(最近成功/当前/全部域名)逐个重试；
+ *   ②封面二进制抓取改为原生 https 优先(宿主 axios arraybuffer 可能被注入改写)、axios 兜底；③失败写诊断日志。
  *
  * 环境变量：
  *  C17_HOSTS      站点域名逗号覆盖（默认自动从 getSetting 拉 landingdomains）
@@ -29,6 +33,9 @@
  */
 const axios = require('axios');
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 const OmniBox = require('omnibox_sdk');
 const runner = require('spider_runner');
 
@@ -54,6 +61,7 @@ let HOSTS = (() => {
   return Array.from(new Set(list));
 })();
 let preferred = 0;
+let lastGoodHost = ''; // 最近一次 apiGet 成功的域名；图床 Referer 必须与 sign 来源域名一致
 const deadHosts = new Set();
 
 function log(level, msg) { try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {} }
@@ -104,6 +112,7 @@ async function apiGet(endpoint, params = {}) {
       if (!data) throw new Error('解密失败');
       if (data.errCode && Number(data.errCode) !== 0) throw new Error(data.msg || `errCode=${data.errCode}`);
       preferred = idx;
+      lastGoodHost = host;
       return data;
     } catch (e) {
       lastErr = e;
@@ -194,22 +203,84 @@ function sniffImage(buf) {
   if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
   return '';
 }
+// 原生 https 抓封面二进制（保留 Buffer，跟随重定向 + 解压）；宿主里 axios arraybuffer 可能被改写，故首选原生。
+function fetchCoverBinary(urlStr, referer, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 4) return reject(new Error('封面重定向过多'));
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const client = u.protocol === 'https:' ? https : http;
+    const req = client.request({
+      protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search, method: 'GET',
+      headers: {
+        'User-Agent': UA, Referer: referer, Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'gzip, deflate',
+      },
+      timeout: 8000,
+    }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        return resolve(fetchCoverBinary(new URL(res.headers.location, u.href).href, referer, redirectCount + 1));
+      }
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = (res.headers['content-encoding'] || '').toLowerCase();
+        const finish = buf => resolve({ status: res.statusCode || 200, body: buf });
+        if (enc === 'gzip') zlib.gunzip(raw, (e, x) => finish(e ? raw : x));
+        else if (enc === 'deflate') zlib.inflate(raw, (e, x) => finish(e ? raw : x));
+        else finish(raw);
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('封面请求超时')));
+    req.end();
+  });
+}
+
 const coverCache = new Map();
+// 图床防盗链：Referer 必须与签发 sign 的落地站域名一致。构造候选（最近成功域名优先），逐个尝试。
+function coverReferers() {
+  const refs = [];
+  if (lastGoodHost) refs.push(lastGoodHost);
+  if (HOSTS[preferred]) refs.push(HOSTS[preferred]);
+  for (const h of HOSTS) if (h && !refs.includes(h)) refs.push(h);
+  if (imgBase()) refs.push(imgBase());
+  return Array.from(new Set(refs.filter(Boolean)));
+}
 async function resolveCover(url) {
   if (!url || !/^https?:/i.test(url)) return url || '';
   if (coverCache.has(url)) return coverCache.get(url);
-  try {
-    const res = await axios.get(url, {
-      timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true,
-      headers: { 'User-Agent': UA, Referer: HOSTS[preferred] + '/' },
-    });
-    let buf = res.data;
-    if (res.status === 200 && buf) {
-      if (!Buffer.isBuffer(buf)) {
-        if (buf.buffer && typeof buf.byteLength === 'number') buf = Buffer.from(buf.buffer, buf.byteOffset || 0, buf.byteLength);
-        else if (Array.isArray(buf)) buf = Buffer.from(buf);
-        else buf = Buffer.from(String(buf));
-      }
+  const refs = coverReferers();
+  for (const ref of refs) {
+    const referer = ref.replace(/\/+$/, '') + '/';
+    let candidates = [];
+    // 通道1：原生 https（宿主 axios arraybuffer 可能被改写，故优先）
+    try {
+      const r = await fetchCoverBinary(url, referer);
+      if (r && r.status === 200 && r.body) candidates.push(Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body));
+    } catch (_) {}
+    // 通道2：axios 兜底
+    if (!candidates.length) {
+      try {
+        const res = await axios.get(url, {
+          timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true,
+          headers: { 'User-Agent': UA, Referer: referer },
+        });
+        let buf = res.data;
+        if (res.status === 200 && buf) {
+          if (!Buffer.isBuffer(buf)) {
+            if (buf.buffer && typeof buf.byteLength === 'number') buf = Buffer.from(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+            else if (Array.isArray(buf)) buf = Buffer.from(buf);
+            else buf = Buffer.from(String(buf));
+          }
+          candidates.push(buf);
+        }
+      } catch (_) {}
+    }
+    for (const buf of candidates) {
       // 明文图直接内联；密文用 API 同 KEY/IV 解密
       let out = buf, mime = sniffImage(buf);
       if (!mime) {
@@ -225,7 +296,9 @@ async function resolveCover(url) {
         return uri;
       }
     }
-  } catch (_) {}
+  }
+  const r = `${String(lastGoodHost || HOSTS[preferred] || '')}`.replace(/\/+$/, '');
+  log('info', `[cover] 内联失败，回退原 URL ref候选=${refs.length} host=${r}`);
   coverCache.set(url, url);
   return url;
 }
