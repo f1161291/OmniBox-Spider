@@ -1,6 +1,6 @@
 // @name AVPLE
-// @version 1.0.0
-// @description avple.tv 采集源：主域 HTML/API 被 CF 拦截，列表改走可直连的 sitemap（含完整元数据），详情/播放优先取 __NEXT_DATA__.instance.play 拼 CDN m3u8，可选 FlareSolverr 兜底
+// @version 1.0.1
+// @description avple.tv 采集源：主域 HTML/API 被 CF 拦截，列表改走可直连的 sitemap（含完整元数据），详情/播放优先取 __NEXT_DATA__.instance.play 拼 CDN m3u8，可选 FlareSolverr 兜底。v1.0.1 修"详情页没有播放按键"——被 CF 拦拿不到 playPath 时也返回占位线路（playId 只带 vid），play 阶段用 vid 即时重试，保证 UI 渲染出播放按钮。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/AVPLE.js
 // @dependencies 无（原生 https，零第三方依赖）
 
@@ -625,10 +625,14 @@ async function detail(params, context) {
       vod.vod_play_from = 'AVPLE专线';
       vod.vod_play_url = eps.map((e) => `${e.name}$${decodePlayId(e.playId).url}`).join('#');
     } else {
-      vod.vod_play_sources = [];
-      vod.vod_play_from = '';
-      vod.vod_play_url = '';
-      await log('warn', `detail 未取到播放链 vid=${vid}（详情页被 CF 或被拦，playPath=${playPath || '空'}）；可配置 AVPLE_FLARESOLVERR_URL`);
+      // 关键：即使详情页被 CF 拦、拿不到 playPath，也必须返回一条占位线路，
+      // 否则 UI 渲染不出"播放按键"（表现为"详情页没有播放按钮"）。
+      // playId 只带 vid，play() 会用它即时重试详情页解析；宿主 SDK 若能过 CF 即可拿到真实 m3u8。
+      const holdId = encodePlayId('', vid);
+      vod.vod_play_sources = [{ name: 'AVPLE专线', episodes: [{ name: '正片', playId: holdId }] }];
+      vod.vod_play_from = 'AVPLE专线';
+      vod.vod_play_url = `正片$${holdId}`;
+      await log('warn', `detail 未取到播放链 vid=${vid}（详情页被 CF 或被拦，playPath=${playPath || '空'}）；已返回占位线路保证播放按键出现，play 阶段用 vid 即时重试；可配置 AVPLE_FLARESOLVERR_URL`);
     }
     await log('info', `detail 完成 vid=${vid} title=${title} 线路=${playUrls.length} pic=${pic ? '有' : '无'}`);
     return { list: [vod] };
