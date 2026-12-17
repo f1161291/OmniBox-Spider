@@ -1,5 +1,5 @@
 // @name 黄色仓库
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 黄色仓库（hscangku.com 发布页 → 落地 444.015hsck.cc，苹果CMS 伪装自定义路由）采集源：首页/分类/搜索/详情/播放五方法。详情 JS 下发 AK 密钥，POST /static/count.php 拿 base64 播放地址，解码得 m3u8 直链（parse=0）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黄色仓库.js
@@ -133,70 +133,131 @@ function rawRequest(urlStr, opts = {}, redirect = 0) {
   });
 }
 
-/** 解析落地站：从发布页入口跟到真正的落地域名（带缓存） */
-let resolvedHost = HOST;
-let resolvedAt = 0;
-async function ensureHost() {
-  if (process.env.HSC_HOST) return HOST; // 显式配置直接用
-  if (resolvedHost && Date.now() - resolvedAt < 6 * 3600 * 1000) return resolvedHost;
-  try {
-    const r = await requestRetry(ENTRY + "/", {}, 2);
-    let final = HOST; // 默认落地站；分发失败时兜底这里，绝不回退到入口域名
-    // 入口是 JS 跳转页：<script> 里 strU="https://32dXXX.com:8899/?u="+location+"&p="+pathname
-    // 提取完整的分发 URL（含 ?u=...&p=...），rawRequest 会跟随 302 到真正落地站
-    const body = (r.body || Buffer.alloc(0)).toString("utf8");
-    const dm = body.match(/strU\s*=\s*"([^"]+)"/) || body.match(/(https?:\/\/[^"'\s]+:8899\/\?u=[^"'\s]+)/);
-    if (dm) {
-      const uVal = encodeURIComponent(ENTRY + "/");
-      const pVal = encodeURIComponent("/");
-      let dispatch = dm[1]
-        .replace(/"\s*\+\s*window\.location\+.*$/, "")  // 去掉 JS 拼接尾巴
-        .replace(/"\s*\+\s*window\.location\.pathname.*$/, "")
-        .replace(/\+\s*window\.location(\.pathname)?\s*\+\s*window\.location\.search.*$/, "");
-      // 若提取到的只是前缀（以 ?u= 结尾或含未闭合拼接），补全参数
-      if (dispatch.indexOf("?u=") >= 0 && !/[?&]u=[^&]+/.test(dispatch)) dispatch += uVal;
-      if (dispatch.indexOf("&p=") >= 0 && !/[?&]p=[^&]+/.test(dispatch)) dispatch += "&p=" + pVal;
-      try {
-        const r2 = await rawRequest(dispatch, {}, 0);
-        const u2 = new URL(r2.url || dispatch);
-        // 若停在 :8899 跳板，尝试用 Location 再跟一次
-        if (/:8899/.test(u2.port) || /32d\d+\.com/.test(u2.hostname)) {
-          const loc = r2.headers && r2.headers.location;
-          if (loc) final = new URL(loc, dispatch).href;
-        } else {
-          final = r2.url || final;
-        }
-      } catch (e) {
-        // 分发 URL 请求失败，看响应头 Location 兜底
-        await log("warn", `分发请求异常: ${e.message}`);
-      }
-    }
-    const u = new URL(final);
-    if (/^https?:$/.test(u.protocol) && u.hostname && !/:8899/.test(u.port)) {
-      resolvedHost = `${u.protocol}//${u.host}`;
-      resolvedAt = Date.now();
-      await log("info", `落地站解析: ${ENTRY} → ${resolvedHost}`);
-    }
-  } catch (e) {
-    await log("warn", `落地站解析失败，用默认 ${HOST}: ${e.message}`);
-    resolvedHost = HOST;
-  }
-  return resolvedHost;
+/** ============ 落地域名解析：缓存已验证可用域名 + 域名池轮换 ============
+ *  分发链给的落地域名会在多个主域间轮换（如 111.016hsck.cc 可用 / 444.015hsck.cc TLS 异常），
+ *  且部分节点 TLS 握手直接报 SSL alert 80。宿主每次方法调用是隔离上下文、内存缓存无效，
+ *  故用 OmniBox 缓存持久化"上次成功域名"，并维护候选池逐个轮换。
+ */
+const HOST_CACHE_KEY = "hsc:goodhost";
+const HOST_POOL_KEY = "hsc:hostpool";
+let _hostPool = null;
+
+async function cacheGet(key) {
+  if (!OmniBox.getCache) return "";
+  try { return String((await OmniBox.getCache(key)) || ""); } catch (_) { return ""; }
+}
+async function cacheSet(key, val, ttl) {
+  if (!OmniBox.setCache) return;
+  try { await OmniBox.setCache(key, val, ttl); } catch (_) {}
 }
 
-async function fetchHtml(path, ttl) {
-  const key = `hsc:page:${path}`;
-  if (CACHE_TTL > 0 && OmniBox.getCache) {
-    try { const c = await OmniBox.getCache(key); if (c) return String(c); } catch (_) {}
+/** 走发布页分发链，收集本次出现的落地域名（可能有多个） */
+async function discoverHosts() {
+  const found = [];
+  try {
+    const r = await requestRetry(ENTRY + "/", {}, 2);
+    const body = (r.body || Buffer.alloc(0)).toString("utf8");
+    const dm = body.match(/strU\s*=\s*"([^"]+)"/) || body.match(/(https?:\/\/[^"'\s]+:8899\/\?u=[^"'\s]+)/);
+    if (!dm) return found;
+    const uVal = encodeURIComponent(ENTRY + "/");
+    const pVal = encodeURIComponent("/");
+    let dispatch = dm[1]
+      .replace(/"\s*\+\s*window\.location\+.*$/, "")
+      .replace(/"\s*\+\s*window\.location\.pathname.*$/, "")
+      .replace(/\+\s*window\.location(\.pathname)?\s*\+\s*window\.location\.search.*$/, "");
+    if (dispatch.indexOf("?u=") >= 0 && !/[?&]u=[^&]+/.test(dispatch)) dispatch += uVal;
+    if (dispatch.indexOf("&p=") >= 0 && !/[?&]p=[^&]+/.test(dispatch)) dispatch += "&p=" + pVal;
+    try {
+      const r2 = await rawRequest(dispatch, {}, 0); // 不跟随，拿 302 Location
+      const cand = [];
+      const loc = r2.headers && r2.headers.location;
+      if (loc) cand.push(loc);
+      if (r2.url && r2.url !== dispatch) cand.push(r2.url);
+      for (const c of cand) {
+        try {
+          const u = new URL(c, dispatch);
+          if (/^https?:$/.test(u.protocol) && !/:8899/.test(u.port) && !/32d\d+\.com/.test(u.hostname)) {
+            const h = `${u.protocol}//${u.host}`;
+            if (found.indexOf(h) < 0) found.push(h);
+          }
+        } catch (_) {}
+      }
+    } catch (e) {
+      await log("warn", `分发请求异常: ${e.message}`);
+    }
+  } catch (e) {
+    await log("warn", `入口请求异常: ${e.message}`);
   }
-  const base = await ensureHost();
-  const r = await requestRetry(absUrl(path, base), {});
+  return found;
+}
+
+/** 返回候选落地域名池：缓存好域名 → 缓存历史池 → 本次发现 → 默认兜底 */
+async function ensureHosts() {
+  if (process.env.HSC_HOST) return [HOST];
+  if (_hostPool && _hostPool.length) return _hostPool;
+  const [cached, cachedPoolRaw] = await Promise.all([cacheGet(HOST_CACHE_KEY), cacheGet(HOST_POOL_KEY)]);
+  let cachedPool = [];
+  try { cachedPool = cachedPoolRaw ? JSON.parse(cachedPoolRaw) : []; } catch (_) {}
+  const found = await discoverHosts();
+  const pool = [];
+  const push = (h) => {
+    h = String(h || "").replace(/\/+$/, "");
+    if (h && /^https?:\/\//i.test(h) && pool.indexOf(h) < 0) pool.push(h);
+  };
+  push(cached);
+  if (Array.isArray(cachedPool)) cachedPool.forEach(push);
+  found.forEach(push);
+  push(HOST);
+  _hostPool = pool;
+  await log("info", `落地域名池(${pool.length}): ${pool.join(" | ")}`);
+  return pool;
+}
+
+/** 记住成功的域名：提到池首 + 写缓存（跨方法调用持久） */
+async function markHostGood(host) {
+  if (!host) return;
+  if (_hostPool) {
+    const i = _hostPool.indexOf(host);
+    if (i > 0) { _hostPool.splice(i, 1); _hostPool.unshift(host); }
+    else if (i < 0) _hostPool.unshift(host);
+  }
+  await cacheSet(HOST_CACHE_KEY, host, 7 * 24 * 3600);
+  // 池快照也持久化（最多 12 个），供下次调用轮换
+  if (_hostPool && _hostPool.length > 1) {
+    try { await cacheSet(HOST_POOL_KEY, JSON.stringify(_hostPool.slice(0, 12)), 7 * 24 * 3600); } catch (_) {}
+  }
+}
+
+/** 单域名取 HTML（可选缓存） */
+async function fetchHtmlOne(path, base, ttl, useCache) {
+  const key = `hsc:page:${path}`;
+  if (useCache && CACHE_TTL > 0) {
+    try { const c = await cacheGet(key); if (c) return String(c); } catch (_) {}
+  }
+  const r = await requestRetry(absUrl(path, base), {}, 2);
   const html = (r.body || Buffer.alloc(0)).toString("utf8");
   if (r.status !== 200) throw new Error(`HTTP ${r.status} @ ${path}`);
-  if (html && CACHE_TTL > 0 && OmniBox.setCache) {
-    try { await OmniBox.setCache(key, html, ttl == null ? CACHE_TTL : ttl); } catch (_) {}
+  if (useCache && html && CACHE_TTL > 0) {
+    try { await cacheSet(key, html, ttl == null ? CACHE_TTL : ttl); } catch (_) {}
   }
   return html;
+}
+
+/** 跨域名取 HTML：逐个域名尝试，成功即用并记住该域名 */
+async function fetchHtml(path, ttl) {
+  const hosts = await ensureHosts();
+  let lastErr;
+  for (const base of hosts) {
+    try {
+      const html = await fetchHtmlOne(path, base, ttl, true);
+      await markHostGood(base);
+      return html;
+    } catch (e) {
+      lastErr = e;
+      await log("warn", `fetch ${base}${path} 失败: ${e.message}`);
+    }
+  }
+  throw lastErr || new Error("所有落地域名均失败");
 }
 
 const CATEGORIES = [
@@ -253,39 +314,52 @@ function parsePageCount(html, curPage) {
   return max;
 }
 
-/** 详情 + 播放：解析 AK，POST count.php 拿 m3u8 */
+/** 详情 + 播放：解析 AK，POST count.php 拿 m3u8。逐个域名尝试，坏节点(TLS/RST)自动换下一个 */
 async function resolvePlay(vid) {
-  const base = await ensureHost();
-  const detailUrl = `${base}/v5/${vid}.html`;
-  const html = await fetchHtml(`/v5/${vid}.html`, 120);
-  const akM = html.match(/AK\s*=\s*'([0-9a-f]+)'/i);
+  const hosts = await ensureHosts();
   const idParts = String(vid).split("-");
-  if (!akM || idParts.length < 3) throw new Error("详情缺少 AK 或非标准 v5 链接");
-  const ak = akM[1];
-  const body = [
-    `id=${encodeURIComponent(idParts[0])}`, `sid=${encodeURIComponent(idParts[1])}`, `nid=${encodeURIComponent(idParts[2])}`,
-    `tk=${encodeURIComponent(ak)}`, "g=1", `x=${640 + Math.floor(Math.random()*100)}`, `y=${360 + Math.floor(Math.random()*100)}`,
-    `dt=${100 + Math.floor(Math.random()*900)}`, `sw=${1920}`, `sh=${1080}`, `tz=${-new Date().getTimezoneOffset()}`,
-    `t=${Date.now()}`,
-  ].join("&");
-  const r = await requestRetry(`${base}/static/count.php`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "X-Requested-With": "XMLHttpRequest",
-      "Referer": detailUrl,
-      "Origin": base,
-    },
-    body,
-  }, 4);
-  const txt = (r.body || Buffer.alloc(0)).toString("utf8").trim();
-  let j;
-  try { j = JSON.parse(txt); } catch (_) { throw new Error(`count.php 非 JSON: ${txt.slice(0, 80)}`); }
-  if (!j || !j.ok || !j.u) throw new Error(`count.php 拒绝: ${txt.slice(0, 80)}`);
-  let m3u8;
-  try { m3u8 = Buffer.from(j.u, "base64").toString("utf8"); } catch (_) { throw new Error("播放地址 base64 解码失败"); }
-  if (!/^https?:\/\//i.test(m3u8)) m3u8 = absUrl(m3u8, base);
-  return { m3u8, html };
+  if (idParts.length < 3) throw new Error("非标准 v5 链接");
+  let lastErr;
+  for (const base of hosts) {
+    try {
+      const detailUrl = `${base}/v5/${vid}.html`;
+      // 详情 AK 必须与该域名同域获取（AK 绑定视频 id，跨域名一般不校验，但同域最稳）
+      const html = await fetchHtmlOne(`/v5/${vid}.html`, base, 120, true);
+      const akM = html.match(/AK\s*=\s*'([0-9a-f]+)'/i);
+      if (!akM) throw new Error("详情缺少 AK");
+      const ak = akM[1];
+      const body = [
+        `id=${encodeURIComponent(idParts[0])}`, `sid=${encodeURIComponent(idParts[1])}`, `nid=${encodeURIComponent(idParts[2])}`,
+        `tk=${encodeURIComponent(ak)}`, "g=1", `x=${640 + Math.floor(Math.random()*100)}`, `y=${360 + Math.floor(Math.random()*100)}`,
+        `dt=${100 + Math.floor(Math.random()*900)}`, `sw=${1920}`, `sh=${1080}`, `tz=${-new Date().getTimezoneOffset()}`,
+        `t=${Date.now()}`,
+      ].join("&");
+      const r = await requestRetry(`${base}/static/count.php`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+          "X-Requested-With": "XMLHttpRequest",
+          "Referer": detailUrl,
+          "Origin": base,
+        },
+        body,
+      }, 2);
+      const txt = (r.body || Buffer.alloc(0)).toString("utf8").trim();
+      let j;
+      try { j = JSON.parse(txt); } catch (_) { throw new Error(`count.php 非 JSON: ${txt.slice(0, 80)}`); }
+      if (!j || !j.ok || !j.u) throw new Error(`count.php 拒绝: ${txt.slice(0, 80)}`);
+      let m3u8;
+      try { m3u8 = Buffer.from(j.u, "base64").toString("utf8"); } catch (_) { throw new Error("播放地址 base64 解码失败"); }
+      if (!/^https?:\/\//i.test(m3u8)) m3u8 = absUrl(m3u8, base);
+      await markHostGood(base); // 该域名可用，记住它
+      await log("info", `播放解析成功 domain=${base}`);
+      return { m3u8, html };
+    } catch (e) {
+      lastErr = e;
+      await log("warn", `播放解析 ${base} 失败: ${e.message}`);
+    }
+  }
+  throw lastErr || new Error("所有域名播放解析均失败");
 }
 
 async function home(params, context) {
@@ -375,7 +449,8 @@ async function detail(params, context) {
 async function play(params, context) {
   const raw = String((params && (params.playId ?? params.url ?? params.id)) || "").trim();
   const flag = String((params && params.flag) || "hsc");
-  const base = await ensureHost();
+  const hosts = await ensureHosts();
+  const base = hosts[0] || HOST;
   const header = { "User-Agent": UA, "Referer": `${base}/`, "Origin": base };
   await log("info", `play 入口 raw=${raw.slice(0, 100)}`);
   if (!raw) return { urls: [], flag, header, parse: 0 };
