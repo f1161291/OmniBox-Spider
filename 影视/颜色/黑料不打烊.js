@@ -83,6 +83,14 @@ function isBlockedPage(status, body) {
   const head = String(body || "").slice(0, 6000);
   return /Attention Required!|Sorry, you have been blocked|Just a moment|Verify you are human|_cf_chl_opt|challenge-platform/i.test(head);
 }
+/** 200 响应也须校验是否本站内容页——CF 会用 200 返回软拦截页/异模板落地页，
+ *  宿主日志实锤：hlbdy1.com 200/54KB 但 0 卡片。无本站特征即判无效并换域名。 */
+function looksLikeSite(body) {
+  const s = String(body || "");
+  if (/Attention Required|Just a moment|you have been blocked|cf-chl|challenge-platform|Verify you are human/i.test(s)) return false;
+  return /schema\.org\/BlogPosting|post-card-title|loadBannerDirect|archives\/\d+\.html|dplayer|\.m3u8|黑料不打烊/i.test(s);
+}
+
 function pickHosts() {
   const now = Date.now();
   const healthy = HOSTS.filter(h => {
@@ -178,15 +186,25 @@ async function requestRaw(url) {
 }
 
 /** 抓取站内路径，逐域名容灾；返回 {body, host} 或 null */
-async function fetchSite(pathname, tag) {
+async function fetchSite(pathname, tag, needSiteCheck) {
   const hosts = pickHosts();
   const trail = [];
   for (const host of hosts) {
     const url = /^https?:\/\//i.test(pathname) ? pathname : host + pathname;
     const r = await requestRaw(url);
     if (r.statusCode === 200 && r.body && r.body.length > 200 && !isBlockedPage(200, r.body)) {
+      // 关键：200 后校验内容特征，避免把 CF 软拦截页/异模板页当成有效结果
+      if (needSiteCheck !== false && !looksLikeSite(r.body)) {
+        const st = hostState(host);
+        st.fail += 1;
+        st.blockUntil = Date.now() + 60000; // 该域名软拦截，冷却后重试
+        const peek = String(r.body).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+        trail.push(`${host}=200但无内容特征(${peek})`);
+        log("warn", `${tag || "fetch"} ${host} ${pathname} 200 len=${r.body.length} 但无本站内容特征，判定软拦截/异模板，换域名；片段="${peek}"`);
+        continue;
+      }
       hostState(host).fail = 0;
-      log("info", `${tag || "fetch"} ${host} ${pathname} 200 len=${r.body.length}`);
+      log("info", `${tag || "fetch"} ${host} ${pathname} 200 len=${r.body.length}${r.viaReader ? " viaReader" : ""}`);
       return { body: r.body, host, url };
     }
     const st = hostState(host);
