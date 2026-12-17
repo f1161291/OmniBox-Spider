@@ -1,7 +1,7 @@
 // @name 蜜色视频
 // @author 宝宝巴士
 // @description 蜜色(mis01.com) 采集源：React SPA + 明文 JSON API；首页轮播/最新/推荐，搜索按 keyword；详情 vodPlaySource 直取 m3u8（master→media 展开）；封面明文 JPEG
-// @version 1.0.0
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/蜜色视频.js
 // @dependencies axios
 /**
@@ -20,6 +20,10 @@
  *   ★ 封面明文 JPEG（ffd8ffdb），不需要 AES 解密；
  *   ★ vodPreview / playUrl 是 master m3u8，需展开到 2000kb/hls/index.m3u8。
  *   站点无分类专用 API（getLatestVod 只传 page/limit），题材分类用搜索关键词实现。
+ * v1.0.1（2026-12-18）宿主兼容修正：
+ *   - play 增加单值 url 字段（与 urls[0] 一致），宿主只读单值时也能用。
+ *   - detail/play 入参兼容 videoId/video_id/vod_id/vodId/id/ids、playId/play_id/url/id。
+ *   - module.exports/runner.run 移到文件末尾，避免 TDZ/宿主同步调用取不到。
  */
 const axios = require('axios');
 const OmniBox = require('omnibox_sdk');
@@ -59,9 +63,6 @@ function pickSub(p) {
   const sub = src.sub ?? src['子分类'];
   return String(Array.isArray(sub) ? (sub[0] || '') : (sub || '')).trim();
 }
-
-module.exports = { home, category, detail, search, play };
-runner.run(module.exports);
 
 function log(level, msg) { try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {} }
 function text(v) { return v == null ? '' : String(v).trim(); }
@@ -190,7 +191,7 @@ async function findVod(id) {
 
 async function detail(params) {
   const p = (typeof params === 'string') ? { videoId: params } : (params || {});
-  const raw = String(p.videoId || p.vod_id || p.id || '').trim();
+  const raw = String(p.videoId || p.video_id || p.vod_id || p.vodId || p.id || p.ids || '').trim();
   if (!raw) return { list: [] };
   try {
     const d = await findVod(raw);
@@ -254,8 +255,8 @@ async function resolveMediaUrl(url) {
 
 async function play(params) {
   const p = (typeof params === 'string') ? { playId: params } : (params || {});
-  const raw = String(p.playId || p.url || p.id || '').trim();
-  if (!raw) return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+  const raw = String(p.playId || p.play_id || p.url || p.id || p.vodId || p.ids || '').trim();
+  if (!raw) return { url: '', urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
   try {
     let url = '';
     if (/^https?:\/\//i.test(raw) && /\.m3u8/i.test(raw)) {
@@ -273,9 +274,12 @@ async function play(params) {
     if (!url) throw new Error('未取到播放地址');
     const finalUrl = await resolveMediaUrl(url);
     log('info', `play url=${finalUrl.slice(0, 110)}`);
-    return { urls: [{ name: '正片', url: finalUrl }], flag: 'default', header: {}, parse: 0, danmaku: '' };
+    return { url: finalUrl, urls: [{ name: '正片', url: finalUrl }], flag: 'default', header: {}, parse: 0, danmaku: '' };
   } catch (e) {
     log('error', `play ${raw} ${e.message}`);
-    return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+    return { urls: [], url: '', flag: 'default', header: {}, parse: 1, danmaku: '' };
   }
 }
+
+module.exports = { home, category, detail, search, play };
+if (typeof runner !== 'undefined' && runner && typeof runner.run === 'function') runner.run(module.exports);
