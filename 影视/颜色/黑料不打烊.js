@@ -1,5 +1,5 @@
 // @name 黑料不打烊
-// @version 1.0.2
+// @version 1.0.3
 // @author omnibox-spider
 // @description 黑料不打烊（主站 hl365.com，镜像 hlbdy.com，Typecho+Mirages 博客流）采集源：多域名容灾 + 200软拦截页内容特征校验；取网页三通道(宿主SDK→原生fetch→云端reader)；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
 // @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黑料不打烊.js
@@ -48,6 +48,7 @@ try {
   runner = { run() {} };
 }
 
+const SCRIPT_VERSION = "1.0.3";
 const PREFIX = "[hlbdy]";
 function log(level, message) {
   const line = `${PREFIX} ${message}`;
@@ -364,7 +365,7 @@ function videoIdFrom(raw) {
 
 async function home(params, context) {
   try {
-    log("info", `home 入口 from=${(context && context.from) || "web"}`);
+    log("info", `home 入口 v=${SCRIPT_VERSION} from=${(context && context.from) || "web"}`);
     const r = await fetchSite("/", "home");
     if (!r) return { class: [], list: [] };
     const list = parseList(r.body, r.host);
@@ -429,7 +430,7 @@ function buildLegacyPlayFields(sources) {
 
 async function detail(params, context) {
   try {
-    const raw = (params && (params.videoId || params.vodId || params.id)) || "";
+    const raw = String((params && (params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids)) || "").trim();
     const id = videoIdFrom(raw);
     if (!id) { log("warn", `detail 无效 videoId=${raw}`); return { list: [] }; }
     log("info", `detail 入口 id=${id}`);
@@ -489,7 +490,7 @@ async function detail(params, context) {
 /** play 兼容三种 playId：m3u8 直链 / archives id / 完整 URL */
 async function play(params, context) {
   try {
-    const raw = String((params && (params.playId || params.url || params.id || params.videoId)) || "").trim();
+    const raw = String((params && (params.playId || params.url || params.videoId || params.video_id || params.vod_id || params.vodId || params.id || params.ids)) || "").trim();
     if (!raw) { log("warn", "play playId 为空"); return { urls: [], flag: "hlbdy", parse: 0 }; }
     log("info", `play 入口 playId=${raw.slice(0, 120)}`);
 
