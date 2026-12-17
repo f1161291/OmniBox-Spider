@@ -1,15 +1,19 @@
 // @name 黑料不打烊
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
-// @description 黑料不打烊（hlbdy1.com / hlbdy.com 同站群数字镜像，Typecho+Mirages 博客流）采集源：多域名容灾；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
+// @description 黑料不打烊（hlbdy1.com / hlbdy.com 同站群数字镜像，Typecho+Mirages 博客流）采集源：多域名容灾 + 200软拦截页内容特征校验；取网页三通道(宿主SDK→原生fetch→云端reader)；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
 // @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黑料不打烊.js
 
 /**
  * 实站事实（2026-12-17 实测，改代码前先读这段）
- * 1) 站群：用户给的 hlbdy1.com 在多数机房出口被 Cloudflare WAF 硬封（curl/真 Chrome 全 ECONNRESET）；
- *    同品牌数字后缀镜像 hlbdy.com 可达（Typecho + Mirages 主题，IP 108.138.94.x 非 CF），内容同源。
- *    hlbdy2.com 也是 CF；hlbdy3.com 是导流页（跳 bdeakeap.cc，已死）。默认域名池首位放用户给的 hlbdy1.com，
- *    撞 CF 拦截自动轮换到 hlbdy.com。可用 HLBDY_HOST 覆盖。
+ * 1) 站群：用户给的 hlbdy1.com 在多数机房出口被 Cloudflare 拦——沙箱是连接重置(ECONNRESET)，
+ *    宿主实测是「HTTP 200 + 54KB 空壳页」(软拦截)，两种都解析不出卡片。同品牌镜像 hlbdy.com 可达
+ *    （Typecho + Mirages 主题，IP 108.138.94.x 非 CF），内容同源。hlbdy2.com 也是 CF；hlbdy3.com 是导流页
+ *    （跳 bdeakeap.cc，已死）。默认域名池首位放 hlbdy1.com，撞 CF 拦截「或 200 但无内容特征」自动轮换
+ *    到 hlbdy.com。可用 HLBDY_HOST 覆盖。
+ * 1b) 关键：HTTP 200 ≠ 有效内容。fetchSite 拿到 200 后必过 looksLikeSite() 内容特征校验，
+ *     无特征判软拦截+冷却+换域名（#123 教训）。取网页三通道：宿主SDK → 原生fetch → 云端reader，
+ *     SDK 返回体兼容 body/data/content/text 多结构（#118/#122 教训）。
  * 2) 站点是纯博客流，无 category/tag 导航（只有「首页 / 关于我们」）。class 只给「最新」，category 走 /page/{N}/。
  * 3) 列表卡片：<article itemtype="schema.org/BlogPosting"> 内 <a href=".../archives/{id}.html">，
  *    封面在 loadBannerDirect('/files/image/{N}/{id}/{id}.jpg',...)，标题 <h2 class="post-card-title">（含
