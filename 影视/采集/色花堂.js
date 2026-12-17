@@ -1,7 +1,7 @@
 // @name 色花堂
 // @author OmniBox
 // @description 色花堂（18sht.com）：MacCMS 风格前台，HTML 卡片取列表，详情 div#mse[data-url] 取 m3u8 直链（parse=0）。封面 new2.qnlycc.cn AES 加密图内联 data URI（兼容 OK影视）。分类/搜索/分页/详情全通。v1.0.4 修"视频加载不出来"：playId 编码防 &auth_key 透传截断、补 legacy vod_play_from/vod_play_url、detail 入参兼容 video_id/vod_id。
-// @version 1.0.4
+// @version 1.0.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/色花堂.js
 // @dependencies axios, crypto
 /**
@@ -51,11 +51,16 @@ function clean(s) { return decodeHtml(String(s || '').replace(/<[^>]*>/g, ' ')).
 function absUrl(u) { try { return new URL(String(u || '').trim(), BASE).href; } catch (_) { return ''; } }
 
 // m3u8 直链带 &auth_key=... 长参数，宿主透传 playId 时易被截断。编码进 playId，play 直接解码直返。
-function encodePlayId(url) { return 'sht$' + Buffer.from(JSON.stringify({ u: url })).toString('base64'); }
+// 【关键】分隔符用 '_' 不能用 '$'：legacy vod_play_url 按 '$' 拆「名称$地址」，playId 含 '$'
+// （旧版 sht$xxx）会被宿主 split 截断成 'sht' → 解码失败 → "视频加载不出来"。base64 不含 '_'，安全。
+function encodePlayId(url) { return 'sht_' + Buffer.from(JSON.stringify({ u: url })).toString('base64'); }
 function decodePlayId(raw) {
   const s = String(raw || '').trim();
-  if (!s.startsWith('sht$')) return '';
-  try { const o = JSON.parse(Buffer.from(s.slice(4), 'base64').toString('utf8')); return o && o.u ? o.u : ''; } catch (_) { return ''; }
+  let body = '';
+  if (s.startsWith('sht_')) body = s.slice(4);
+  else if (s.startsWith('sht$')) body = s.slice(4); // 兼容旧 playId
+  else return '';
+  try { const o = JSON.parse(Buffer.from(body, 'base64').toString('utf8')); return o && o.u ? o.u : ''; } catch (_) { return ''; }
 }
 
 async function fetchHtml(path) {
