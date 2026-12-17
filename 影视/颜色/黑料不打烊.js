@@ -1,33 +1,37 @@
 // @name 黑料不打烊
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
-// @description 黑料不打烊（hlbdy1.com / hlbdy.com 同站群数字镜像，Typecho+Mirages 博客流）采集源：多域名容灾 + 200软拦截页内容特征校验；取网页三通道(宿主SDK→原生fetch→云端reader)；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
+// @description 黑料不打烊（主站 hl365.com，镜像 hlbdy.com，Typecho+Mirages 博客流）采集源：多域名容灾 + 200软拦截页内容特征校验；取网页三通道(宿主SDK→原生fetch→云端reader)；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
 // @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黑料不打烊.js
 
 /**
  * 实站事实（2026-12-17 实测，改代码前先读这段）
- * 1) 站群：用户给的 hlbdy1.com 在多数机房出口被 Cloudflare 拦——沙箱是连接重置(ECONNRESET)，
- *    宿主实测是「HTTP 200 + 54KB 空壳页」(软拦截)，两种都解析不出卡片。同品牌镜像 hlbdy.com 可达
- *    （Typecho + Mirages 主题，IP 108.138.94.x 非 CF），内容同源。hlbdy2.com 也是 CF；hlbdy3.com 是导流页
- *    （跳 bdeakeap.cc，已死）。默认域名池首位放 hlbdy1.com，撞 CF 拦截「或 200 但无内容特征」自动轮换
- *    到 hlbdy.com。可用 HLBDY_HOST 覆盖。
+ * 1) 站群：用户指定的主站为 hl365.com（HTTP 200 / ~350KB，IP 124.11.210.175 非 CF，可达）。
+ *    v1.0.1 曾用 hlbdy1.com 作主站，但该域在多数机房出口被 CF 拦——沙箱 ECONNRESET、宿主是「200+54KB
+ *    空壳页」软拦截；同品牌镜像 hlbdy.com（IP 108.138.94.x）可达。v1.0.2 起主站改 hl365.com，镜像
+ *    hlbdy.com 兜底。撞拦截「或 200 但无内容特征」自动轮换。可用 HLBDY_HOST 覆盖。
+ * 1a) hl365.com 结构同源但三处字段差异（v1.0.2 适配）：
+ *    - 卡片标题在 <img z-image-loader-url="..." alt="标题">（post-card-title 内只有「热搜 HOT」标签）；
+ *    - 封面在 <meta itemprop="image" content="https://pic.biacea.cn/...">（无 loadBannerDirect）；
+ *    - 详情播放在内联 "url":"https:\/\/op.orwebn.cn\/videos5\/...m3u8?auth_key=..."（第三个正则兜底命中）；
+ *    - 首页 30 条/页（非 22），末页 /page/1761/；搜索末页 /search/{kw}/96/。
  * 1b) 关键：HTTP 200 ≠ 有效内容。fetchSite 拿到 200 后必过 looksLikeSite() 内容特征校验，
  *     无特征判软拦截+冷却+换域名（#123 教训）。取网页三通道：宿主SDK → 原生fetch → 云端reader，
  *     SDK 返回体兼容 body/data/content/text 多结构（#118/#122 教训）。
  * 2) 站点是纯博客流，无 category/tag 导航（只有「首页 / 关于我们」）。class 只给「最新」，category 走 /page/{N}/。
- * 3) 列表卡片：<article itemtype="schema.org/BlogPosting"> 内 <a href=".../archives/{id}.html">，
- *    封面在 loadBannerDirect('/files/image/{N}/{id}/{id}.jpg',...)，标题 <h2 class="post-card-title">（含
- *    <span class="wraps">热榜 HOT</span> 前缀要剥），日期 itemprop="dateModified"。首页每页 22 条。
- * 4) 详情 /archives/{id}.html：<meta property="og:image"> 封面，og:title 标题，datePublished 日期；
- *    播放在内联 DPlayer 配置："video":{"url":"https:\/\/v.douyinvod.xyz\/m3u8\/5\/5933\/index.m3u8","pic":"","type":"auto"}
- *    ——必须先把 \/ 反转义成 /。规律 https://v.douyinvod.xyz/m3u8/{N}/{id}/index.m3u8，实测 200、
- *    application/vnd.apple.mpegurl、无 AES key、相对 ts 路径 → parse=0 直出。
+ * 3) 列表卡片：<article itemtype="schema.org/BlogPosting"> 内 <a href=".../archives/{id}.html">；
+ *    hlbdy.com 封面 loadBannerDirect、标题 <h2 class=post-card-title>；hl365.com 封面 itemprop=image、
+ *    标题 <img alt>。日期 itemprop="dateModified/datePublished"。
+ * 4) 详情 /archives/{id}.html：og:title 标题（hl365 的 og:image 是占位 social.png，正文首图更准），
+ *    datePublished 日期；播放在内联 DPlayer 配置，"video":{"url":...} 或 "url":"https:\/\/...\.m3u8?auth_key=..."
+ *    ——先把 \/ 反转义成 /。hlbdy.com 是 v.douyinvod.xyz/m3u8/{N}/{id}/index.m3u8；hl365.com 是
+ *    op.orwebn.cn/videos5/{hash}/{hash}.m3u8?auth_key=...，均实测 200、无 AES key → parse=0 直出。
  * 5) 部分帖子是图文贴（如 id=999/518），无 DPlayer 播放器 → play 返回空 urls。
  * 6) 分页 /page/{N}/（末页 /page/936/）；搜索 /?s={urlencode(kw)}，搜索分页 /page/{N}/?s={kw}（10 条/页）。
  * 7) 日志走 OmniBox.log + stderr 双写，绝不写 stdout；缺 SDK 时安全降级。
  *
  * 【环境变量】
- *  HLBDY_HOST      域名池，逗号分隔，默认 https://hlbdy1.com,https://hlbdy.com
+ *  HLBDY_HOST      域名池，逗号分隔，默认 https://hl365.com,https://hlbdy.com
  *  HLBDY_TIMEOUT   单请求超时毫秒，默认 12000
  */
 
@@ -67,7 +71,7 @@ function normalizeHost(raw) {
 function parseHosts() {
   const env = process.env.HLBDY_HOST || "";
   const arr = String(env).split(",").map(normalizeHost).filter(Boolean);
-  return arr.length ? arr : ["https://hlbdy1.com", "https://hlbdy.com"];
+  return arr.length ? arr : ["https://hl365.com", "https://hlbdy.com"];
 }
 const HOSTS = parseHosts();
 const TIMEOUT = Math.max(3000, Number(process.env.HLBDY_TIMEOUT || 12000) || 12000);
@@ -270,19 +274,29 @@ function parseList(html, host) {
     seen.add(id);
 
     let title = "";
-    const tM = block.match(/<h2[^>]*class=["']post-card-title["'][^>]*>([\s\S]*?)<\/h2>/i);
+    // hlbdy.com: <h2 class=post-card-title>标题；hl365.com: <span class=post-card-title> 里只有 HOT 标签，
+    // 真标题在 <img ... alt="标题">（z-image-loader-url 那张图）
+    const tM = block.match(/<(?:h2|span|div)[^>]*class=["']post-card-title["'][^>]*>([\s\S]*?)<\/(?:h2|span|div)>/i);
     if (tM) title = cleanText(tM[1]);
+    title = title.replace(/^(热搜|热榜)\s*HOT\s*/i, "").replace(/^(置顶|HOT)\s*/i, "").trim();
+    if (!title || /^(热搜|热榜)?\s*HOT$/i.test(title)) {
+      const altM = block.match(/<img[^>]*\balt=["']([^"']+)["']/i);
+      if (altM) title = decodeEntities(altM[1]).trim();
+    }
     if (!title) {
       const aM = block.match(/<a[^>]*href=["'][^"']*\/archives\/\d+\.html["'][^>]*title=["']([^"']*)["']/i);
       if (aM) title = decodeEntities(aM[1]);
     }
-    title = title.replace(/^(热榜\s*HOT|置顶|HOT)\s*/i, "").trim();
+    title = title.replace(/^(热搜|热榜)\s*HOT\s*/i, "").trim();
 
     let pic = "";
-    const bM = block.match(/loadBannerDirect\(\s*["']([^"']+)["']/i);
+    // hlbdy.com: loadBannerDirect('/files/image/...')；hl365.com: <meta itemprop="image" content="https://pic.biacea.cn/...">
+    const bM = block.match(/loadBannerDirect\(\s*["']([^"']+)["']/i)
+      || block.match(/<meta[^>]*itemprop=["']image["'][^>]*content=["']([^"']+)["']/i);
     if (bM) pic = absUrl(host, bM[1]);
     if (!pic) {
-      const iM = block.match(/<img[^>]*data-original=["']([^"']+)["']/i) || block.match(/<img[^>]*src=["']([^"']+\.(?:jpg|jpeg|png|webp))["']/i);
+      const iM = block.match(/<img[^>]*(?:z-image-loader-url|data-original)=["']([^"']+)["']/i)
+        || block.match(/<img[^>]*src=["']([^"']+\.(?:jpg|jpeg|png|webp))["']/i);
       if (iM) pic = absUrl(host, iM[1]);
     }
 
@@ -429,6 +443,12 @@ async function detail(params, context) {
       if (tM) name = cleanText(tM[1]).replace(/\s*-\s*黑料不打烊\s*$/i, "").trim();
     }
     let pic = metaContent(html, "property", "og:image");
+    // hl365.com 的 og:image 是占位 social.png，取正文首张业务图（pic.biacea.cn）更准
+    if (!pic || /social(?:\.png|-60)|logo/i.test(pic)) {
+      const bodyPic = html.match(/z-image-loader-url=["'](https?:[^"']+\.(?:jpg|jpeg|png|webp))["']/i)
+        || html.match(/<meta[^>]*itemprop=["']image["'][^>]*content=["']([^"']+)["']/i);
+      if (bodyPic) pic = bodyPic[1];
+    }
     if (pic) pic = absUrl(r.host, pic);
 
     let date = "";
@@ -486,10 +506,9 @@ async function play(params, context) {
       if (r) {
         m3u8 = parseM3u8(r.body);
         if (!m3u8) {
-          // 兜底：按站点规律直接拼
-          const nMatch = r.body.match(/m3u8\/(\d+)\//);
-          const n = nMatch ? nMatch[1] : "5";
-          m3u8 = `https://v.douyinvod.xyz/m3u8/${n}/${id}/index.m3u8`;
+          // 兜底：从页面提取任意 m3u8 字面（含 \/ 转义），不再写死某域名
+          const anyM = r.body.match(/(https?:\\?\/\\?\/[^"' ]+\.m3u8[^"' ]*)/i);
+          if (anyM) m3u8 = String(anyM[1]).replace(/\\\//g, "/").replace(/&amp;/g, "&");
         }
       }
     }
