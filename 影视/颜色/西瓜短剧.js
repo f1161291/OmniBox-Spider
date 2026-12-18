@@ -1,7 +1,7 @@
 // @name 西瓜短剧
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
-// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）。
+// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）；v1.0.1 封面 AES-128-CBC 解密后内联 data URI（pic.hfdqcn.cn 是密文图）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/西瓜短剧.js
 //
 // 环境变量（全部可选）：
@@ -11,6 +11,12 @@
 //   XIGUAAI_CACHE_TTL  页面/接口缓存秒数，默认 300（0 关闭）
 //   XIGUAAI_COOKIE     Cookie（可选）
 //   XIGUAAI_DEBUG      1 打印详细抓取日志
+//   XIGUAAI_COVER_INLINE     0 关闭封面解密内联（默认开，仅处理 hfdqcn/aluxvl 图床封面）
+//   XIGUAAI_INLINE_IMG_MAX   单图解密后上限字节，默认 2097152（2MB），超出回退原 URL
+//   XIGUAAI_INLINE_BUDGET    单次响应内联总预算（二进制字节），默认 12582912（12MB）
+//   XIGUAAI_INLINE_CONC      封面抓取并发，默认 4
+//   XIGUAAI_INLINE_TIMEOUT   单图超时毫秒，默认 8000
+//   XIGUAAI_INLINE_DEADLINE  内联总 deadline 毫秒，默认 12000
 //
 // 站点事实（2026-12-18 实测 xiguaai.net）：
 //   - 首页 /：SSR，三个 .hg-card-grid（精选推荐 / 最近上新 / 剧集更新）+ 排行榜 = 30 张 .hg-drama-card；
@@ -29,7 +35,12 @@
 //       （旧的 POST /api/videos/{id}/playback 返回 status 0「播放参数无效」，不能用）
 //   - 卡片：div.hg-drama-card（img[data-src] 才是真封面，src 是 placeholder）；
 //           榜单页为 div.hg-rank-item（.hg-rank-num / .hg-rank-item__title / img[data-src]）
-//   - 封面图 pic.hfdqcn.cn 不校验 Referer/auth_key（过期 auth_key 仍 200）
+//   - 封面图 pic.hfdqcn.cn：AES-128-CBC 密文图（站点 crypto-image.js 自己解密后转 data URI；
+//     key=f5d965df75336270 iv=97b60394abc2fbe1，同 haijiao3 主题），宿主当普通图片加载只能拿到密文 →
+//     不显示封面。脚本里取字节解密后 data URI 内联；原图（PNG 可达 2~5MB）解密后过大时改用
+//     new2.hfdqcn.cn 的 `<path>.webp` 变体（站点 CryptoImageRules.webpUrl 规则，约 170~550KB）取较小者。
+//   - 播放链：m3u8（yd-vobv-hls.bustvg.cn）→ 分片/密钥在 tp*.hfdqcn.cn，全部带 auth_key（约 3 分钟过期，
+//     过期 403）；m3u8 本身 ACAO=*、无 Referer 要求，parse=0 直用。play 内带一次 m3u8 探活日志（probe=）。
 // stdout 纪律：宿主从 stdout 读 handler 的 JSON 响应，脚本顶部先装守卫，
 //   日志只走 stderr / OmniBox.log（否则宿主报 json: cannot unmarshal string）。
 
@@ -134,7 +145,7 @@ function normalizeHost(v) {
   return s.replace(/\/+$/, '');
 }
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.0.1';
 const PREFIX = '[西瓜短剧]';
 const HOST = normalizeHost(envStr('XIGUAAI_HOST', ['XG_HOST', 'SITE_API'])) || 'https://xiguaai.net';
 const UA = envStr('XIGUAAI_UA', 'SITE_UA') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -154,6 +165,19 @@ const CATEGORY_TTL = Math.max(0, Math.round(CACHE_TTL * 0.8));
 const SEARCH_TTL = Math.max(0, Math.round(CACHE_TTL * 0.8));
 const DETAIL_TTL = Math.max(0, Math.min(CACHE_TTL, 120));
 const CACHE_PREFIX = 'xigua:v1:';
+
+// ---------- 封面解密内联参数 ----------
+const COVER_INLINE = envStr('XIGUAAI_COVER_INLINE') !== '0';
+const INLINE_IMG_MAX = Math.max(32 * 1024, Number(envStr('XIGUAAI_INLINE_IMG_MAX') || 2 * 1024 * 1024) || 2 * 1024 * 1024);
+const INLINE_BUDGET = Math.max(0, Number(envStr('XIGUAAI_INLINE_BUDGET') || 12 * 1024 * 1024) || 12 * 1024 * 1024);
+const INLINE_CONC = Math.max(1, Math.min(8, Number(envStr('XIGUAAI_INLINE_CONC') || 4) || 4));
+const INLINE_TIMEOUT = Math.max(2000, Number(envStr('XIGUAAI_INLINE_TIMEOUT') || 8000) || 8000);
+const INLINE_DEADLINE = Math.max(1000, Number(envStr('XIGUAAI_INLINE_DEADLINE') || 12000) || 12000);
+const COVER_AES_KEY = envStr('XIGUAAI_IMG_KEY') || 'f5d965df75336270';
+const COVER_AES_IV = envStr('XIGUAAI_IMG_IV') || '97b60394abc2fbe1';
+const WEBP_SWITCH_SIZE = 600 * 1024; // 原图解密后超过此大小才去试 .webp 变体
+const WEBP_BASE = 'https://new2.hfdqcn.cn';
+const WEBP_HOSTS = ['pic.hfdqcn.cn', 'new.hfdqcn.cn', 'image.hfdqcn.cn', 'pic.aluxvl.cn', 'xiguaai.net'];
 
 // ---------- 分类 / 筛选 ----------
 const AI_CATS = [
@@ -458,6 +482,195 @@ async function apiPost(path, dataObj) {
     }
   }
   return { ok: false, msg: (lastErr && lastErr.message) || '请求失败' };
+}
+
+// ---------- 封面解密内联 ----------
+// pic.hfdqcn.cn 的封面是 AES-128-CBC 密文图（站点 crypto-image.js 自己解密后转 data URI，key/iv 同 haijiao3 主题），
+// 宿主把原 URL 当图片加载只能拿到密文 → 不显示封面。这里取字节 → 嗅探明文/AES 解密 → data URI 内联；
+// 明文图保持原 URL；原图解密后过大（PNG 可达 2~5MB）时再试 new2.hfdqcn.cn 的 `<path>.webp` 变体（站点
+// CryptoImageRules.webpUrl 规则）取较小者。失败/超预算一律回退原 URL，不阻塞列表。
+function sniffImage(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+
+function isEncCover(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return false; }
+  const host = u.hostname.toLowerCase();
+  if (/\.hfdqcn\.cn$|\.aluxvl\.cn$/i.test(host)) return true;
+  return /\/upload_01\//i.test(u.pathname) || /\/upload\/upload\//i.test(u.pathname);
+}
+
+function webpVariant(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return ''; }
+  const host = u.hostname.toLowerCase();
+  if (WEBP_HOSTS.indexOf(host) < 0) return '';
+  if (!/\.(jpe?g|png|bmp)$/i.test(u.pathname)) return '';
+  if (u.pathname.indexOf('/static/') === 0) return '';
+  if (host === 'xiguaai.net' && u.pathname.indexOf('/upload/') === 0) return '';
+  return WEBP_BASE + u.pathname + '.webp';
+}
+
+function fetchBinary(urlStr, referer, timeout, redirectCount) {
+  redirectCount = redirectCount || 0;
+  return new Promise((resolve) => {
+    if (redirectCount > 4) return resolve(null);
+    let u;
+    try { u = new URL(urlStr); } catch (_) { return resolve(null); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; resolve(v); } };
+    let req;
+    try {
+      req = client.request({
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'GET',
+        headers: {
+          'User-Agent': UA,
+          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'Accept-Encoding': 'gzip, deflate',
+          'Referer': referer || (HOST + '/'),
+        },
+        timeout: timeout || INLINE_TIMEOUT,
+      }, (res) => {
+        if ([301, 302, 303, 307, 308].indexOf(res.statusCode) >= 0 && res.headers.location) {
+          res.resume();
+          let next = '';
+          try { next = new URL(res.headers.location, u.href).href; } catch (_) {}
+          if (next) fetchBinary(next, referer, timeout, redirectCount + 1).then(fin); else fin(null);
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          let raw = Buffer.concat(chunks);
+          const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+          try {
+            if (/gzip/.test(enc)) raw = zlib.gunzipSync(raw);
+            else if (/deflate/.test(enc)) raw = zlib.inflateSync(raw);
+            else if (/br/.test(enc)) raw = zlib.brotliDecompressSync(raw);
+          } catch (_) {}
+          fin({ statusCode: res.statusCode || 0, body: raw, contentType: String(res.headers['content-type'] || '') });
+        });
+      });
+      req.on('error', () => fin(null));
+      req.on('timeout', () => { try { req.destroy(); } catch (_) {} fin(null); });
+      req.end();
+    } catch (_) { fin(null); }
+  });
+}
+
+// 密文 → 明文图片（AES-128-CBC；站点 worker 用 NoPadding+手动剥 pad，这里按 PKCS7 剥后嗅探）
+function decodeCover(buf) {
+  if (!buf || !buf.length) return null;
+  const m0 = sniffImage(buf);
+  if (m0) return { buf, mime: m0 };
+  try {
+    const key = Buffer.from(COVER_AES_KEY, 'utf8');
+    const iv = Buffer.from(COVER_AES_IV, 'utf8');
+    if (key.length !== 16 && key.length !== 24 && key.length !== 32) return null;
+    const d = crypto.createDecipheriv('aes-' + (key.length * 8) + '-cbc', key, iv);
+    d.setAutoPadding(false);
+    let out = Buffer.concat([d.update(buf), d.final()]);
+    const pad = out[out.length - 1];
+    if (pad >= 1 && pad <= 16 && pad <= out.length) {
+      let ok = true;
+      for (let i = out.length - pad; i < out.length; i++) { if (out[i] !== pad) { ok = false; break; } }
+      if (ok) out = out.slice(0, out.length - pad);
+    }
+    const m1 = sniffImage(out);
+    if (m1) return { buf: out, mime: m1 };
+  } catch (_) {}
+  return null;
+}
+
+const coverCache = new Map();
+
+async function resolveCover(url, host) {
+  const raw = String(url || '').trim();
+  if (!raw || !/^https?:\/\//i.test(raw)) return raw;
+  if (!isEncCover(raw)) return raw;
+  if (coverCache.has(raw)) return coverCache.get(raw);
+  let out = raw;
+  let cacheable = false;
+  try {
+    const ref = (String(host || '').replace(/\/+$/, '') || HOST) + '/';
+    const r = await fetchBinary(raw, ref, INLINE_TIMEOUT);
+    let best = null;
+    if (r && r.statusCode === 200 && r.body && r.body.length) {
+      if (sniffImage(r.body)) {
+        // 明文图：宿主自己能加载，保持 URL（省包体）
+        coverCache.set(raw, raw);
+        return raw;
+      }
+      best = decodeCover(r.body);
+    }
+    if (!best || best.buf.length > WEBP_SWITCH_SIZE) {
+      const wu = webpVariant(raw);
+      if (wu) {
+        const wr = await fetchBinary(wu, ref, INLINE_TIMEOUT);
+        if (wr && wr.statusCode === 200 && wr.body && wr.body.length) {
+          const w = decodeCover(wr.body);
+          if (w && (!best || w.buf.length < best.buf.length)) best = w;
+        }
+      }
+    }
+    if (best && best.buf.length > 200 && best.buf.length <= INLINE_IMG_MAX) {
+      out = 'data:' + best.mime + ';base64,' + best.buf.toString('base64');
+      cacheable = true;
+    }
+  } catch (_) {}
+  if (cacheable) {
+    coverCache.set(raw, out);
+    if (coverCache.size > 80) { try { coverCache.delete(coverCache.keys().next().value); } catch (_) {} }
+  }
+  return out;
+}
+
+async function resolveCovers(list, host, key) {
+  key = key || 'vod_pic';
+  if (!Array.isArray(list) || !list.length) return list;
+  if (!COVER_INLINE) return list;
+  const idx = [];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (it && typeof it[key] === 'string' && isEncCover(it[key])) idx.push(i);
+  }
+  if (!idx.length) return list;
+  let budget = INLINE_BUDGET;
+  let cursor = 0;
+  let inlined = 0;
+  let failed = 0;
+  const deadline = Date.now() + INLINE_DEADLINE;
+  const stop = () => budget <= 0 || Date.now() > deadline || (inlined === 0 && failed >= 4);
+  const worker = async () => {
+    while (cursor < idx.length && !stop()) {
+      const it = list[idx[cursor++]];
+      const before = it[key];
+      const out = await resolveCover(before, host);
+      if (/^data:/i.test(out)) {
+        const cost = Math.ceil(out.length * 0.75);
+        if (cost <= budget) { budget -= cost; it[key] = out; inlined++; }
+        else failed++;
+      } else if (out !== before) {
+        it[key] = out;
+      }
+    }
+  };
+  try { await Promise.all(Array.from({ length: Math.min(INLINE_CONC, idx.length) }, () => worker())); } catch (_) {}
+  await log('info', `covers inline=${inlined}/${idx.length} fail=${failed} used=${Math.round((INLINE_BUDGET - budget) / 1024)}KB key=${key}`);
+  return list;
 }
 
 // ---------- 工具：排序 / 分类 id ----------
@@ -865,6 +1078,8 @@ async function home(params) {
         await log('warn', `home html 无卡片，API 兜底 list=${list.length}`);
       }
     }
+    await resolveCovers(list, HOST);
+    await resolveCovers(banner, HOST, 'backgroundImage');
     await log('info', `home v=${SCRIPT_VERSION} host=${HOST} status=${status} list=${list.length} banner=${banner.length} pc=1`);
     return { class: CLASSES, filters: FILTERS, banner, page: 1, pagecount: 1, limit: PAGE_SIZE, total: list.length, list };
   } catch (e) {
@@ -889,6 +1104,7 @@ async function categoryFromHtmlPath(path, page, typeName, typeId) {
   }
   let pc = parseHtmlPageCount(r.body || '');
   if (!pc) pc = list.length ? page : 0;
+  await resolveCovers(list, HOST);
   await log('info', `category v=${SCRIPT_VERSION} html path=${path} page=${page} list=${list.length} pages=${pc}`);
   return { page, pagecount: pc, total: pc ? pc * PAGE_SIZE : list.length, limit: PAGE_SIZE, list };
 }
@@ -919,6 +1135,7 @@ async function category(params) {
         const pg = r.data.pagination || {};
         const pagecount = Number(pg.pages || 0) || (list.length ? page : 0);
         const total = Number(pg.total || 0) || list.length;
+        await resolveCovers(list, HOST);
         await log('info', `category v=${SCRIPT_VERSION} api id=${ai.slug} sort=${sort} page=${page} list=${list.length} pages=${pagecount} total=${total}`);
         return { page, pagecount, total, limit: PAGE_SIZE, list };
       }
@@ -934,6 +1151,7 @@ async function category(params) {
         const pg = r.data.pagination || {};
         const pagecount = Number(pg.pages || 0) || (list.length ? page : 0);
         const total = Number(pg.total || 0) || list.length;
+        await resolveCovers(list, HOST);
         await log('info', `category v=${SCRIPT_VERSION} api id=newest page=${page} list=${list.length} pages=${pagecount} total=${total}`);
         return { page, pagecount, total, limit: PAGE_SIZE, list };
       }
@@ -958,6 +1176,7 @@ async function category(params) {
             if (!it.type_name && name) it.type_name = name;
             if (!it.type_id) it.type_id = tid;
           }
+          await resolveCovers(list, HOST);
           await log('info', `category v=${SCRIPT_VERSION} rank key=${key} list=${list.length}`);
           return { page: 1, pagecount: 1, total: list.length, limit: PAGE_SIZE, list };
         }
@@ -1005,7 +1224,8 @@ async function detail(params) {
       return { list: [] };
     }
     const title = cleanText(info.title || '') || `西瓜短剧 ${id}`;
-    const pic = absUrl(info.cover || info.coverSrc || info.posterSrc || info.pic || '');
+    let pic = absUrl(info.cover || info.coverSrc || info.posterSrc || info.pic || '');
+    if (pic && COVER_INLINE) pic = await resolveCover(pic, HOST);
     const desc = cleanText(info.description || '');
     const tags = Array.isArray(info.tags)
       ? info.tags.map((t) => cleanText(typeof t === 'object' && t ? t.name : t)).filter(Boolean)
@@ -1034,7 +1254,7 @@ async function detail(params) {
       vod_play_from: '西瓜短剧',
       vod_play_url: episodes.map((e) => `${e.name}$${e.playId}`).join('#'),
     };
-    await log('info', `detail v=${SCRIPT_VERSION} id=${id} title="${title}" eps=${episodes.length} pic=${pic ? 'y' : 'n'} src=${via}`);
+    await log('info', `detail v=${SCRIPT_VERSION} id=${id} title="${title}" eps=${episodes.length} pic=${pic ? (/^data:/i.test(pic) ? 'data(' + Math.round(pic.length * 0.75 / 1024) + 'KB)' : 'url') : 'n'} src=${via}`);
     return { list: [item] };
   } catch (e) {
     await log('error', `detail 异常: ${(e && e.message) || e}`);
@@ -1055,6 +1275,7 @@ async function search(params) {
       const pg = r.data.pagination || {};
       const pagecount = Number(pg.pages || 0);
       const total = Number(pg.total || 0);
+      await resolveCovers(list, HOST);
       await log('info', `search v=${SCRIPT_VERSION} api kw=${kw} page=${page} list=${list.length} pages=${pagecount} total=${total}`);
       return { page, pagecount, total, limit: PAGE_SIZE, list };
     }
@@ -1067,6 +1288,7 @@ async function search(params) {
       const list = parseCardsHtml(h.body || '', { host: HOST });
       let pc = parseHtmlPageCount(h.body || '');
       if (!pc) pc = list.length ? page : 0;
+      await resolveCovers(list, HOST);
       await log('info', `search v=${SCRIPT_VERSION} html kw=${kw} page=${page} list=${list.length} pages=${pc}`);
       return { page, pagecount: pc, total: pc ? pc * PAGE_SIZE : list.length, limit: PAGE_SIZE, list };
     } catch (e) {
@@ -1104,7 +1326,26 @@ async function play(params) {
       if (pb.preview && pb.preview !== pb.main && pb.preview !== pb.hevc) urls.push({ name: '预览', url: absUrl(pb.preview) });
       const clean = urls.filter((x) => /^https?:\/\//i.test(x.url));
       if (clean.length) {
-        await log('info', `play v=${SCRIPT_VERSION} ok id=${id} ep=${ep} urls=${clean.length} first=${clean[0].url.slice(0, 110)}`);
+        // 自检：用脚本所在网络探活候选流，日志里能看到宿主侧是否可达（排查「一直在转」）
+        const probes = [];
+        for (let i = 0; i < clean.length && i < 3; i++) {
+          let ptxt = '';
+          let pok = false;
+          try {
+            const pr = await httpRequest(clean[i].url, { headers: { 'User-Agent': UA, 'Referer': header['Referer'] }, timeout: 8000 });
+            pok = pr.statusCode === 200 && /#EXTM3U/.test(pr.body || '');
+            ptxt = `probe${i}=${pr.statusCode}/${(pr.body || '').length}B/${pok ? 'm3u8' : 'other'}`;
+          } catch (e) {
+            ptxt = `probe${i}=ERR:${(e && e.message) || e}`;
+          }
+          probes.push({ pok, ptxt });
+        }
+        const okIdx = probes.findIndex((x) => x.pok);
+        if (okIdx > 0) {
+          const pick = clean.splice(okIdx, 1)[0];
+          clean.unshift(pick);
+        }
+        await log('info', `play v=${SCRIPT_VERSION} ok id=${id} ep=${ep} urls=${clean.length} ${probes.map((x) => x.ptxt).join(' ')} first=${clean[0].url.slice(0, 110)}`);
         return { url: clean[0].url, urls: clean, flag: FLAG, header, parse: 0 };
       }
       await log('warn', `play playback 无可用流 id=${id} ep=${ep} streams=${Object.keys((pb.raw && pb.raw.streams) || {}).join(',')}`);
