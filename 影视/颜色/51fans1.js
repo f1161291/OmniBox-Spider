@@ -1,11 +1,17 @@
 // @name 51fans1
 // @author 宝宝巴士
 // @description 51fans1 站群（51fans1.cc fg4 模板 / 51fans1.com haijiao3 xqbj 模板）视频采集：自动识别模板，首页 / 分类 / 搜索 / 详情 / 播放
-// @version 1.2.1
+// @version 1.2.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/51fans1.js
 // @dependencies axios,cheerio
 
 /**
+ * 51fans1 v1.2.2（2026-12-18）
+ * v1.2.2：xqbj 模板封面内联。haijiao3 主题的 z-image-loader-url 是 AES-128-CBC 加密图
+ *   （主题 image.js 在浏览器里解密，KEY=f5d965df75336270 IV=97b60394abc2fbe1），
+ *   宿主把它当普通图片 URL 加载自然是乱码/418 → 脚本内取字节、AES 解密、转 data URI 内联；
+ *   明文图直接内联；单图/总预算上限，失败回退原 URL（httpGet 通道结果进 coverCache）。
+ *
  * 51fans1 v1.2.1（2026-12-18）
  * v1.2.1：修正导出顺序——先 module.exports = EXPORTS 再 runner.run(module.exports)（对齐 85PO/好色TV），
  *   并把 CLI 自测分支改为 else if（有 runner 时不再额外输出）；宿主报 unmarshal string 的第三个成因。
@@ -122,6 +128,12 @@ let axios, cheerio;
 try { axios = require('axios'); } catch (_) { axios = null; }
 try { cheerio = require('cheerio'); } catch (_) { cheerio = null; }
 
+let http, https, zlib, crypto;
+try { http = require('http'); } catch (_) { http = null; }
+try { https = require('https'); } catch (_) { https = null; }
+try { zlib = require('zlib'); } catch (_) { zlib = null; }
+try { crypto = require('crypto'); } catch (_) { crypto = null; }
+
 let OmniBox;
 try {
   OmniBox = require('omnibox_sdk');
@@ -142,7 +154,7 @@ try {
   runner = { run() {} };
 }
 
-const SCRIPT_VERSION = '1.2.1';
+const SCRIPT_VERSION = '1.2.2';
 const PREFIX = '[51fans1]';
 const DEFAULT_HOSTS = ['https://51fans1.cc', 'https://51fans1.com'];
 const UA = String(process.env.FANS1_UA || '').trim() || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -151,6 +163,14 @@ const PAGE_SIZE = 20;
 const CACHE_KEY_HOST = 'f51:goodhost';
 const HOST_TTL = 6 * 3600;
 const FLAG = '51fans';
+/* xqbj 模板封面：AES-128-CBC 加密图（haijiao3 主题 image.js） */
+const IMG_AES_KEY = String(process.env.FANS1_IMG_KEY || 'f5d965df75336270');
+const IMG_AES_IV = String(process.env.FANS1_IMG_IV || '97b60394abc2fbe1');
+const INLINE_IMG_MAX = Math.max(32 * 1024, Number(process.env.FANS1_INLINE_IMG_MAX || 600 * 1024) || 600 * 1024);
+const INLINE_BUDGET = Math.max(0, Number(process.env.FANS1_INLINE_BUDGET || 6 * 1024 * 1024) || 6 * 1024 * 1024);
+const INLINE_CONC = Math.max(1, Math.min(8, Number(process.env.FANS1_INLINE_CONC || 4) || 4));
+const INLINE_TIMEOUT = Math.max(2000, Number(process.env.FANS1_INLINE_TIMEOUT || 5000) || 5000);
+const INLINE_DEADLINE = Math.max(1000, Number(process.env.FANS1_INLINE_DEADLINE || 7000) || 7000);
 
 /* category 面板（从首页 #fg4-category-panel 抓取，剔除扫码/分组空壳） */
 const CATEGORIES = [
@@ -382,6 +402,161 @@ async function fetchPath(path, tag) {
     await log('warn', `fetch ${tag || path} ${host} status=${r.status}${r.error ? ' ' + r.error : ' len=' + str(r.body).length}`);
   }
   return { ok: false, host: list[0], url: list[0] + path, html: '' };
+}
+
+/* ---------------------------- 封面内联（xqbj 模板） ----------------------------
+ * haijiao3 主题的 <img z-image-loader-url="..."> 是 AES-128-CBC 密文图（主题 image.js 在页面里解密），
+ * 宿主把 URL 当普通图片加载会拿到密文/418 → 封面显示不出来。脚本取字节 → 解密 → data URI。
+ * 明文图（jpeg/png/webp/gif）直接内联；单图上限 INLINE_IMG_MAX，单次响应总预算 INLINE_BUDGET，
+ * 失败/超限一律回退原 URL（不阻塞列表）。
+ */
+function sniffImage(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+
+function fetchImageBinary(urlStr, referer, redirectCount) {
+  redirectCount = redirectCount || 0;
+  return new Promise((resolve) => {
+    if (!http || !https) return resolve(null);
+    if (redirectCount > 4) return resolve(null);
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return resolve(null); }
+    const client = u.protocol === 'https:' ? https : http;
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; resolve(v); } };
+    let req;
+    try {
+      req = client.request({
+        protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search, method: 'GET',
+        headers: {
+          'User-Agent': UA,
+          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'Accept-Encoding': 'gzip, deflate',
+          'Referer': referer || (hosts()[0] + '/'),
+        },
+        timeout: INLINE_TIMEOUT,
+      }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          try { fetchImageBinary(new URL(res.headers.location, u.href).href, referer, redirectCount + 1).then(fin); } catch (e) { fin(null); }
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          let raw = Buffer.concat(chunks);
+          const enc = str(res.headers['content-encoding']).toLowerCase();
+          try {
+            if (enc === 'gzip' && zlib) raw = zlib.gunzipSync(raw);
+            else if (enc === 'deflate' && zlib) raw = zlib.inflateSync(raw);
+            else if (enc === 'br' && zlib && zlib.brotliDecompressSync) raw = zlib.brotliDecompressSync(raw);
+          } catch (e) {}
+          fin({ status: res.statusCode || 0, body: raw, contentType: str(res.headers['content-type']) });
+        });
+      });
+      req.on('error', () => fin(null));
+      req.on('timeout', () => { try { req.destroy(); } catch (e) {} fin(null); });
+      req.end();
+    } catch (e) { fin(null); }
+  });
+}
+
+/* 明文/密文（原始或 base64 文本）→ 图片 Buffer */
+function decodeCover(buf) {
+  if (!buf || !buf.length) return null;
+  const cands = [buf];
+  try {
+    const head = buf.slice(0, 96).toString('ascii');
+    if (/^[A-Za-z0-9+/=\s]+$/.test(head)) {
+      const b = Buffer.from(buf.toString('ascii').replace(/\s+/g, ''), 'base64');
+      if (b && b.length) cands.push(b);
+    }
+  } catch (e) {}
+  for (const raw of cands) {
+    const m0 = sniffImage(raw);
+    if (m0) return { buf: raw, mime: m0 };
+    if (!crypto) continue;
+    try {
+      const key = Buffer.from(IMG_AES_KEY, 'utf8');
+      const iv = Buffer.from(IMG_AES_IV, 'utf8');
+      if (key.length !== 16 && key.length !== 24 && key.length !== 32) continue;
+      const d = crypto.createDecipheriv('aes-' + (key.length * 8) + '-cbc', key, iv);
+      d.setAutoPadding(false);
+      let out = Buffer.concat([d.update(raw), d.final()]);
+      const pad = out[out.length - 1];
+      if (pad >= 1 && pad <= 16 && pad <= out.length) {
+        let ok = true;
+        for (let i = out.length - pad; i < out.length; i++) { if (out[i] !== pad) { ok = false; break; } }
+        if (ok) out = out.slice(0, out.length - pad);
+      }
+      const m1 = sniffImage(out);
+      if (m1) return { buf: out, mime: m1 };
+    } catch (e) {}
+  }
+  return null;
+}
+
+const coverCache = new Map();
+
+async function resolveCover(url, host) {
+  const raw = str(url).trim();
+  if (!/^https?:/i.test(raw)) return raw;
+  if (coverCache.has(raw)) return coverCache.get(raw);
+  let out = raw;
+  try {
+    const ref = (str(host) || hosts()[0] || 'https://51fans1.com').replace(/\/+$/, '') + '/';
+    const r = await fetchImageBinary(raw, ref, 0);
+    if (r && r.status === 200 && r.body && r.body.length) {
+      const dec = decodeCover(r.body);
+      if (dec && dec.buf.length > 200 && dec.buf.length <= INLINE_IMG_MAX) {
+        out = 'data:' + dec.mime + ';base64,' + dec.buf.toString('base64');
+      }
+    }
+  } catch (e) {}
+  coverCache.set(raw, out);
+  return out;
+}
+
+async function resolveCovers(list, host) {
+  if (!Array.isArray(list) || !list.length) return list;
+  if (!http || !https) return list;
+  let budget = INLINE_BUDGET;
+  let cursor = 0;
+  let inlined = 0;
+  let failed = 0;
+  const deadline = Date.now() + INLINE_DEADLINE;
+  const stop = () => budget <= 0 || Date.now() > deadline || (inlined === 0 && failed >= 4);
+  const worker = async () => {
+    while (cursor < list.length && !stop()) {
+      const i = cursor++;
+      const it = list[i];
+      if (!it || !it.vod_pic) continue;
+      const out = await resolveCover(it.vod_pic, host);
+      if (/^data:/i.test(out)) {
+        const cost = Math.ceil(out.length * 0.75);
+        if (cost <= budget) {
+          budget -= cost;
+          it.vod_pic = out;
+          inlined++;
+          continue;
+        }
+      }
+      failed++;
+      // 失败或超预算：保持原 URL（resolveCover 已写入 coverCache）；连续失败直接停，避免拖慢列表
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(INLINE_CONC, list.length) }, () => worker()));
+  } catch (e) {}
+  await log('info', `covers inline=${inlined}/${list.length} fail=${failed} used=${Math.round((INLINE_BUDGET - budget) / 1024)}KB`);
+  return list;
 }
 
 /* ---------------------------- 解析 ---------------------------- */
@@ -688,6 +863,7 @@ async function home(params) {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
+    if (tpl === 'xqbj' && list.length) list = await resolveCovers(list, r.host);
     await log('info', `home v=${SCRIPT_VERSION} host=${r.host} tpl=${tpl} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `home 解析失败: ${e && e.message || e}`);
@@ -722,6 +898,7 @@ async function category(params) {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
+    if (tplUsed === 'xqbj' && list.length) list = await resolveCovers(list, r.host);
     await log('info', `category v=${SCRIPT_VERSION} id=${tid} tpl=${tplUsed} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `category 解析失败: ${e && e.message || e}`);
@@ -753,6 +930,7 @@ async function search(params) {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
+    if (tplUsed === 'xqbj' && list.length) list = await resolveCovers(list, r.host);
     await log('info', `search v=${SCRIPT_VERSION} kw=${kw} tpl=${tplUsed} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `search 解析失败: ${e && e.message || e}`);
@@ -797,6 +975,12 @@ async function detail(params) {
   }
   let pic = str(d.pic || '');
   if (!pic) { try { pic = await lookupCover(r.host, id, d.title); } catch (e) {} }
+  if (pic && tplUsed === 'xqbj') {
+    try {
+      const out = await resolveCover(pic, r.host);
+      if (/^data:/i.test(out)) pic = out;
+    } catch (e) {}
+  }
   const sources = [];
   if (tplUsed === 'xqbj') {
     plays.forEach((p, i) => {
@@ -828,7 +1012,8 @@ async function detail(params) {
     vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$'),
     vod_play_sources: sources,
   };
-  await log('info', `detail v=${SCRIPT_VERSION} id=${id} tpl=${tplUsed} title="${item.vod_name}" pic=${item.vod_pic ? 'yes' : 'no'} sources=${sources.length}`);
+  const picKind = item.vod_pic ? (/^data:/i.test(item.vod_pic) ? `data(${Math.round(item.vod_pic.length / 1024)}KB)` : 'url') : 'no';
+  await log('info', `detail v=${SCRIPT_VERSION} id=${id} tpl=${tplUsed} title="${item.vod_name}" pic=${picKind} sources=${sources.length}`);
   return { list: [item] };
 }
 
