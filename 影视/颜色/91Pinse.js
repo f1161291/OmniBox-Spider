@@ -1,5 +1,5 @@
 // @name 91Pinse
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 91pinse.com 采集源：最新/热门/榜单列表、搜索、详情、播放（POST playback 接口取 m3u8 直链，parse=0）。站点有 Cloudflare，机房 IP 会被 TLS 重置，宿主（家宽）通常可达；可选 FlareSolverr 兜底。列表/详情解析兼容站点两版卡片模板。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91Pinse.js
@@ -29,6 +29,10 @@
 //     parseCards 两版都试，最后退化为按 /v/{id} 锚点扫描。
 //   - 作者页 /v/author/{name}?page=N；多语言前缀 /en|/vi|/th|/ko 的 /v/{id} 同结构。
 //
+// v1.0.1：详情页标题与列表（主页）标题同步——home/category/search 解析出卡片时把 id→标题写入缓存
+//   （pinse:v1:title:{id}，TTL 7 天），detail 优先用缓存标题，没有才回退页面 og:title / h1 / title。
+//   （站点详情页 og:title 与列表卡片标题不一致时，保证详情页显示与主页一致。）
+//
 // stdout 纪律：宿主通过 stdout 读 handler 返回的 JSON，本脚本绝不向 stdout 写日志。
 
 let OmniBox;
@@ -52,7 +56,7 @@ const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.0.1';
 const PREFIX = '[91pinse]';
 
 function normalizeHost(v) {
@@ -149,6 +153,24 @@ async function cacheSet(key, value, ttl) {
   try {
     if (ttl > 0 && typeof OmniBox.setCache === 'function') await OmniBox.setCache(key, value, ttl);
   } catch (_) {}
+}
+
+// 列表（主页/分类/搜索）标题缓存：详情页优先用列表标题，保证与主页一致
+const TITLE_PREFIX = CACHE_PREFIX + 'title:';
+const TITLE_TTL = 7 * 24 * 3600;
+async function getListTitle(id) {
+  if (!id) return '';
+  try { return cleanText(await cacheGet(TITLE_PREFIX + id)); } catch (_) { return ''; }
+}
+async function setListTitle(id, title) {
+  if (!id || !title) return;
+  try { await cacheSet(TITLE_PREFIX + id, String(title), TITLE_TTL); } catch (_) {}
+}
+async function rememberTitles(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  for (const it of list) {
+    if (it && it.vod_id && it.vod_name) await setListTitle(it.vod_id, it.vod_name);
+  }
 }
 
 // ---------- 网络层 ----------
@@ -645,6 +667,7 @@ async function home(params, context) {
         await log('warn', `[home] ${p} 请求失败: ${(e && e.message) || e}`);
       }
     }
+    await rememberTitles(list);
     await log('info', `[home] 返回 list=${list.length} from=${from || '-'}`);
     return { class: CATEGORIES, filters: buildFilters(), list };
   } catch (e) {
@@ -662,6 +685,7 @@ async function category(params, context) {
     await log('info', `[category] 入口 id=${catId} sort=${sort || '-'} page=${page} path=${path}`);
     const res = await fetchPage(path, CATEGORY_TTL);
     const list = parseCards(res.body);
+    await rememberTitles(list);
     const pc = parsePageCount(res.body);
     await log('info', `[category] 返回 path=${path} status=${res.statusCode} list=${list.length} pc=${pc}`);
     return pageResult(list, page, pc > page ? pc : Math.max(page, pc));
@@ -691,6 +715,7 @@ async function search(params, context) {
         last = res;
         const list = parseCards(res.body);
         if (list.length) {
+          await rememberTitles(list);
           const pc = parsePageCount(res.body);
           await log('info', `[search] kw=${kw} page=${page} path=${path} list=${list.length} pc=${pc}`);
           return pageResult(list, page, pc);
@@ -754,7 +779,20 @@ async function detail(params, context) {
     }
 
     let title = metaContent(html, 'og:title') || firstTagText(html, 'h1') || firstTagText(html, 'title');
-    title = stripSiteSuffix(cleanText(title)) || `91Pinse ${id}`;
+    title = stripSiteSuffix(cleanText(title));
+    // 详情页标题同步主页（列表）标题：列表解析时缓存了 id→vod_name，优先用；
+    // 没有缓存（直接打开详情等）才回退页面 og:title/h1，最后兜底 `91Pinse {id}`。
+    let listTitle = '';
+    try { listTitle = await getListTitle(id); } catch (_) {}
+    if (!listTitle && title) {
+      // 页面标题先回填，后续同 id 进列表解析时会被列表标题覆盖
+      await setListTitle(id, title);
+    }
+    if (listTitle && title && listTitle !== title) {
+      await log('info', `[detail] 标题同步主页: page="${title.slice(0, 40)}" -> list="${listTitle.slice(0, 40)}"`);
+    }
+    if (listTitle) title = listTitle;
+    title = title || `91Pinse ${id}`;
     const pic = absUrl(metaContent(html, 'og:image'), HOST);
     const desc = cleanText(metaContent(html, 'og:description') || metaContent(html, 'description'));
 
