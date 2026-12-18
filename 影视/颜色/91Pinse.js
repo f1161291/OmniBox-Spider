@@ -1,5 +1,5 @@
 // @name 91Pinse
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description 91pinse.com 采集源：最新/热门/榜单列表、搜索、详情、播放（POST playback 接口取 m3u8 直链，parse=0）。站点有 Cloudflare，机房 IP 会被 TLS 重置，宿主（家宽）通常可达；可选 FlareSolverr 兜底。列表/详情解析兼容站点两版卡片模板。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91Pinse.js
@@ -32,6 +32,9 @@
 // v1.0.1：详情页标题与列表（主页）标题同步——home/category/search 解析出卡片时把 id→标题写入缓存
 //   （pinse:v1:title:{id}，TTL 7 天），detail 优先用缓存标题，没有才回退页面 og:title / h1 / title。
 //   （站点详情页 og:title 与列表卡片标题不一致时，保证详情页显示与主页一致。）
+// v1.0.2：详情页封面同步主页——列表解析时另存 id→vod_pic（pinse:v1:pic:{id}，TTL 7 天）；
+//   detail 的 og:image 缺失时用该缓存封面兜底（站点详情页没有 og:image 时宿主详情页无封面）。
+//   日志 pic=og|list|n 标明封面来源。
 //
 // stdout 纪律：宿主通过 stdout 读 handler 返回的 JSON，本脚本绝不向 stdout 写日志。
 
@@ -56,7 +59,7 @@ const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const SCRIPT_VERSION = '1.0.1';
+const SCRIPT_VERSION = '1.0.2';
 const PREFIX = '[91pinse]';
 
 function normalizeHost(v) {
@@ -170,6 +173,25 @@ async function rememberTitles(list) {
   if (!Array.isArray(list) || !list.length) return;
   for (const it of list) {
     if (it && it.vod_id && it.vod_name) await setListTitle(it.vod_id, it.vod_name);
+  }
+}
+
+// 列表（主页/分类/搜索）封面缓存：详情页 og:image 缺失时用列表卡片封面兜底
+// （用户报「标题对了，主页有封面，详情页不显示封面」）
+const PIC_PREFIX = CACHE_PREFIX + 'pic:';
+const PIC_TTL = 7 * 24 * 3600;
+async function getListPic(id) {
+  if (!id) return '';
+  try { return await cacheGet(PIC_PREFIX + id); } catch (_) { return ''; }
+}
+async function setListPic(id, pic) {
+  if (!id || !pic) return;
+  try { await cacheSet(PIC_PREFIX + id, String(pic), PIC_TTL); } catch (_) {}
+}
+async function rememberPics(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  for (const it of list) {
+    if (it && it.vod_id && it.vod_pic) await setListPic(it.vod_id, it.vod_pic);
   }
 }
 
@@ -668,6 +690,7 @@ async function home(params, context) {
       }
     }
     await rememberTitles(list);
+    await rememberPics(list);
     await log('info', `[home] 返回 list=${list.length} from=${from || '-'}`);
     return { class: CATEGORIES, filters: buildFilters(), list };
   } catch (e) {
@@ -686,6 +709,7 @@ async function category(params, context) {
     const res = await fetchPage(path, CATEGORY_TTL);
     const list = parseCards(res.body);
     await rememberTitles(list);
+    await rememberPics(list);
     const pc = parsePageCount(res.body);
     await log('info', `[category] 返回 path=${path} status=${res.statusCode} list=${list.length} pc=${pc}`);
     return pageResult(list, page, pc > page ? pc : Math.max(page, pc));
@@ -716,6 +740,7 @@ async function search(params, context) {
         const list = parseCards(res.body);
         if (list.length) {
           await rememberTitles(list);
+          await rememberPics(list);
           const pc = parsePageCount(res.body);
           await log('info', `[search] kw=${kw} page=${page} path=${path} list=${list.length} pc=${pc}`);
           return pageResult(list, page, pc);
@@ -793,7 +818,14 @@ async function detail(params, context) {
     }
     if (listTitle) title = listTitle;
     title = title || `91Pinse ${id}`;
-    const pic = absUrl(metaContent(html, 'og:image'), HOST);
+    let pic = absUrl(metaContent(html, 'og:image'), HOST);
+    let picFrom = pic ? 'og' : '';
+    if (!pic) {
+      // 详情页 og:image 缺失（站点部分页面没有）→ 用列表（主页/分类/搜索）卡片封面兜底
+      try { pic = await getListPic(id); } catch (_) {}
+      if (pic) picFrom = 'list';
+    }
+    if (pic) { try { await setListPic(id, pic); } catch (_) {} }
     const desc = cleanText(metaContent(html, 'og:description') || metaContent(html, 'description'));
 
     // 详情页只返回 playId=id（播放时再 POST playback），避免把有时效的 m3u8 缓存住
@@ -811,7 +843,7 @@ async function detail(params, context) {
       vod_play_sources: sources,
     }, legacy);
 
-    await log('info', `[detail] 返回 id=${id} title=${title.slice(0, 40)} sources=${sources.length} status=${status} pic=${pic ? 'y' : 'n'}`);
+    await log('info', `[detail] 返回 id=${id} title=${title.slice(0, 40)} sources=${sources.length} status=${status} pic=${picFrom || 'n'}`);
     return { list: [item] };
   } catch (e) {
     await log('error', `[detail] 失败: ${(e && e.message) || e}`);
