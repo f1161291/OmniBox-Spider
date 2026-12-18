@@ -1,7 +1,7 @@
 // @name 91PornFun
 // @author 宝宝巴士
-// @description 91porn.fun（91porna）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；首页/分类/搜索/详情/播放五方法
-// @version 1.0.1
+// @description 91porn.fun 站群（主域 + 5 个备用域名自动容灾）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；首页/分类/搜索/详情/播放五方法
+// @version 1.1.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornFun.js
 // @dependencies axios,cheerio
 
@@ -10,6 +10,9 @@
  *
  * 【站点事实（实测）】
  *   Laravel SSR 站，Cloudflare 前置，可直连（无需 CF 盾绕过）。
+ *   多域名容灾：主域名 91porn.fun，备用 91porna.com / 91pornvideo.com /
+ *   91pornforum.com / dnjtwtgi48217.cloudfront.net / d3ekwyly6r9iur.cloudfront.net，
+ *   实测 6 个域名同源（页面结构 + playback 接口一致），任一失败自动切下一个。
  *
  *   路由：
  *     首页    /
@@ -42,7 +45,9 @@
  *   play() 每次实时调 playback 接口取最新 m3u8，避免签名过期。
  *
  * 【环境变量】
- *   PORNFUN_HOST / PORNFUN_UA / PORNFUN_TIMEOUT / PORNFUN_PAGE_SIZE
+ *   PORNFUN_HOSTS     域名列表（逗号分隔，按优先级），默认主域 + 5 个备用域
+ *   PORNFUN_HOST      兼容旧单域名变量：设置后置于域名列表首位
+ *   PORNFUN_UA / PORNFUN_TIMEOUT / PORNFUN_PAGE_SIZE
  */
 
 const axios = require('axios');
@@ -55,7 +60,46 @@ try { runner = require('spider_runner'); }
 catch (_) { runner = { run() {} }; }
 
 const PREFIX = '[91pf]';
-const HOST = String(process.env.PORNFUN_HOST || 'https://91porn.fun').replace(/\/+$/, '');
+// 多域名容灾：主域名在前，备用依次接管
+const DEFAULT_HOSTS = [
+  'https://91porn.fun',
+  'https://91porna.com',
+  'https://91pornvideo.com',
+  'https://91pornforum.com',
+  'https://dnjtwtgi48217.cloudfront.net',
+  'https://d3ekwyly6r9iur.cloudfront.net',
+];
+function normalizeHosts(raw) {
+  return String(raw || '').split(',')
+    .map((x) => x.trim().replace(/\/+$/, ''))
+    .filter((x) => /^https?:\/\//i.test(x));
+}
+const HOSTS = (() => {
+  const custom = normalizeHosts(process.env.PORNFUN_HOSTS);
+  if (custom.length) return custom;
+  const legacy = normalizeHosts(process.env.PORNFUN_HOST);
+  if (legacy.length) return [...legacy, ...DEFAULT_HOSTS.filter((h) => !legacy.includes(h))];
+  return DEFAULT_HOSTS.slice();
+})();
+let preferredHost = HOSTS[0];
+
+/** 依次尝试各域名；成功即记住该域名，后续请求直接从它开始 */
+async function tryHosts(worker, label) {
+  const order = [preferredHost, ...HOSTS.filter((h) => h !== preferredHost)];
+  let lastErr = null;
+  for (const host of order) {
+    try {
+      const result = await worker(host);
+      if (host !== preferredHost) log('info', `${label} 切换域名 -> ${host}`);
+      preferredHost = host;
+      return { ...result, host };
+    } catch (e) {
+      lastErr = e;
+      log('error', `${label} ${host} 失败: ${e.message}`);
+    }
+  }
+  throw lastErr || new Error(`${label} 所有域名均不可用`);
+}
 const UA = String(process.env.PORNFUN_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TIMEOUT = Math.max(5000, Number(process.env.PORNFUN_TIMEOUT || 15000) || 15000);
@@ -102,54 +146,66 @@ function absUrl(href, base) {
   if (!s) return '';
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith('//')) return `https:${s}`;
-  try { return new URL(s, base || HOST).href; } catch (_) { return ''; }
+  try { return new URL(s, base || HOSTS[0]).href; } catch (_) { return ''; }
 }
 
 async function requestHtml(path, params = {}, extra = {}) {
   const qs = Object.entries(params)
     .filter(([, v]) => v !== '' && v != null)
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
-  const url = `${HOST}${path}${qs ? (path.includes('?') ? '&' : '?') + qs : ''}`;
-  const res = await axios.get(url, {
-    timeout: TIMEOUT, validateStatus: () => true,
-    responseType: 'text', transformResponse: [(d) => d],
-    headers: {
-      'User-Agent': UA,
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      'Referer': `${HOST}/`,
-      ...extra,
-    },
-  });
-  if (res.status < 200 || res.status >= 400) throw new Error(`HTTP ${res.status}`);
-  return { url, body: typeof res.data === 'string' ? res.data : String(res.data || '') };
+  const suffix = qs ? (path.includes('?') ? '&' : '?') + qs : '';
+  return tryHosts(async (host) => {
+    const url = `${host}${path}${suffix}`;
+    const res = await axios.get(url, {
+      timeout: TIMEOUT, validateStatus: () => true,
+      responseType: 'text', transformResponse: [(d) => d],
+      headers: {
+        'User-Agent': UA,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Referer': `${host}/`,
+        ...extra,
+      },
+    });
+    if (res.status < 200 || res.status >= 400) throw new Error(`HTTP ${res.status}`);
+    return { url, body: typeof res.data === 'string' ? res.data : String(res.data || '') };
+  }, `GET ${path}`);
 }
 
-/** POST 播放接口，返回 {streams, cdn, ...} 或 null */
+/** POST 播放接口，返回 {streams, cdn, _host, ...}；全部域名失败返回 null */
 async function requestPlayback(id, referer) {
-  const url = `${HOST}/api/videos/${encodeURIComponent(id)}/playback`;
-  const res = await axios.post(url, {}, {
-    timeout: TIMEOUT, validateStatus: () => true,
-    headers: {
-      'User-Agent': UA,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json, text/plain, */*',
-      'X-Requested-With': 'XMLHttpRequest',
-      'Referer': referer || `${HOST}/comic/index/detail?video_key=${id}`,
-      'Origin': HOST,
-    },
-  });
-  if (res.status < 200 || res.status >= 400) return null;
-  const json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-  if (!json || json.status !== 1 || !json.data || json.data.manifest_method !== 'GET') return null;
-  return json.data;
+  try {
+    return await tryHosts(async (host) => {
+      const url = `${host}/api/videos/${encodeURIComponent(id)}/playback`;
+      const res = await axios.post(url, {}, {
+        timeout: TIMEOUT, validateStatus: () => true,
+        headers: {
+          'User-Agent': UA,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/plain, */*',
+          'X-Requested-With': 'XMLHttpRequest',
+          'Referer': referer || `${host}/comic/index/detail?video_key=${id}`,
+          'Origin': host,
+        },
+      });
+      if (res.status < 200 || res.status >= 400) throw new Error(`HTTP ${res.status}`);
+      const json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+      if (!json || json.status !== 1 || !json.data || json.data.manifest_method !== 'GET') {
+        throw new Error(`status=${json && json.status}`);
+      }
+      json.data._host = host; // 供 play() 拼 Referer / Origin
+      return json.data;
+    }, `POST playback ${id}`);
+  } catch (e) {
+    return null;
+  }
 }
 
 function pickImage($card) {
   const $img = $card.find('img').first();
   const cands = [$img.attr('data-src'), $img.attr('data-original'), $img.attr('src')];
   for (const c of cands) {
-    if (c && !/poster_loading|loading\.svg|data:/i.test(c)) return absUrl(c, HOST);
+    if (c && !/poster_loading|loading\.svg|data:/i.test(c)) return absUrl(c, HOSTS[0]);
   }
   return '';
 }
@@ -274,14 +330,15 @@ async function detail(params, context) {
   if (!raw) return { list: [] };
   const id = (raw.match(/video_key=(\d+)/) || raw.match(/(\d{4,})/) || [])[1] || raw.replace(/\D/g, '');
   if (!id) return { list: [] };
-  const detailUrl = `${HOST}/comic/index/detail?video_key=${id}`;
   try {
     const res = await requestHtml('/comic/index/detail', { video_key: id });
+    const detailHost = res.host || HOSTS[0];
+    const detailUrl = `${detailHost}/comic/index/detail?video_key=${id}`;
     const $ = cheerio.load(res.body);
     const meta = (k) => $(`meta[property="${k}"]`).attr('content') || $(`meta[name="${k}"]`).attr('content') || '';
     let title = decodeHtml(meta('og:title') || $('h1').first().text() || '').trim();
     if (!title) title = decodeHtml((res.body.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s*[-|]\s*91.*$/i, '').trim() || `视频 ${id}`;
-    const pic = absUrl(meta('og:image') || $('.video-desc img').attr('src') || '', HOST);
+    const pic = absUrl(meta('og:image') || $('.video-desc img').attr('src') || '', detailHost);
     const content = decodeHtml(meta('og:description') || $('.video-desc').first().text() || '').trim();
     const tags = [];
     $('a[href*="/comic/index/search?keyword="]').each((i, el) => {
@@ -342,9 +399,10 @@ async function play(params, context) {
       return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
     }
     const cdn = (pb && pb.cdn) || {};
+    const playHost = (pb && pb._host) || HOSTS[0];
     const header = {
-      'Referer': `${HOST}/`,
-      'Origin': HOST,
+      'Referer': `${playHost}/`,
+      'Origin': playHost,
       'User-Agent': UA,
     };
     if (cdn.authKey && cdn.authValue) header[cdn.authKey] = cdn.authValue;
