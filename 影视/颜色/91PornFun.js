@@ -1,7 +1,7 @@
 // @name 91PornFun
 // @author 宝宝巴士
 // @description 91porn.fun 站群（主域 + 5 个备用域名自动容灾）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；首页/分类/搜索/详情/播放五方法
-// @version 1.1.0
+// @version 1.1.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornFun.js
 // @dependencies axios,cheerio
 
@@ -41,7 +41,11 @@
  *     m3u8 为 AES-128 HLS，实测不带鉴权头也 200；但浏览器端仍会带
  *     x-cdn-auth / x-cdn-app，本脚本 play() 一并返回，稳妥兼容。
  *
- *   注意 auth_key 带时效签名，detail() 只把 {id}|{line} 作为 playId，
+ *   封面坑：详情 og:image 走 expose.eisees.com，实测 HTTP 200 但 0 字节（空响应，前端显示不出）；
+ *   列表封面走 pic.hfdqcn.cn 且带 auth_key 时效签名。统一规范化为 pic.hfdqcn.cn 并去掉签名
+ *   （实测无签名 URL 永久 200 且为正常图片），避免空响应和签名过期。
+ *
+ *   播放签名有时效，detail() 只把 {id}|{line} 作为 playId，
  *   play() 每次实时调 playback 接口取最新 m3u8，避免签名过期。
  *
  * 【环境变量】
@@ -149,6 +153,24 @@ function absUrl(href, base) {
   try { return new URL(s, base || HOSTS[0]).href; } catch (_) { return ''; }
 }
 
+/** 封面统一走 pic.hfdqcn.cn 且去掉时效签名（expose.eisees.com 返回空响应） */
+const COVER_HOST_RE = /^(?:expose\.eisees\.com|pic\.hfdqcn\.cn|new\.hfdqcn\.cn|image\.hfdqcn\.cn|new2\.hfdqcn\.cn)$/i;
+function normalizeCover(url, base) {
+  const u = absUrl(url, base);
+  if (!u) return '';
+  try {
+    const parsed = new URL(u);
+    if (COVER_HOST_RE.test(parsed.hostname)) {
+      parsed.protocol = 'https:';
+      parsed.hostname = 'pic.hfdqcn.cn';
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.href;
+    }
+  } catch (_) {}
+  return u;
+}
+
 async function requestHtml(path, params = {}, extra = {}) {
   const qs = Object.entries(params)
     .filter(([, v]) => v !== '' && v != null)
@@ -205,7 +227,7 @@ function pickImage($card) {
   const $img = $card.find('img').first();
   const cands = [$img.attr('data-src'), $img.attr('data-original'), $img.attr('src')];
   for (const c of cands) {
-    if (c && !/poster_loading|loading\.svg|data:/i.test(c)) return absUrl(c, HOSTS[0]);
+    if (c && !/poster_loading|loading\.svg|data:/i.test(c)) return normalizeCover(c, HOSTS[0]);
   }
   return '';
 }
@@ -338,7 +360,7 @@ async function detail(params, context) {
     const meta = (k) => $(`meta[property="${k}"]`).attr('content') || $(`meta[name="${k}"]`).attr('content') || '';
     let title = decodeHtml(meta('og:title') || $('h1').first().text() || '').trim();
     if (!title) title = decodeHtml((res.body.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s*[-|]\s*91.*$/i, '').trim() || `视频 ${id}`;
-    const pic = absUrl(meta('og:image') || $('.video-desc img').attr('src') || '', detailHost);
+    const pic = normalizeCover(meta('og:image') || $('.video-desc img').attr('src') || '', detailHost);
     const content = decodeHtml(meta('og:description') || $('.video-desc').first().text() || '').trim();
     const tags = [];
     $('a[href*="/comic/index/search?keyword="]').each((i, el) => {
