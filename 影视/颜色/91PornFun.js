@@ -1,7 +1,7 @@
 // @name 91PornFun
 // @author 宝宝巴士
 // @description 91porn.fun 站群（主域 + 5 个备用域名自动容灾）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；封面 AES-128-CBC 解密为 data URI；五方法
-// @version 1.2.0
+// @version 1.2.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornFun.js
 // @dependencies axios,cheerio
 
@@ -55,13 +55,19 @@
  *   PORNFUN_HOST      兼容旧单域名变量：设置后置于域名列表首位
  *   PORNFUN_UA / PORNFUN_TIMEOUT / PORNFUN_PAGE_SIZE
  *   PORNFUN_COVER_DISABLE / PORNFUN_COVER_TIMEOUT / PORNFUN_COVER_CONCURRENCY（封面解密）
+ *   PORNFUN_COVER_TOTAL_TIMEOUT / PORNFUN_COVER_MAX（主页保护：整体超时 + 解密条数上限）
  */
 
 const axios = require('axios');
-const crypto = require('crypto');
-const http = require('http');
-const https = require('https');
-const zlib = require('zlib');
+let crypto, http, https, zlib;
+try {
+  crypto = require('crypto');
+  http = require('http');
+  https = require('https');
+  zlib = require('zlib');
+} catch (_) {
+  // 宿主沙箱若禁用核心模块，自动关闭封面解密，绝不影响主页
+}
 const cheerio = require('cheerio');
 let OmniBox;
 try { OmniBox = require('omnibox_sdk'); }
@@ -118,9 +124,11 @@ const PAGE_SIZE = Math.max(1, Number(process.env.PORNFUN_PAGE_SIZE || 24) || 24)
 // 封面 AES-128-CBC（与站点 lazyload.js 一致）
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
-const COVER_TIMEOUT = Math.max(3000, Number(process.env.PORNFUN_COVER_TIMEOUT || 8000) || 8000);
-const COVER_CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.PORNFUN_COVER_CONCURRENCY || 6) || 6));
-const COVER_DISABLE = process.env.PORNFUN_COVER_DISABLE === '1';
+const COVER_TIMEOUT = Math.max(1500, Number(process.env.PORNFUN_COVER_TIMEOUT || 4000) || 4000);
+const COVER_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.PORNFUN_COVER_CONCURRENCY || 4) || 4));
+const COVER_TOTAL_TIMEOUT = Math.max(1000, Number(process.env.PORNFUN_COVER_TOTAL_TIMEOUT || 4000) || 4000);
+const COVER_MAX = Math.max(0, Number(process.env.PORNFUN_COVER_MAX || 24) || 0);
+const COVER_DISABLE = process.env.PORNFUN_COVER_DISABLE === '1' || !crypto || !http || !https || !zlib;
 
 // 站点真实分类 slug（从首页 /comic/index/video?category= 提取）
 const CATEGORIES = [
@@ -284,18 +292,25 @@ async function resolveCover(url) {
 /** 限并发批量解密，失败不阻塞列表主链路 */
 async function resolveCovers(list) {
   if (COVER_DISABLE || !Array.isArray(list) || !list.length) return list;
+  const target = COVER_MAX > 0 ? list.slice(0, COVER_MAX) : list;
   let cursor = 0;
+  let timedOut = false;
   const worker = async () => {
-    while (cursor < list.length) {
+    while (cursor < target.length && !timedOut) {
       const idx = cursor++;
-      const item = list[idx];
+      const item = target[idx];
       if (item && item.vod_pic) {
         try { item.vod_pic = await resolveCover(item.vod_pic); } catch (_) {}
       }
     }
   };
-  const n = Math.min(COVER_CONCURRENCY, list.length);
-  await Promise.all(Array.from({ length: n }, () => worker()));
+  const n = Math.min(COVER_CONCURRENCY, target.length);
+  const work = Promise.all(Array.from({ length: n }, () => worker()));
+  // 整体超时：超时后未解密的封面保留原 URL，绝不阻塞主页返回
+  await Promise.race([
+    work,
+    new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(); }, COVER_TOTAL_TIMEOUT)),
+  ]);
   return list;
 }
 
