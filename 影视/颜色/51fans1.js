@@ -1,12 +1,14 @@
 // @name 51fans1
 // @author 宝宝巴士
 // @description 51fans1 站群（51fans1.cc fg4 模板 / 51fans1.com haijiao3 xqbj 模板）视频采集：自动识别模板，首页 / 分类 / 搜索 / 详情 / 播放
-// @version 1.2.0
+// @version 1.2.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/51fans1.js
 // @dependencies axios,cheerio
 
 /**
- * 51fans1 v1.2.0（2026-12-18）
+ * 51fans1 v1.2.1（2026-12-18）
+ * v1.2.1：修正导出顺序——先 module.exports = EXPORTS 再 runner.run(module.exports)（对齐 85PO/好色TV），
+ *   并把 CLI 自测分支改为 else if（有 runner 时不再额外输出）；宿主报 unmarshal string 的第三个成因。
  *
  * 两套模板自动识别（detectTemplate）：
  *  A. fg4（51fans1.cc，沙箱可达）
@@ -140,7 +142,7 @@ try {
   runner = { run() {} };
 }
 
-const SCRIPT_VERSION = '1.2.0';
+const SCRIPT_VERSION = '1.2.1';
 const PREFIX = '[51fans1]';
 const DEFAULT_HOSTS = ['https://51fans1.cc', 'https://51fans1.com'];
 const UA = String(process.env.FANS1_UA || '').trim() || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -865,11 +867,14 @@ async function play(params) {
 
 const EXPORTS = { home, category, detail, search, play };
 
-if (typeof runner !== 'undefined' && runner && typeof runner.run === 'function') {
-  runner.run(EXPORTS);
-}
+// 顺序与宿主已验证脚本（85PO/好色TV）保持一致：先赋值 module.exports 再 runner.run(module.exports)。
+// 若先 runner.run(EXPORTS) 再赋值 module.exports，宿主 runner 读 module.exports 时会拿到空对象，
+// 方法未注册 → 宿主收到字符串 → 报 json: cannot unmarshal string into Go value of type models.SpiderHomeResponse。
+module.exports = EXPORTS;
 
-if (typeof require !== 'undefined' && require.main === module) {
+if (typeof runner !== 'undefined' && runner && typeof runner.run === 'function') {
+  try { runner.run(module.exports); } catch (e) {}
+} else if (typeof require !== 'undefined' && require.main === module) {
   (async () => {
     try {
       const cmd = process.argv[2] || 'home';
@@ -877,7 +882,7 @@ if (typeof require !== 'undefined' && require.main === module) {
       const fn = EXPORTS[cmd];
       if (!fn) { process.stderr.write(`unknown cmd ${cmd}\n`); process.exit(2); }
       const out = await fn(arg);
-      process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+      process.stderr.write(JSON.stringify(out) + '\n');
     } catch (e) {
       process.stderr.write(String(e && e.stack || e) + '\n');
       process.exit(1);
