@@ -1,7 +1,7 @@
 // @name 西瓜短剧
-// @version 1.0.3
+// @version 1.0.4
 // @author omnibox-spider
-// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）；v1.0.1 封面 AES-128-CBC 解密后内联 data URI（pic.hfdqcn.cn 是密文图）；v1.0.2 播放改走脚本内本地 HLS 代理（宿主播放器带端口 Origin 会被站点 EdgeOne WAF 567 拦截，代理出站不带 Origin/Referer）；v1.0.3 XIGUAAI_PROXY_PORT=0 用系统随机空闲端口（XIGUAAI_PROXY_HOST=127.0.0.1 可仅本机回环）。
+// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）；v1.0.1 封面 AES-128-CBC 解密后内联 data URI（pic.hfdqcn.cn 是密文图）；v1.0.2 播放改走脚本内本地 HLS 代理（宿主播放器带端口 Origin 会被站点 EdgeOne WAF 567 拦截，代理出站不带 Origin/Referer）；v1.0.3 XIGUAAI_PROXY_PORT=0 用系统随机空闲端口（XIGUAAI_PROXY_HOST=127.0.0.1 可仅本机回环）；v1.0.4 XIGUAAI_PROXY 默认自动：宿主页 host 不带端口（80/443）时直链、带端口才起代理。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/西瓜短剧.js
 //
 // 环境变量（全部可选）：
@@ -17,7 +17,7 @@
 //   XIGUAAI_INLINE_CONC      封面抓取并发，默认 4
 //   XIGUAAI_INLINE_TIMEOUT   单图超时毫秒，默认 8000
 //   XIGUAAI_INLINE_DEADLINE  内联总 deadline 毫秒，默认 12000
-//   XIGUAAI_PROXY            0 关闭本地 HLS 代理（默认开）
+//   XIGUAAI_PROXY            0 关闭本地 HLS 代理；1 强制开启；留空=自动（宿主 host 头带端口才起代理，80/443 无端口走直链）
 //   XIGUAAI_PROXY_PORT       本地代理端口，默认 10009；0 = 系统分配随机空闲端口（占用时也会自动换随机端口）
 //   XIGUAAI_PROXY_HOST       本地代理监听地址，默认 0.0.0.0
 //   XIGUAAI_PROXY_BASE       覆盖返回给播放器的代理根（默认取宿主 host 头的主机名 + 代理端口）
@@ -154,7 +154,7 @@ function normalizeHost(v) {
   return s.replace(/\/+$/, '');
 }
 
-const SCRIPT_VERSION = '1.0.3';
+const SCRIPT_VERSION = '1.0.4';
 const PREFIX = '[西瓜短剧]';
 const HOST = normalizeHost(envStr('XIGUAAI_HOST', ['XG_HOST', 'SITE_API'])) || 'https://xiguaai.net';
 const UA = envStr('XIGUAAI_UA', 'SITE_UA') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1067,7 +1067,7 @@ async function fetchPlayback(id, ep) {
 // 站点 CDN（EdgeOne 安全策略）对「带端口的 Origin/Referer」一律回 HTTP 567 拦截 → 播放器一直转。
 // 脚本进程内起一个本机 http 服务：播放器只请求 http://<host>:<proxyPort>/xg/...，
 // 再由脚本用不带 Origin/Referer 的干净请求去源站取 m3u8/key/ts。XIGUAAI_PROXY=0 可关。
-const PROXY_ON = envStr('XIGUAAI_PROXY', 'XG_PROXY') !== '0';
+const PROXY_SETTING = envStr('XIGUAAI_PROXY', 'XG_PROXY'); // '' 自动 | '0' 关 | '1' 开
 const PROXY_PORT = (() => {
   const raw = envStr('XIGUAAI_PROXY_PORT');
   if (raw === '') return 10009;
@@ -1106,6 +1106,22 @@ function proxyBaseFor(context) {
   }
   if (!hostname) hostname = detectLanIp();
   return `http://${hostname}:${_proxyPort}`;
+}
+
+// 是否需要本地代理：宿主页带端口（Origin/Referer 会带 :port → 被 EdgeOne 567）才需要；
+// 宿主页在 80/443（无端口 Origin）时可直接用源站直链。拿不到 host 信息时保守走代理。
+function wantProxy(context) {
+  if (PROXY_SETTING === '0') return false;
+  if (PROXY_SETTING === '1') return true;
+  const raw = str((context && context.headers && (context.headers.host || context.headers.Host)) || (context && context.baseURL) || '');
+  if (!raw) return true;
+  try {
+    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
+    const port = u.port || '';
+    return !!port && port !== '80' && port !== '443';
+  } catch (_) {
+    return true;
+  }
 }
 
 // 干净出站请求（不带 Origin/Referer，Buffer 原样返回，支持 Range/HEAD）
@@ -1599,7 +1615,7 @@ async function play(params, context) {
     if (pb.ok) {
       // 优先走脚本内本地代理：宿主播放器（web 页面）会带 `Origin: http://<host>:<port>`，
       // 带端口 Origin/Referer 会被站点 EdgeOne WAF 567 拦截导致一直转；本地代理出站时不带 Origin/Referer。
-      if (PROXY_ON) {
+      if (wantProxy(context)) {
         try {
           const port = await startProxyServer();
           if (port) {
