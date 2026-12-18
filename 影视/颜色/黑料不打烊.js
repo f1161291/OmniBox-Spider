@@ -1,5 +1,5 @@
 // @name 黑料不打烊
-// @version 1.0.3
+// @version 1.0.4
 // @author omnibox-spider
 // @description 黑料不打烊（主站 hl365.com，镜像 hlbdy.com，Typecho+Mirages 博客流）采集源：多域名容灾 + 200软拦截页内容特征校验；取网页三通道(宿主SDK→原生fetch→云端reader)；首页/最新分页/搜索/详情/播放五方法；详情内联 DPlayer 配置解析 m3u8（\/ 反转义），parse=0 直出。
 // @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/黑料不打烊.js
@@ -29,6 +29,10 @@
  * 5) 部分帖子是图文贴（如 id=999/518），无 DPlayer 播放器 → play 返回空 urls。
  * 6) 分页 /page/{N}/（末页 /page/936/）；搜索 /?s={urlencode(kw)}，搜索分页 /page/{N}/?s={kw}（10 条/页）。
  * 7) 日志走 OmniBox.log + stderr 双写，绝不写 stdout；缺 SDK 时安全降级。
+ * 8) v1.0.4：hl365.com 的封面（pic.biacea.cn）是 AES-128-CBC 密文图（同 haijiao3/51fans1 的
+ *    key=f5d965df75336270 iv=97b60394abc2fbe1，站点 JS decryptImage() 在页面里解密），宿主直接加载
+ *    URL 只能拿到密文 → 不显示封面。脚本取字节 → 解密 → data URI 内联（明文图如 hlbdy.com 不内联）；
+ *    单图上限/总预算/并发/超时见 HLBDY_INLINE_*，全部失败回退原 URL 不阻塞列表。
  *
  * 【环境变量】
  *  HLBDY_HOST      域名池，逗号分隔，默认 https://hl365.com,https://hlbdy.com
@@ -47,8 +51,13 @@ try {
 } catch (_) {
   runner = { run() {} };
 }
+let http, https, zlib, crypto;
+try { http = require("http"); } catch (_) { http = null; }
+try { https = require("https"); } catch (_) { https = null; }
+try { zlib = require("zlib"); } catch (_) { zlib = null; }
+try { crypto = require("crypto"); } catch (_) { crypto = null; }
 
-const SCRIPT_VERSION = "1.0.3";
+const SCRIPT_VERSION = "1.0.4";
 const PREFIX = "[hlbdy]";
 function log(level, message) {
   const line = `${PREFIX} ${message}`;
@@ -76,6 +85,14 @@ function parseHosts() {
 }
 const HOSTS = parseHosts();
 const TIMEOUT = Math.max(3000, Number(process.env.HLBDY_TIMEOUT || 12000) || 12000);
+/* 封面解密内联（hl365.com pic.biacea.cn 是 AES-128-CBC 密文图，同 haijiao3 主题） */
+const IMG_AES_KEY = String(process.env.HLBDY_IMG_KEY || "f5d965df75336270");
+const IMG_AES_IV = String(process.env.HLBDY_IMG_IV || "97b60394abc2fbe1");
+const INLINE_IMG_MAX = Math.max(32 * 1024, Number(process.env.HLBDY_INLINE_IMG_MAX || 3 * 1024 * 1024) || 3 * 1024 * 1024);
+const INLINE_BUDGET = Math.max(0, Number(process.env.HLBDY_INLINE_BUDGET || 14 * 1024 * 1024) || 14 * 1024 * 1024);
+const INLINE_CONC = Math.max(1, Math.min(8, Number(process.env.HLBDY_INLINE_CONC || 6) || 6));
+const INLINE_TIMEOUT = Math.max(2000, Number(process.env.HLBDY_INLINE_TIMEOUT || 8000) || 8000);
+const INLINE_DEADLINE = Math.max(1000, Number(process.env.HLBDY_INLINE_DEADLINE || 12000) || 12000);
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const HEADERS = {
   "User-Agent": UA,
@@ -260,6 +277,174 @@ function metaContent(html, attr, name) {
   return m2 ? decodeEntities(m2[1]) : "";
 }
 
+/* ---------------------------- 封面解密内联 ----------------------------
+ * hl365.com 的封面（pic.biacea.cn）是 AES-128-CBC 密文图（key/iv 同 haijiao3 主题），
+ * 站点 JS 自己 decryptImage() 后转 data URI；宿主把 URL 当普通图片加载只会拿到密文 → 不显示封面。
+ * 这里脚本取字节 → 嗅探/解密 → data URI 内联；已经是明文图的（如 hlbdy.com 的 /files/image/…）
+ * 保持原 URL 不内联。单图上限 INLINE_IMG_MAX、单次响应总预算 INLINE_BUDGET、并发 INLINE_CONC、
+ * 超时 INLINE_TIMEOUT、总 deadline INLINE_DEADLINE；失败一律回退原 URL，不阻塞列表。
+ */
+function sniffImage(buf) {
+  if (!buf || buf.length < 12) return "";
+  if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf.slice(0, 3).toString("ascii") === "GIF") return "image/gif";
+  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  return "";
+}
+
+function fetchImageBinary(urlStr, referer, redirectCount) {
+  redirectCount = redirectCount || 0;
+  return new Promise((resolve) => {
+    if (!http || !https) return resolve(null);
+    if (redirectCount > 4) return resolve(null);
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return resolve(null); }
+    const client = u.protocol === "https:" ? https : http;
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; resolve(v); } };
+    let req;
+    try {
+      req = client.request({
+        protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search, method: "GET",
+        headers: {
+          "User-Agent": UA,
+          "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+          "Accept-Encoding": "gzip, deflate",
+          "Referer": referer || (HOSTS[0] + "/"),
+        },
+        timeout: INLINE_TIMEOUT,
+      }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          try { fetchImageBinary(new URL(res.headers.location, u.href).href, referer, redirectCount + 1).then(fin); } catch (e) { fin(null); }
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let raw = Buffer.concat(chunks);
+          const enc = String(res.headers["content-encoding"] || "").toLowerCase();
+          try {
+            if (enc === "gzip" && zlib) raw = zlib.gunzipSync(raw);
+            else if (enc === "deflate" && zlib) raw = zlib.inflateSync(raw);
+            else if (enc === "br" && zlib && zlib.brotliDecompressSync) raw = zlib.brotliDecompressSync(raw);
+          } catch (e) {}
+          fin({ status: res.statusCode || 0, body: raw, contentType: String(res.headers["content-type"] || "") });
+        });
+      });
+      req.on("error", () => fin(null));
+      req.on("timeout", () => { try { req.destroy(); } catch (e) {} fin(null); });
+      req.end();
+    } catch (e) { fin(null); }
+  });
+}
+
+/* 密文（原始 / base64 文本）→ 明文图片 Buffer */
+function decodeCover(buf) {
+  if (!buf || !buf.length) return null;
+  const cands = [buf];
+  try {
+    const head = buf.slice(0, 96).toString("ascii");
+    if (/^[A-Za-z0-9+/=\s]+$/.test(head)) {
+      const b = Buffer.from(buf.toString("ascii").replace(/\s+/g, ""), "base64");
+      if (b && b.length) cands.push(b);
+    }
+  } catch (e) {}
+  for (const raw of cands) {
+    const m0 = sniffImage(raw);
+    if (m0) return { buf: raw, mime: m0 };
+    if (!crypto) continue;
+    try {
+      const key = Buffer.from(IMG_AES_KEY, "utf8");
+      const iv = Buffer.from(IMG_AES_IV, "utf8");
+      if (key.length !== 16 && key.length !== 24 && key.length !== 32) continue;
+      const d = crypto.createDecipheriv("aes-" + (key.length * 8) + "-cbc", key, iv);
+      d.setAutoPadding(false);
+      let out = Buffer.concat([d.update(raw), d.final()]);
+      const pad = out[out.length - 1];
+      if (pad >= 1 && pad <= 16 && pad <= out.length) {
+        let ok = true;
+        for (let i = out.length - pad; i < out.length; i++) { if (out[i] !== pad) { ok = false; break; } }
+        if (ok) out = out.slice(0, out.length - pad);
+      }
+      const m1 = sniffImage(out);
+      if (m1) return { buf: out, mime: m1 };
+    } catch (e) {}
+  }
+  return null;
+}
+
+const coverCache = new Map();
+
+async function resolveCover(url, host) {
+  const raw = String(url || "").trim();
+  if (!/^https?:/i.test(raw)) return raw;
+  if (coverCache.has(raw)) return coverCache.get(raw);
+  let out = raw;
+  let cacheable = false;
+  try {
+    const ref = (String(host || "").replace(/\/+$/, "") || HOSTS[0]) + "/";
+    const r = await fetchImageBinary(raw, ref, 0);
+    if (r && r.status === 200 && r.body && r.body.length) {
+      if (sniffImage(r.body)) {
+        // 明文图：宿主自己能加载，保持 URL（省包体）
+        out = raw;
+        cacheable = true;
+      } else {
+        const dec = decodeCover(r.body);
+        if (dec && dec.buf.length > 200 && dec.buf.length <= INLINE_IMG_MAX) {
+          out = "data:" + dec.mime + ";base64," + dec.buf.toString("base64");
+          cacheable = true;
+        }
+      }
+    }
+  } catch (e) {}
+  if (cacheable) {
+    coverCache.set(raw, out);
+    if (coverCache.size > 80) { try { coverCache.delete(coverCache.keys().next().value); } catch (e) {} }
+  }
+  return out;
+}
+
+async function resolveCovers(list, host) {
+  if (!Array.isArray(list) || !list.length) return list;
+  if (!http || !https) return list;
+  let budget = INLINE_BUDGET;
+  let cursor = 0;
+  let inlined = 0;
+  let failed = 0;
+  const deadline = Date.now() + INLINE_DEADLINE;
+  const stop = () => budget <= 0 || Date.now() > deadline || (inlined === 0 && failed >= 4);
+  const worker = async () => {
+    while (cursor < list.length && !stop()) {
+      const i = cursor++;
+      const it = list[i];
+      if (!it || !it.vod_pic) continue;
+      const out = await resolveCover(it.vod_pic, host);
+      if (/^data:/i.test(out)) {
+        const cost = Math.ceil(out.length * 0.75);
+        if (cost <= budget) {
+          budget -= cost;
+          it.vod_pic = out;
+          inlined++;
+        } else {
+          failed++;
+        }
+      } else if (out !== it.vod_pic) {
+        it.vod_pic = out;
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(INLINE_CONC, list.length) }, () => worker()));
+  } catch (e) {}
+  log("info", `covers inline=${inlined}/${list.length} failed=${failed} used=${Math.round((INLINE_BUDGET - budget) / 1024)}KB`);
+  return list;
+}
+
 /** 解析列表页（首页 / page/N / search）的 <article> 卡片 */
 function parseList(html, host) {
   const out = [];
@@ -369,6 +554,7 @@ async function home(params, context) {
     const r = await fetchSite("/", "home");
     if (!r) return { class: [], list: [] };
     const list = parseList(r.body, r.host);
+    await resolveCovers(list, r.host);
     log("info", `home 完成 卡片=${list.length} 末页=${parsePageCount(r.body)}`);
     return { class: [{ type_id: "latest", type_name: "最新" }], list };
   } catch (e) {
@@ -386,6 +572,7 @@ async function category(params, context) {
     if (!r) return { page, pagecount: 0, total: 0, list: [] };
     const list = parseList(r.body, r.host);
     const pagecount = parsePageCount(r.body);
+    await resolveCovers(list, r.host);
     const PER = 22;
     log("info", `category 完成 page=${page} 卡片=${list.length} pagecount=${pagecount}`);
     return { page, pagecount, total: pagecount * PER, limit: PER, list };
@@ -409,6 +596,7 @@ async function search(params, context) {
     if (!r) return { page, pagecount: 0, total: 0, list: [] };
     const list = parseList(r.body, r.host);
     const pagecount = Math.max(1, parsePageCount(r.body));
+    await resolveCovers(list, r.host);
     log("info", `search 完成 kw=${kw} 卡片=${list.length} pagecount=${pagecount}`);
     return { page, pagecount, total: pagecount * list.length, list };
   } catch (e) {
@@ -451,6 +639,7 @@ async function detail(params, context) {
       if (bodyPic) pic = bodyPic[1];
     }
     if (pic) pic = absUrl(r.host, pic);
+    if (pic) pic = await resolveCover(pic, r.host);
 
     let date = "";
     const dM = html.match(/itemprop=["']datePublished["'][^>]*content=["']([^"']*)["']/i);
