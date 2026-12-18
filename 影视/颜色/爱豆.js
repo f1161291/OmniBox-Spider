@@ -1,7 +1,7 @@
 /**
  * @name 爱豆 (aida5)
- * @version 1.6.5
- * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）
+ * @version 1.6.6
+ * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）；v1.6.6 修复视频加载不出来：站点按 UA 分流，移动 UA（Android/iOS）请求 /api/m3u8/ 与全站一律 404、curl/okhttp/Java 类 UA 被挂起（tarpit），宿主网页播放器带着浏览器自己的 UA 无法取到清单 → 脚本内起本地 m3u8 中转（服务端用桌面 UA 取清单回发，分片 URL 不做 UA 校验无需中转）；默认按宿主转发来的 UA 自动判断（移动/抓取 UA → 中转，桌面 UA → 直链），UA 未知时也走中转
 
  *
  * 【环境变量】
@@ -12,6 +12,10 @@
  *  AIDOU_COVER_TIMEOUT      封面二进制抓取超时，默认 8000
  *  AIDOU_COVER_CONCURRENCY  封面并发数，默认 6
  *  AIDOU_COVER_DISABLE      设为 1 关闭封面反转（回退原始 URL，仅排障用）
+ *  AIDOU_RELAY             m3u8 本地中转开关：'' 自动（移动/抓取 UA 或 UA 未知 → 中转）、'0' 关闭（直链）、'1' 强制中转
+ *  AIDOU_RELAY_PORT        中转监听端口，默认 10010（设为 0 用随机端口）
+ *  AIDOU_RELAY_HOST        中转监听地址，默认 0.0.0.0
+ *  AIDOU_RELAY_BASE        中转对外基地址（端口映射/反代用），例如 http://relay.lan:10010
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/爱豆.js
 
@@ -36,11 +40,20 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const os = require('os');
 
 module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
 
 const SITE_API = (process.env.W18_AIDA5_BUZZ_API || 'https://w18.aida5.buzz').replace(/\/+$/, '');
+const SCRIPT_VERSION = '1.6.6';
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+// 站点按 UA 分流：移动 UA 全站 404（含 /api/m3u8/），curl/okhttp/Java 类 UA 被挂起。
+// 宿主网页播放器用浏览器自己的 UA 拉清单，脚本改不了，只能由脚本本地中转（服务端用桌面 UA 取）。
+const RELAY_SETTING = String(process.env.AIDOU_RELAY ?? process.env.AIDOU_M3U8_RELAY ?? '').trim();
+const RELAY_PORT = Number(process.env.AIDOU_RELAY_PORT || 10010);
+const RELAY_LISTEN_HOST = String(process.env.AIDOU_RELAY_HOST || '').trim() || '0.0.0.0';
+const RELAY_PUBLIC_BASE = String(process.env.AIDOU_RELAY_BASE || '').trim().replace(/\/+$/, '');
 const DEFAULT_TIMEOUT = Number(process.env.AIDOU_TIMEOUT || 15000);
 // 封面链路专属参数：站点封面是「字节反转的 JPEG」，需单独走二进制抓取 + 反转，
 // 与 API 请求（AIDOU_TIMEOUT）不是同一条链路，故独立配置，且默认并发受限避免拖慢首屏。
@@ -94,7 +107,7 @@ function requestViaNode(urlStr, options = {}, redirectCount = 0) {
     const client = isHttps ? https : http;
     const bodyBuf = options.body ? Buffer.from(options.body) : null;
     const headers = Object.assign({
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': DESKTOP_UA,
       'Referer': `${u.origin}/`,
       'Origin': u.origin,
       'X-Requested-With': 'XMLHttpRequest',
@@ -160,7 +173,7 @@ function fetchBinary(urlStr, redirectCount = 0) {
       path: u.pathname + u.search,
       method: 'GET',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': DESKTOP_UA,
         'Referer': `${SITE_API}/`,
         'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
         'Accept-Encoding': 'gzip, deflate, br',
@@ -519,6 +532,259 @@ async function search(params, context) {
   }
 }
 
+// ============ 本地 m3u8 中转（修复「视频加载不出来」） ============
+// 站点按 UA 分流（实测 w18.aida5.buzz，2026-12）：
+//   - 移动 UA（Android/iOS/Safari Mobile/Android Firefox/Dalvik）→ 全站 404（首页和 /api/m3u8/ 都 404）
+//   - curl/Wget/okhttp/Java/Apache-HttpClient → 挂起不返回（tarpit 超时）
+//   - 桌面浏览器 / ExoPlayer / AppleCoreMedia / VLC / Lavf / Go-http-client / 空 UA → 200
+// 宿主网页播放器（hls.js 等）用浏览器自己的 UA 拉清单，脚本改不了，只能在脚本内起本地 HTTP 中转：
+//   播放器 → http://<宿主主机名>:10010/aidou/m3u8?u=<base64url(真实 m3u8)>  → 脚本用桌面 UA 去取 → 回发
+// 分片地址（v1.passtorch.art/*.pdf，标准 TS 流）不做 UA 校验，保持绝对 URL 由播放器直连，无需中转。
+
+let relayServer = null;
+let relayListening = null;
+let relayPort = RELAY_PORT;
+
+function logAsync(level, message) {
+  try {
+    const r = OmniBox.log(level, message);
+    if (r && typeof r.catch === 'function') r.catch(() => {});
+  } catch (_) {}
+}
+
+function detectLanIp() {
+  try {
+    const nets = os.networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const ni of nets[name] || []) {
+        if (ni && ni.family === 'IPv4' && !ni.internal) return ni.address;
+      }
+    }
+  } catch (_) {}
+  return '127.0.0.1';
+}
+
+function clientUaOf(context) {
+  const h = context && context.headers;
+  if (h) {
+    const v = h['user-agent'] || h['User-Agent'] || h['User-agent'] || h.ua;
+    if (v) return String(v);
+  }
+  if (context && context.userAgent) return String(context.userAgent);
+  if (context && context.ua) return String(context.ua);
+  return '';
+}
+
+function relayDecision(context) {
+  const s = RELAY_SETTING.toLowerCase();
+  if (s === '0' || s === 'off' || s === 'false' || s === 'no') return { relay: false, reason: 'env-off' };
+  if (s === '1' || s === 'on' || s === 'true' || s === 'yes') return { relay: true, reason: 'env-on' };
+  const ua = clientUaOf(context);
+  if (!ua) return { relay: true, reason: 'ua-unknown' };
+  if (/Mobile|Android|iPhone|iPad|iPod|HarmonyOS|Dalvik|Windows Phone|Opera Mini/i.test(ua)) {
+    return { relay: true, reason: 'ua-mobile' };
+  }
+  if (/curl|Wget|okhttp|Apache-HttpClient|^Java\/|python-requests|python-urllib|libwww|HTTPie|axios/i.test(ua)) {
+    return { relay: true, reason: 'ua-tarpit' };
+  }
+  if (/Mozilla\/5\.0|AppleWebKit|Gecko\//i.test(ua)) return { relay: false, reason: 'ua-desktop' };
+  return { relay: false, reason: 'ua-other' };
+}
+
+function relayBaseFor(context) {
+  if (RELAY_PUBLIC_BASE) return RELAY_PUBLIC_BASE;
+  let host = '';
+  const h = context && context.headers;
+  if (h) host = String(h['x-forwarded-host'] || h.host || h.Host || '').split(',')[0].trim();
+  if (!host && context && context.baseURL) {
+    try { host = new URL(context.baseURL).host; } catch (_) {}
+  }
+  let hostname = host.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
+  if (!hostname) hostname = detectLanIp();
+  return `http://${hostname}:${relayPort}`;
+}
+
+function relayUrlFor(m3u8Url, context) {
+  const b64 = Buffer.from(m3u8Url, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${relayBaseFor(context)}/aidou/m3u8?u=${b64}`;
+}
+
+function fetchPlaylistText(m3u8Url, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 4) return reject(new Error('playlist redirect loop'));
+    let u;
+    try { u = new URL(m3u8Url); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const req = client.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity',
+        'Referer': `${u.origin}/`,
+      },
+      timeout: Math.max(DEFAULT_TIMEOUT, 15000),
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, u.href).href;
+        return resolve(fetchPlaylistText(next, redirectCount + 1));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+        const done = (buf) => resolve({
+          status,
+          text: buf.toString('utf8'),
+          bytes: buf.length,
+          contentType: String(res.headers['content-type'] || ''),
+        });
+        if (enc === 'gzip') zlib.gunzip(raw, (e, x) => done(e ? raw : x));
+        else if (enc === 'deflate') zlib.inflate(raw, (e, x) => done(e ? raw : x));
+        else if (enc === 'br') zlib.brotliDecompress(raw, (e, x) => done(e ? raw : x));
+        else done(raw);
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('playlist timeout')));
+    req.end();
+  });
+}
+
+function absolutizePlaylist(text, baseUrl) {
+  try {
+    const lines = String(text || '').split(/\r?\n/);
+    const out = lines.map((line) => {
+      const l = line.trim();
+      if (!l) return line;
+      if (l.startsWith('#')) {
+        return l.replace(/URI="([^"]+)"/g, (m, uri) => {
+          if (/^[a-z][a-z0-9+.-]*:/i.test(uri)) return m;
+          try { return `URI="${new URL(uri, baseUrl).href}"`; } catch (_) { return m; }
+        });
+      }
+      if (/^[a-z][a-z0-9+.-]*:/i.test(l)) return l;
+      try { return new URL(l, baseUrl).href; } catch (_) { return l; }
+    });
+    return out.join('\n');
+  } catch (_) {
+    return text;
+  }
+}
+
+async function handleRelayRequest(req, res) {
+  const cors = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
+    'Access-Control-Allow-Headers': 'range, content-type, accept, origin',
+    'Access-Control-Expose-Headers': 'content-type, content-length, accept-ranges, content-range',
+  };
+  const reply = (status, body, extra) => {
+    try {
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body || ''), 'utf8');
+      res.writeHead(status, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, cors, extra || {}));
+      if (req.method === 'HEAD') res.end(); else res.end(buf);
+    } catch (_) {}
+  };
+  let u;
+  try { u = new URL(req.url || '/', 'http://localhost'); } catch (_) { u = new URL('http://localhost/'); }
+  if (u.pathname === '/aidou/health') return reply(200, 'aidou-ok', { 'Cache-Control': 'no-store' });
+  if (u.pathname !== '/aidou/m3u8') return reply(404, 'not found');
+  if (req.method === 'OPTIONS') {
+    try { res.writeHead(204, cors); res.end(); } catch (_) {}
+    return;
+  }
+  let target = '';
+  try {
+    const raw = String(u.searchParams.get('u') || '').trim();
+    if (raw) target = Buffer.from(raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8').trim();
+  } catch (_) {}
+  if (!target) return reply(400, 'missing u');
+  let tu;
+  try { tu = new URL(target); } catch (_) { return reply(400, 'bad u'); }
+
+  // 只中转本站 /api/m3u8/，避免变成开放代理
+  const allowedHosts = new Set();
+  try {
+    allowedHosts.add(new URL((process.env.AIDOU_PLAY_HOST || SITE_API).replace(/\/+$/, '')).hostname.toLowerCase());
+  } catch (_) {}
+  for (const m of activeMirrors) {
+    try { allowedHosts.add(new URL(m).hostname.toLowerCase()); } catch (_) {}
+  }
+  const hn = tu.hostname.toLowerCase();
+  if (!/^https?:$/.test(tu.protocol) || !tu.pathname.startsWith('/api/m3u8/') || !allowedHosts.has(hn)) {
+    return reply(403, 'forbidden');
+  }
+
+  try {
+    const r = await fetchPlaylistText(tu.href);
+    if (r.status !== 200) {
+      logAsync('info', `[relay] upstream=${r.status} bytes=${r.bytes} url=${tu.href.slice(0, 110)}`);
+      return reply(502, `upstream ${r.status}`, { 'Cache-Control': 'no-store' });
+    }
+    const text = absolutizePlaylist(r.text, tu.href);
+    const body = Buffer.from(text, 'utf8');
+    const segs = (text.match(/^https?:\/\//gm) || []).length;
+    logAsync('info', `[relay] m3u8 ok status=${r.status} bytes=${body.length} segs=${segs} ct=${r.contentType}`);
+    try {
+      res.writeHead(200, Object.assign({
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Content-Length': String(body.length),
+        'Cache-Control': 'no-store',
+      }, cors));
+      if (req.method === 'HEAD') res.end(); else res.end(body);
+    } catch (_) {}
+  } catch (e) {
+    logAsync('error', `[relay] fetch failed: ${e.message}`);
+    reply(502, `relay error: ${e.message}`, { 'Cache-Control': 'no-store' });
+  }
+}
+
+function ensureRelayServer() {
+  if (relayListening) return relayListening;
+  relayListening = new Promise((resolve) => {
+    let server;
+    try {
+      server = http.createServer((req, res) => {
+        handleRelayRequest(req, res).catch(() => {
+          try { res.writeHead(502, { 'Access-Control-Allow-Origin': '*' }); res.end('relay error'); } catch (_) {}
+        });
+      });
+    } catch (e) {
+      logAsync('error', `[relay] create server failed: ${e.message}`);
+      relayListening = null;
+      return resolve(null);
+    }
+    server.on('error', (err) => {
+      logAsync('error', `[relay] listen ${RELAY_LISTEN_HOST}:${RELAY_PORT} failed: ${err.message}`);
+      relayListening = null;
+      resolve(null);
+    });
+    try {
+      server.listen(RELAY_PORT, RELAY_LISTEN_HOST, () => {
+        const addr = server.address();
+        relayPort = (addr && typeof addr === 'object' && addr.port) || RELAY_PORT;
+        relayServer = server;
+        logAsync('info', `[relay] listening ${RELAY_LISTEN_HOST}:${relayPort} path=/aidou/m3u8`);
+        resolve(server);
+      });
+    } catch (e) {
+      logAsync('error', `[relay] listen failed: ${e.message}`);
+      relayListening = null;
+      resolve(null);
+    }
+  });
+  return relayListening;
+}
+
 async function play(params, context) {
   try {
     const p = params || {};
@@ -537,14 +803,34 @@ async function play(params, context) {
       }
     } catch (_) {}
 
+    // UA 分流：移动 UA / 抓取类 UA（或 UA 未知）→ 走脚本内本地 m3u8 中转；
+    // 桌面浏览器 UA → 直链（站点对这些 UA 返回 200，无需端口）。
+    let outUrl = playId;
+    let mode = 'direct';
+    const decision = relayDecision(context);
+    if (decision.relay && /^https?:\/\//i.test(playId)) {
+      try {
+        const srv = await ensureRelayServer();
+        if (srv) {
+          outUrl = relayUrlFor(playId, context);
+          mode = 'relay';
+        } else {
+          await OmniBox.log('info', `[play] 中转启动失败，回退直链 (${decision.reason})`);
+        }
+      } catch (e) {
+        await OmniBox.log('info', `[play] 中转异常，回退直链: ${e.message}`);
+      }
+    }
+    await OmniBox.log('info', `[play] v=${SCRIPT_VERSION} mode=${mode} reason=${decision.reason} ua=${clientUaOf(context).slice(0, 70)} url=${outUrl.slice(0, 160)}`);
+
     return {
       parse: 0,
       jx: 0,
       flag: 'play',
-      url: playId,
-      urls: [{ name: '播放', url: playId }],
+      url: outUrl,
+      urls: [{ name: '播放', url: outUrl }],
       header: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': DESKTOP_UA,
         'Referer': `${SITE_API}/`,
         'Origin': SITE_API,
       },
