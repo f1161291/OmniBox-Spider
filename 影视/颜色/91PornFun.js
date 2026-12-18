@@ -1,0 +1,361 @@
+// @name 91PornFun
+// @author 宝宝巴士
+// @description 91porn.fun（91porna）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；首页/分类/搜索/详情/播放五方法
+// @version 1.0.1
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornFun.js
+// @dependencies axios,cheerio
+
+/**
+ * ============ 91porn.fun（91porna）OmniBox 采集源 ============
+ *
+ * 【站点事实（实测）】
+ *   Laravel SSR 站，Cloudflare 前置，可直连（无需 CF 盾绕过）。
+ *
+ *   路由：
+ *     首页    /
+ *     分类    /comic/index/video?category={slug}&page={n}
+ *     搜索    /comic/index/search?keyword={kw}&page={n}
+ *     详情    /comic/index/detail?video_key={id}
+ *     内嵌页  /comic/index/embed?id={id}
+ *
+ *   列表卡片：
+ *     <div class="video-item">
+ *       <a href="/comic/index/detail?video_key=464062">
+ *         <div class="poster"><img src="loading.svg" data-src="https://pic.hfdqcn.cn/...jpeg?auth_key=..."></div>
+ *       </a>
+ *       <h3>标题</h3>
+ *     </div>
+ *   —— 真实封面在 img[data-src]，src 是 poster_loading.svg，必须优先取 data-src。
+ *
+ *   详情页播放器初始化（inline eval 混淆，已解包）真实调用：
+ *     POST {HOST}/api/videos/{video_key}/playback   body: {}
+ *     返回：
+ *       { status:1, data:{
+ *           manifest_method:'GET',
+ *           streams:{ main:'https://...m3u8?auth_key=...', hevc:'', preview:'...' },
+ *           cdn:{ app:'065', authKey:'x-cdn-auth', authValue:'...', m3u8Enabled:true, otherEnabled:false }
+ *       }}
+ *     m3u8 为 AES-128 HLS，实测不带鉴权头也 200；但浏览器端仍会带
+ *     x-cdn-auth / x-cdn-app，本脚本 play() 一并返回，稳妥兼容。
+ *
+ *   注意 auth_key 带时效签名，detail() 只把 {id}|{line} 作为 playId，
+ *   play() 每次实时调 playback 接口取最新 m3u8，避免签名过期。
+ *
+ * 【环境变量】
+ *   PORNFUN_HOST / PORNFUN_UA / PORNFUN_TIMEOUT / PORNFUN_PAGE_SIZE
+ */
+
+const axios = require('axios');
+const cheerio = require('cheerio');
+let OmniBox;
+try { OmniBox = require('omnibox_sdk'); }
+catch (_) { OmniBox = { log(l, m) { console.log(`[${l}] ${m}`); } }; }
+let runner;
+try { runner = require('spider_runner'); }
+catch (_) { runner = { run() {} }; }
+
+const PREFIX = '[91pf]';
+const HOST = String(process.env.PORNFUN_HOST || 'https://91porn.fun').replace(/\/+$/, '');
+const UA = String(process.env.PORNFUN_UA || '').trim()
+  || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TIMEOUT = Math.max(5000, Number(process.env.PORNFUN_TIMEOUT || 15000) || 15000);
+const PAGE_SIZE = Math.max(1, Number(process.env.PORNFUN_PAGE_SIZE || 24) || 24);
+
+// 站点真实分类 slug（从首页 /comic/index/video?category= 提取）
+const CATEGORIES = [
+  { type_id: 'new_update', type_name: '最新更新' },
+  { type_id: 'now_month_hot', type_name: '本月热播' },
+  { type_id: 'original', type_name: '原创投稿' },
+  { type_id: 'play', type_name: '可播放' },
+];
+const TOP_CLASSES = [{ type_id: 'home', type_name: '首页精选' }, ...CATEGORIES];
+function buildFilters() {
+  const filters = {};
+  for (const c of CATEGORIES) {
+    filters[c.type_id] = [{
+      key: 'sort', name: '排序', init: c.type_id,
+      value: CATEGORIES.map((x) => ({ name: x.type_name, value: x.type_id })),
+    }];
+  }
+  return filters;
+}
+function pickFilter(p, key) {
+  const src = (p && (p.filters || p.extend || p.ext || p.filter)) || {};
+  if (typeof src !== 'object') return '';
+  const v = src[key];
+  return String(Array.isArray(v) ? (v[0] || '') : (v || '')).trim();
+}
+
+module.exports = { home, category, detail, search, play };
+runner.run(module.exports);
+
+function log(level, msg) {
+  try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {}
+}
+function decodeHtml(s) {
+  return String(s || '')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").trim();
+}
+function absUrl(href, base) {
+  const s = String(href || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith('//')) return `https:${s}`;
+  try { return new URL(s, base || HOST).href; } catch (_) { return ''; }
+}
+
+async function requestHtml(path, params = {}, extra = {}) {
+  const qs = Object.entries(params)
+    .filter(([, v]) => v !== '' && v != null)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  const url = `${HOST}${path}${qs ? (path.includes('?') ? '&' : '?') + qs : ''}`;
+  const res = await axios.get(url, {
+    timeout: TIMEOUT, validateStatus: () => true,
+    responseType: 'text', transformResponse: [(d) => d],
+    headers: {
+      'User-Agent': UA,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Referer': `${HOST}/`,
+      ...extra,
+    },
+  });
+  if (res.status < 200 || res.status >= 400) throw new Error(`HTTP ${res.status}`);
+  return { url, body: typeof res.data === 'string' ? res.data : String(res.data || '') };
+}
+
+/** POST 播放接口，返回 {streams, cdn, ...} 或 null */
+async function requestPlayback(id, referer) {
+  const url = `${HOST}/api/videos/${encodeURIComponent(id)}/playback`;
+  const res = await axios.post(url, {}, {
+    timeout: TIMEOUT, validateStatus: () => true,
+    headers: {
+      'User-Agent': UA,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/plain, */*',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Referer': referer || `${HOST}/comic/index/detail?video_key=${id}`,
+      'Origin': HOST,
+    },
+  });
+  if (res.status < 200 || res.status >= 400) return null;
+  const json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+  if (!json || json.status !== 1 || !json.data || json.data.manifest_method !== 'GET') return null;
+  return json.data;
+}
+
+function pickImage($card) {
+  const $img = $card.find('img').first();
+  const cands = [$img.attr('data-src'), $img.attr('data-original'), $img.attr('src')];
+  for (const c of cands) {
+    if (c && !/poster_loading|loading\.svg|data:/i.test(c)) return absUrl(c, HOST);
+  }
+  return '';
+}
+function pickDuration(html) {
+  const m = String(html || '').match(/\b(\d{1,2}:\d{2}(?::\d{2})?)\b/);
+  return m ? m[1] : '';
+}
+
+/** 解析列表页所有 .video-item 卡片 */
+function parseList(html) {
+  const $ = cheerio.load(html);
+  const items = [];
+  const seen = new Set();
+  $('.video-item').each((i, el) => {
+    const $card = $(el);
+    const $a = $card.find('a[href*="/comic/index/detail?video_key="]').first();
+    const href = $a.attr('href') || '';
+    const id = (href.match(/[?&]video_key=(\d+)/) || [])[1] || '';
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const title = decodeHtml($card.find('h3, h2').first().text() || $card.find('img').first().attr('alt') || $a.attr('title') || '').trim() || `视频 ${id}`;
+    const tags = [];
+    $card.find('a[href*="/comic/index/search?keyword="]').each((j, t) => {
+      const n = decodeHtml($(t).text()).trim();
+      if (n) tags.push(n);
+    });
+    items.push({
+      vod_id: id,
+      vod_name: title,
+      vod_pic: pickImage($card),
+      vod_remarks: pickDuration($card.html()),
+      vod_actor: [...new Set(tags)].slice(0, 5).join(','),
+    });
+  });
+  // 兜底：无卡片结构时直接扫详情链接
+  if (!items.length) {
+    $('a[href*="/comic/index/detail?video_key="]').each((i, el) => {
+      const $a = $(el);
+      const id = (($a.attr('href') || '').match(/[?&]video_key=(\d+)/) || [])[1] || '';
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const title = decodeHtml($a.attr('title') || $a.text() || '').trim() || `视频 ${id}`;
+      const $parent = $a.closest('.video-item, li, div');
+      items.push({ vod_id: id, vod_name: title, vod_pic: pickImage($parent), vod_remarks: '', vod_actor: '' });
+    });
+  }
+  return items;
+}
+
+function parseMaxPage(html, current) {
+  let max = Math.max(1, current || 1);
+  String(html || '').replace(/&amp;/gi, '&').replace(/[?&]page=(\d+)/g, (_, d) => {
+    const n = parseInt(d, 10);
+    if (n > max) max = n;
+    return _;
+  });
+  return max;
+}
+
+/* ---------------- 五方法 ---------------- */
+
+async function home(params, context) {
+  const p = params || {};
+  const page = Math.max(1, Number(p.page || p.pg || 1));
+  try {
+    const res = await requestHtml('/');
+    const list = parseList(res.body);
+    log('info', `home page=${page} list=${list.length}`);
+    return {
+      class: TOP_CLASSES, filters: buildFilters(),
+      page, pagecount: list.length >= PAGE_SIZE ? page + 1 : page,
+      total: page * PAGE_SIZE, limit: PAGE_SIZE, list,
+    };
+  } catch (e) {
+    log('error', `home 失败: ${e.message}`);
+    return { class: TOP_CLASSES, filters: buildFilters(), page: 1, pagecount: 0, total: 0, limit: PAGE_SIZE, list: [] };
+  }
+}
+
+async function category(params, context) {
+  const p = params || {};
+  let tid = String(p.categoryId || p.type_id || p.tid || p.id || '').trim();
+  const sort = pickFilter(p, 'sort');
+  if (sort && CATEGORIES.some((c) => c.type_id === sort)) tid = sort;
+  if (!tid || tid === 'home') tid = 'new_update';
+  const page = Math.max(1, Number(p.page || p.pg || 1));
+  try {
+    const res = await requestHtml('/comic/index/video', { category: tid, page });
+    const list = parseList(res.body);
+    const maxPage = parseMaxPage(res.body, page);
+    log('info', `category ${tid} page=${page} list=${list.length} maxPage=${maxPage}`);
+    return {
+      class: TOP_CLASSES, filters: buildFilters(),
+      page, pagecount: maxPage, total: maxPage * PAGE_SIZE, limit: PAGE_SIZE, list,
+    };
+  } catch (e) {
+    log('error', `category ${tid} 失败: ${e.message}`);
+    return { class: TOP_CLASSES, filters: buildFilters(), page, pagecount: 0, total: 0, limit: PAGE_SIZE, list: [] };
+  }
+}
+
+async function search(params, context) {
+  const p = params || {};
+  const kw = String(p.keyword || p.wd || p.q || '').trim();
+  const page = Math.max(1, Number(p.page || p.pg || 1));
+  if (!kw) return { page: 1, pagecount: 0, total: 0, limit: 0, list: [] };
+  try {
+    const res = await requestHtml('/comic/index/search', { keyword: kw, page });
+    const list = parseList(res.body);
+    const maxPage = parseMaxPage(res.body, page);
+    log('info', `search "${kw}" page=${page} list=${list.length} maxPage=${maxPage}`);
+    return { page, pagecount: maxPage, total: maxPage * PAGE_SIZE, limit: PAGE_SIZE, list };
+  } catch (e) {
+    log('error', `search "${kw}" 失败: ${e.message}`);
+    return { page, pagecount: 0, total: 0, limit: 0, list: [] };
+  }
+}
+
+async function detail(params, context) {
+  const p = (typeof params === 'string') ? { videoId: params } : (params || {});
+  const raw = String(p.videoId || p.vod_id || p.id || '').trim();
+  if (!raw) return { list: [] };
+  const id = (raw.match(/video_key=(\d+)/) || raw.match(/(\d{4,})/) || [])[1] || raw.replace(/\D/g, '');
+  if (!id) return { list: [] };
+  const detailUrl = `${HOST}/comic/index/detail?video_key=${id}`;
+  try {
+    const res = await requestHtml('/comic/index/detail', { video_key: id });
+    const $ = cheerio.load(res.body);
+    const meta = (k) => $(`meta[property="${k}"]`).attr('content') || $(`meta[name="${k}"]`).attr('content') || '';
+    let title = decodeHtml(meta('og:title') || $('h1').first().text() || '').trim();
+    if (!title) title = decodeHtml((res.body.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s*[-|]\s*91.*$/i, '').trim() || `视频 ${id}`;
+    const pic = absUrl(meta('og:image') || $('.video-desc img').attr('src') || '', HOST);
+    const content = decodeHtml(meta('og:description') || $('.video-desc').first().text() || '').trim();
+    const tags = [];
+    $('a[href*="/comic/index/search?keyword="]').each((i, el) => {
+      const n = decodeHtml($(el).text()).trim();
+      if (n) tags.push(n);
+    });
+
+    // 实时取一次播放线路，只把 {id}|{line} 作为 playId（避免 m3u8 签名过期）
+    const sources = [];
+    let pb = null;
+    try { pb = await requestPlayback(id, detailUrl); } catch (e) { log('error', `detail playback ${id}: ${e.message}`); }
+    const streams = (pb && pb.streams) || {};
+    if (streams.main) {
+      sources.push({ name: '主线路', episodes: [{ name: '正片', playId: `${id}|main` }] });
+    }
+    if (streams.hevc) {
+      sources.push({ name: 'HEVC', episodes: [{ name: '正片', playId: `${id}|hevc` }] });
+    }
+    if (!sources.length) {
+      sources.push({ name: '默认线路', episodes: [{ name: '正片', playId: `${id}|main` }] });
+    }
+
+    log('info', `detail ${id} title="${title.slice(0, 40)}" sources=${sources.length} hasPic=${!!pic}`);
+    return {
+      list: [{
+        vod_id: id,
+        vod_name: title,
+        vod_pic: pic,
+        vod_content: content,
+        vod_actor: [...new Set(tags)].slice(0, 8).join(','),
+        vod_remarks: '',
+        vod_play_from: sources.map((s) => s.name).join('$$$'),
+        vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$'),
+        vod_play_sources: sources,
+      }],
+    };
+  } catch (e) {
+    log('error', `detail ${id} 失败: ${e.message}`);
+    return { list: [] };
+  }
+}
+
+async function play(params, context) {
+  const p = (typeof params === 'string') ? { playId: params } : (params || {});
+  const raw = String(p.playId || p.url || p.id || p.vod_id || '').trim();
+  if (!raw) return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+  // playId 形如 "464062|main"
+  const parts = raw.split('|');
+  const id = String(parts[0] || '').replace(/\D/g, '');
+  const line = parts[1] || 'main';
+  if (!id) return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+  try {
+    const pb = await requestPlayback(id);
+    const streams = (pb && pb.streams) || {};
+    const url = streams[line] || streams.main || streams.hevc || '';
+    if (!url) {
+      log('error', `play ${id}|${line} 无可用流`);
+      return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+    }
+    const cdn = (pb && pb.cdn) || {};
+    const header = {
+      'Referer': `${HOST}/`,
+      'Origin': HOST,
+      'User-Agent': UA,
+    };
+    if (cdn.authKey && cdn.authValue) header[cdn.authKey] = cdn.authValue;
+    if (cdn.app) header['x-cdn-app'] = cdn.app;
+    log('info', `play ${id}|${line} -> ${url.slice(0, 100)}`);
+    return {
+      urls: [{ name: line === 'hevc' ? 'HEVC' : '正片', url }],
+      flag: 'default', header, parse: 0, danmaku: '',
+    };
+  } catch (e) {
+    log('error', `play ${id}|${line} 失败: ${e.message}`);
+    return { urls: [], flag: 'default', header: {}, parse: 1, danmaku: '' };
+  }
+}
