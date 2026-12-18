@@ -1,7 +1,7 @@
 // @name 91PornFun
 // @author 宝宝巴士
-// @description 91porn.fun 站群（主域 + 5 个备用域名自动容灾）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；首页/分类/搜索/详情/播放五方法
-// @version 1.1.1
+// @description 91porn.fun 站群（主域 + 5 个备用域名自动容灾）采集源：Laravel SSR + POST /api/videos/{id}/playback 返回 AES-128 HLS 直链；封面 AES-128-CBC 解密为 data URI；五方法
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornFun.js
 // @dependencies axios,cheerio
 
@@ -42,8 +42,10 @@
  *     x-cdn-auth / x-cdn-app，本脚本 play() 一并返回，稳妥兼容。
  *
  *   封面坑：详情 og:image 走 expose.eisees.com，实测 HTTP 200 但 0 字节（空响应，前端显示不出）；
- *   列表封面走 pic.hfdqcn.cn 且带 auth_key 时效签名。统一规范化为 pic.hfdqcn.cn 并去掉签名
- *   （实测无签名 URL 永久 200 且为正常图片），避免空响应和签名过期。
+ *   封面全部是 AES-128-CBC 密文（Content-Type binary/octet-stream，magic 非标准图片头），
+ *   前端 lazyload.js 用 key=f5d965df75336270 / iv=97b60394abc2fbe1 解密后才渲染。
+ *   本脚本统一转成 new2.hfdqcn.cn 的 .webp 地址，抓取密文后脚本内解密为 data URI 返回，
+ *   彻底绕开空响应域名、签名过期与前端 JS 依赖。
  *
  *   播放签名有时效，detail() 只把 {id}|{line} 作为 playId，
  *   play() 每次实时调 playback 接口取最新 m3u8，避免签名过期。
@@ -52,9 +54,14 @@
  *   PORNFUN_HOSTS     域名列表（逗号分隔，按优先级），默认主域 + 5 个备用域
  *   PORNFUN_HOST      兼容旧单域名变量：设置后置于域名列表首位
  *   PORNFUN_UA / PORNFUN_TIMEOUT / PORNFUN_PAGE_SIZE
+ *   PORNFUN_COVER_DISABLE / PORNFUN_COVER_TIMEOUT / PORNFUN_COVER_CONCURRENCY（封面解密）
  */
 
 const axios = require('axios');
+const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 const cheerio = require('cheerio');
 let OmniBox;
 try { OmniBox = require('omnibox_sdk'); }
@@ -108,6 +115,12 @@ const UA = String(process.env.PORNFUN_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TIMEOUT = Math.max(5000, Number(process.env.PORNFUN_TIMEOUT || 15000) || 15000);
 const PAGE_SIZE = Math.max(1, Number(process.env.PORNFUN_PAGE_SIZE || 24) || 24);
+// 封面 AES-128-CBC（与站点 lazyload.js 一致）
+const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
+const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
+const COVER_TIMEOUT = Math.max(3000, Number(process.env.PORNFUN_COVER_TIMEOUT || 8000) || 8000);
+const COVER_CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.PORNFUN_COVER_CONCURRENCY || 6) || 6));
+const COVER_DISABLE = process.env.PORNFUN_COVER_DISABLE === '1';
 
 // 站点真实分类 slug（从首页 /comic/index/video?category= 提取）
 const CATEGORIES = [
@@ -153,7 +166,7 @@ function absUrl(href, base) {
   try { return new URL(s, base || HOSTS[0]).href; } catch (_) { return ''; }
 }
 
-/** 封面统一走 pic.hfdqcn.cn 且去掉时效签名（expose.eisees.com 返回空响应） */
+/** 封面统一走站点前端同款 webp 转换：new2.hfdqcn.cn + pathname + .webp（去签名） */
 const COVER_HOST_RE = /^(?:expose\.eisees\.com|pic\.hfdqcn\.cn|new\.hfdqcn\.cn|image\.hfdqcn\.cn|new2\.hfdqcn\.cn)$/i;
 function normalizeCover(url, base) {
   const u = absUrl(url, base);
@@ -161,6 +174,9 @@ function normalizeCover(url, base) {
   try {
     const parsed = new URL(u);
     if (COVER_HOST_RE.test(parsed.hostname)) {
+      if (/\.(?:jpe?g|png|bmp)$/i.test(parsed.pathname) && !parsed.pathname.toLowerCase().includes('/static/')) {
+        return `https://new2.hfdqcn.cn${parsed.pathname}.webp`;
+      }
       parsed.protocol = 'https:';
       parsed.hostname = 'pic.hfdqcn.cn';
       parsed.search = '';
@@ -169,6 +185,118 @@ function normalizeCover(url, base) {
     }
   } catch (_) {}
   return u;
+}
+
+
+/** 二进制抓取：保留原始 Buffer（AES 密文不能 toString('utf-8')） */
+function fetchCoverBinary(urlStr, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 4) return reject(new Error(`封面重定向过多: ${urlStr}`));
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const req = client.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': UA,
+        Referer: `${u.origin}/`,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        'Accept-Encoding': 'gzip, deflate, br',
+      },
+      timeout: COVER_TIMEOUT,
+    }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        return resolve(fetchCoverBinary(new URL(res.headers.location, u.href).href, redirectCount + 1));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = (res.headers['content-encoding'] || '').toLowerCase();
+        const finish = (buf) => resolve({ statusCode: res.statusCode || 200, body: buf });
+        if (enc === 'gzip') zlib.gunzip(raw, (e, x) => finish(e ? raw : x));
+        else if (enc === 'deflate') zlib.inflate(raw, (e, x) => finish(e ? raw : x));
+        else if (enc === 'br') zlib.brotliDecompress(raw, (e, x) => finish(e ? raw : x));
+        else finish(raw);
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('封面请求超时')));
+    req.end();
+  });
+}
+
+function isCdnImg(url) {
+  if (typeof url !== 'string' || !url) return false;
+  return ['/xiao/', '/upload/upload/', '/upload_01/', '/uploads/', '/new/'].some((seg) => url.includes(seg));
+}
+
+function sniffImageType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+
+function decryptCoverBytes(raw) {
+  const plainType = sniffImageType(raw);
+  if (plainType) return { mime: plainType, body: raw };
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
+    const out = Buffer.concat([decipher.update(raw), decipher.final()]);
+    const mime = sniffImageType(out);
+    if (mime) return { mime, body: out };
+  } catch (_) {}
+  return null;
+}
+
+const coverCache = new Map();
+
+/** 加密封面 -> 解密 -> data URI；非加密/失败回退原 URL */
+async function resolveCover(url) {
+  if (!url || COVER_DISABLE) return url || '';
+  if (coverCache.has(url)) return coverCache.get(url);
+  if (!isCdnImg(url)) { coverCache.set(url, url); return url; }
+  try {
+    const res = await fetchCoverBinary(url);
+    if (res.statusCode !== 200 || !res.body || !res.body.length) { coverCache.set(url, url); return url; }
+    const decoded = decryptCoverBytes(res.body);
+    if (!decoded) { coverCache.set(url, url); return url; }
+    const dataUri = `data:${decoded.mime};base64,${decoded.body.toString('base64')}`;
+    coverCache.set(url, dataUri);
+    return dataUri;
+  } catch (e) {
+    log('info', `[cover] 抓取/解密失败 ${url}: ${e.message}`);
+    coverCache.set(url, url);
+    return url;
+  }
+}
+
+/** 限并发批量解密，失败不阻塞列表主链路 */
+async function resolveCovers(list) {
+  if (COVER_DISABLE || !Array.isArray(list) || !list.length) return list;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const idx = cursor++;
+      const item = list[idx];
+      if (item && item.vod_pic) {
+        try { item.vod_pic = await resolveCover(item.vod_pic); } catch (_) {}
+      }
+    }
+  };
+  const n = Math.min(COVER_CONCURRENCY, list.length);
+  await Promise.all(Array.from({ length: n }, () => worker()));
+  return list;
 }
 
 async function requestHtml(path, params = {}, extra = {}) {
@@ -294,7 +422,7 @@ async function home(params, context) {
   const page = Math.max(1, Number(p.page || p.pg || 1));
   try {
     const res = await requestHtml('/');
-    const list = parseList(res.body);
+    const list = await resolveCovers(parseList(res.body));
     log('info', `home page=${page} list=${list.length}`);
     return {
       class: TOP_CLASSES, filters: buildFilters(),
@@ -316,7 +444,7 @@ async function category(params, context) {
   const page = Math.max(1, Number(p.page || p.pg || 1));
   try {
     const res = await requestHtml('/comic/index/video', { category: tid, page });
-    const list = parseList(res.body);
+    const list = await resolveCovers(parseList(res.body));
     const maxPage = parseMaxPage(res.body, page);
     log('info', `category ${tid} page=${page} list=${list.length} maxPage=${maxPage}`);
     return {
@@ -336,7 +464,7 @@ async function search(params, context) {
   if (!kw) return { page: 1, pagecount: 0, total: 0, limit: 0, list: [] };
   try {
     const res = await requestHtml('/comic/index/search', { keyword: kw, page });
-    const list = parseList(res.body);
+    const list = await resolveCovers(parseList(res.body));
     const maxPage = parseMaxPage(res.body, page);
     log('info', `search "${kw}" page=${page} list=${list.length} maxPage=${maxPage}`);
     return { page, pagecount: maxPage, total: maxPage * PAGE_SIZE, limit: PAGE_SIZE, list };
@@ -360,7 +488,7 @@ async function detail(params, context) {
     const meta = (k) => $(`meta[property="${k}"]`).attr('content') || $(`meta[name="${k}"]`).attr('content') || '';
     let title = decodeHtml(meta('og:title') || $('h1').first().text() || '').trim();
     if (!title) title = decodeHtml((res.body.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s*[-|]\s*91.*$/i, '').trim() || `视频 ${id}`;
-    const pic = normalizeCover(meta('og:image') || $('.video-desc img').attr('src') || '', detailHost);
+    const pic = await resolveCover(normalizeCover(meta('og:image') || $('.video-desc img').attr('src') || '', detailHost));
     const content = decodeHtml(meta('og:description') || $('.video-desc').first().text() || '').trim();
     const tags = [];
     $('a[href*="/comic/index/search?keyword="]').each((i, el) => {
