@@ -1,7 +1,7 @@
 // @name 西瓜短剧
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
-// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）；v1.0.1 封面 AES-128-CBC 解密后内联 data URI（pic.hfdqcn.cn 是密文图）。
+// @description https://xiguaai.net/ 西瓜短剧采集源：首页/分类（AI短剧分类+最近上新/精选推荐/榜单）/搜索/详情/播放；走站内 JSON API（/api/videos...、/api/search），播放 POST /api/videos/{id}/episodes/{ep}/playback 取 m3u8 直链（parse=0）；v1.0.1 封面 AES-128-CBC 解密后内联 data URI（pic.hfdqcn.cn 是密文图）；v1.0.2 播放改走脚本内本地 HLS 代理（宿主播放器带端口 Origin 会被站点 EdgeOne WAF 567 拦截，代理出站不带 Origin/Referer）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/西瓜短剧.js
 //
 // 环境变量（全部可选）：
@@ -17,6 +17,10 @@
 //   XIGUAAI_INLINE_CONC      封面抓取并发，默认 4
 //   XIGUAAI_INLINE_TIMEOUT   单图超时毫秒，默认 8000
 //   XIGUAAI_INLINE_DEADLINE  内联总 deadline 毫秒，默认 12000
+//   XIGUAAI_PROXY            0 关闭本地 HLS 代理（默认开）
+//   XIGUAAI_PROXY_PORT       本地代理端口，默认 10009（占用时自动换随机端口）
+//   XIGUAAI_PROXY_HOST       本地代理监听地址，默认 0.0.0.0
+//   XIGUAAI_PROXY_BASE       覆盖返回给播放器的代理根（默认取宿主 host 头的主机名 + 代理端口）
 //
 // 站点事实（2026-12-18 实测 xiguaai.net）：
 //   - 首页 /：SSR，三个 .hg-card-grid（精选推荐 / 最近上新 / 剧集更新）+ 排行榜 = 30 张 .hg-drama-card；
@@ -41,6 +45,10 @@
 //     new2.hfdqcn.cn 的 `<path>.webp` 变体（站点 CryptoImageRules.webpUrl 规则，约 170~550KB）取较小者。
 //   - 播放链：m3u8（yd-vobv-hls.bustvg.cn）→ 分片/密钥在 tp*.hfdqcn.cn，全部带 auth_key（约 3 分钟过期，
 //     过期 403）；m3u8 本身 ACAO=*、无 Referer 要求，parse=0 直用。play 内带一次 m3u8 探活日志（probe=）。
+//   - v1.0.2：EdgeOne 安全策略对该 CDN 的 **带端口 Origin/Referer** 一律回 HTTP 567 拦截
+//     （站点页面 http://<host>:<port> 里的 hls.js/XHR 恰好带 `Origin: http://<host>:<port>` → 一直转）。
+//     脚本内起本地 http 代理（/xg/{id}/{ep}/{variant}/index.m3u8、key/N、init/N、res/N、seg/N.ts），
+//     出站请求不带 Origin/Referer（带 Referer 会 403 的源站同样安全），宿主播放器只访问代理。
 // stdout 纪律：宿主从 stdout 读 handler 的 JSON 响应，脚本顶部先装守卫，
 //   日志只走 stderr / OmniBox.log（否则宿主报 json: cannot unmarshal string）。
 
@@ -125,6 +133,7 @@ const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const os = require('os');
 
 // ---------- 环境变量 ----------
 function envStr(name, alt) {
@@ -145,7 +154,7 @@ function normalizeHost(v) {
   return s.replace(/\/+$/, '');
 }
 
-const SCRIPT_VERSION = '1.0.1';
+const SCRIPT_VERSION = '1.0.2';
 const PREFIX = '[西瓜短剧]';
 const HOST = normalizeHost(envStr('XIGUAAI_HOST', ['XG_HOST', 'SITE_API'])) || 'https://xiguaai.net';
 const UA = envStr('XIGUAAI_UA', 'SITE_UA') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1053,6 +1062,269 @@ async function fetchPlayback(id, ep) {
   };
 }
 
+// ---------- 本地 HLS 代理 ----------
+// 宿主播放器页跑在 http://<host>:<port> 时，hls.js/XHR 会带 `Origin: http://<host>:<port>`；
+// 站点 CDN（EdgeOne 安全策略）对「带端口的 Origin/Referer」一律回 HTTP 567 拦截 → 播放器一直转。
+// 脚本进程内起一个本机 http 服务：播放器只请求 http://<host>:<proxyPort>/xg/...，
+// 再由脚本用不带 Origin/Referer 的干净请求去源站取 m3u8/key/ts。XIGUAAI_PROXY=0 可关。
+const PROXY_ON = envStr('XIGUAAI_PROXY', 'XG_PROXY') !== '0';
+const PROXY_PORT = Math.max(0, Number(envStr('XIGUAAI_PROXY_PORT') || 10009) || 10009);
+const PROXY_HOST = envStr('XIGUAAI_PROXY_HOST') || '0.0.0.0';
+const PROXY_BASE_ENV = normalizeHost(envStr('XIGUAAI_PROXY_BASE'));
+const PROXY_MAX_FLOWS = 32;
+const PROXY_VARIANTS = { m: 'main', h: 'hevc', p: 'preview' };
+
+let _proxyServer = null;
+let _proxyPort = 0;
+let _proxyStarting = null;
+const _flows = new Map();
+
+function detectLanIp() {
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const a of ifs[name] || []) {
+        if (a && a.family === 'IPv4' && !a.internal && !/^169\.254\./.test(a.address)) return a.address;
+      }
+    }
+  } catch (_) {}
+  return '127.0.0.1';
+}
+
+// 取宿主 web 页面的主机名（不能直接用宿主的 web 端口，只换端口）
+function proxyBaseFor(context) {
+  if (PROXY_BASE_ENV) return PROXY_BASE_ENV;
+  let hostname = '';
+  const raw = str((context && context.headers && (context.headers.host || context.headers.Host)) || (context && context.baseURL) || '');
+  if (raw) {
+    try { hostname = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`).hostname; } catch (_) { hostname = ''; }
+  }
+  if (!hostname) hostname = detectLanIp();
+  return `http://${hostname}:${_proxyPort}`;
+}
+
+// 干净出站请求（不带 Origin/Referer，Buffer 原样返回，支持 Range/HEAD）
+function rawGet(urlStr, opts) {
+  opts = opts || {};
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { reject(e); return; }
+    const lib = u.protocol === 'http:' ? http : https;
+    const headers = Object.assign({
+      'User-Agent': UA,
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+    }, opts.headers || {});
+    const method = opts.method || 'GET';
+    const req = lib.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || undefined,
+      path: u.pathname + u.search,
+      method,
+      headers,
+      servername: u.hostname,
+      timeout: opts.timeout || 15000,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => { if (method !== 'HEAD') chunks.push(c); });
+      res.on('end', () => {
+        let buf = method === 'HEAD' ? Buffer.alloc(0) : Buffer.concat(chunks);
+        try {
+          const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+          if (buf.length && enc === 'gzip') buf = zlib.gunzipSync(buf);
+          else if (buf.length && enc === 'deflate') buf = zlib.inflateSync(buf);
+          else if (buf.length && enc === 'br' && zlib.brotliDecompressSync) buf = zlib.brotliDecompressSync(buf);
+        } catch (_) {}
+        resolve({ statusCode: res.statusCode || 0, headers: res.headers || {}, body: buf });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => { try { req.destroy(new Error('timeout')); } catch (_) {} });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function setFlow(fkey, flow) {
+  _flows.delete(fkey);
+  _flows.set(fkey, flow);
+  while (_flows.size > PROXY_MAX_FLOWS) {
+    const k0 = _flows.keys().next().value;
+    _flows.delete(k0);
+  }
+}
+
+// 取 playback → 拉 m3u8 → 重写为本地路径（key / init / res / seg）
+async function buildFlow(id, ep, variant) {
+  const fkey = `${id}|${ep}|${variant}`;
+  const pb = await fetchPlayback(id, ep);
+  if (!pb.ok) throw new Error('playback 失败 ' + (pb.msg || ''));
+  const src = variant === 'h' ? pb.hevc : variant === 'p' ? pb.preview : pb.main;
+  if (!src || !/^https?:\/\//i.test(src)) throw new Error('无 ' + variant + ' 流');
+  const pr = await rawGet(src, { timeout: 12000 });
+  if (pr.statusCode !== 200) throw new Error('上游 m3u8 ' + pr.statusCode);
+  const text = pr.body.toString('utf8');
+  if (!/#EXTM3U/i.test(text)) throw new Error('m3u8 非 HLS');
+  const flow = { id, ep, variant, segs: [], keys: [], inits: [], res: [], at: Date.now() };
+  const base = `/xg/${id}/${ep}/${variant}`;
+  const out = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.charAt(0) === '#') {
+      let nl = line;
+      if (/^#EXT-X-(KEY|MAP|MEDIA):/i.test(line) && /URI="/i.test(line)) {
+        nl = line.replace(/URI="([^"]+)"/i, (m, uri) => {
+          const abs = absUrl(uri, src);
+          if (/^#EXT-X-KEY:/i.test(line)) {
+            flow.keys.push(abs);
+            return `URI="${base}/key/${flow.keys.length - 1}"`;
+          }
+          if (/^#EXT-X-MAP:/i.test(line)) {
+            flow.inits.push(abs);
+            return `URI="${base}/init/${flow.inits.length - 1}"`;
+          }
+          flow.res.push(abs);
+          return `URI="${base}/res/${flow.res.length - 1}"`;
+        });
+      }
+      out.push(nl);
+      continue;
+    }
+    const abs = absUrl(line, src);
+    if (!/^https?:\/\//i.test(abs)) { out.push(line); continue; }
+    flow.segs.push(abs);
+    out.push(`${base}/seg/${flow.segs.length - 1}.ts`);
+  }
+  if (!flow.segs.length) throw new Error('m3u8 无分片');
+  setFlow(fkey, flow);
+  return { flow, text: out.join('\n') + '\n' };
+}
+
+function flowUrl(flow, kind, idx) {
+  if (kind === 'seg') return flow.segs[idx] || '';
+  if (kind === 'key') return flow.keys[idx] || '';
+  if (kind === 'init') return flow.inits[idx] || '';
+  if (kind === 'res') return flow.res[idx] || '';
+  return '';
+}
+
+async function handleProxy(req, res) {
+  const u = new URL(req.url || '/', 'http://localhost');
+  const p = u.pathname;
+  const origin = req.headers.origin;
+  const cors = origin
+    ? { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true', 'Vary': 'Origin' }
+    : { 'Access-Control-Allow-Origin': '*' };
+  const send = (code, headers, body) => {
+    try { res.writeHead(code, Object.assign({}, cors, headers || {})); res.end(body); } catch (_) {}
+  };
+  if (p === '/xg/health') return send(200, { 'Content-Type': 'text/plain' }, 'xg-ok');
+  if (req.method === 'OPTIONS') {
+    return send(204, { 'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS', 'Access-Control-Allow-Headers': '*', 'Access-Control-Max-Age': '600' });
+  }
+  const m = p.match(/^\/xg\/(\d+)\/(\d+)\/([mhp])\/(.+)$/);
+  if (!m) return send(404, { 'Content-Type': 'text/plain' }, 'not found');
+  const id = m[1];
+  const ep = m[2];
+  const variant = m[3];
+  const tail = m[4];
+  const fkey = `${id}|${ep}|${variant}`;
+  let flow = _flows.get(fkey);
+
+  if (tail === 'index.m3u8') {
+    try {
+      const r = await buildFlow(id, ep, variant);
+      flow = r.flow;
+      await log('info', `proxy m3u8 id=${id} ep=${ep} v=${variant} segs=${flow.segs.length} keys=${flow.keys.length}${flow.inits.length ? ' init=' + flow.inits.length : ''}`);
+      return send(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' }, r.text);
+    } catch (e) {
+      await log('warn', `proxy m3u8 失败 id=${id} ep=${ep} v=${variant}: ${(e && e.message) || e}`);
+      return send(502, { 'Content-Type': 'text/plain; charset=utf-8' }, 'm3u8 error');
+    }
+  }
+
+  let kind = '';
+  let idx = -1;
+  let mt = tail.match(/^key\/(\d+)$/);
+  if (mt) { kind = 'key'; idx = parseInt(mt[1], 10); }
+  mt = tail.match(/^init\/(\d+)$/);
+  if (!kind && mt) { kind = 'init'; idx = parseInt(mt[1], 10); }
+  mt = tail.match(/^res\/(\d+)$/);
+  if (!kind && mt) { kind = 'res'; idx = parseInt(mt[1], 10); }
+  mt = tail.match(/^seg\/(\d+)\.ts$/);
+  if (!kind && mt) { kind = 'seg'; idx = parseInt(mt[1], 10); }
+  if (!kind || idx < 0) return send(404, { 'Content-Type': 'text/plain' }, 'not found');
+
+  if (!flow) {
+    try { flow = (await buildFlow(id, ep, variant)).flow; }
+    catch (e) { return send(502, { 'Content-Type': 'text/plain; charset=utf-8' }, 'flow error'); }
+  }
+  let url = flowUrl(flow, kind, idx);
+  const fwdHeaders = {};
+  if (req.headers.range) fwdHeaders['Range'] = req.headers.range;
+  const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+  let up = url ? await rawGet(url, { headers: fwdHeaders, method, timeout: 20000 }).catch(() => null) : null;
+
+  // token 过期 / 线路刷新 / 分片索引变化：重建流再试一次
+  if (!up || up.statusCode === 403 || up.statusCode === 404 || up.statusCode === 410 || up.statusCode >= 500) {
+    try {
+      const r = await buildFlow(id, ep, variant);
+      flow = r.flow;
+      url = flowUrl(flow, kind, idx);
+      if (url) up = await rawGet(url, { headers: fwdHeaders, method, timeout: 20000 }).catch(() => null);
+    } catch (_) {}
+  }
+  if (!url) return send(404, { 'Content-Type': 'text/plain' }, 'no such ' + kind);
+  if (!up || !up.statusCode) return send(502, { 'Content-Type': 'text/plain; charset=utf-8' }, 'upstream error');
+  if (up.statusCode >= 400) {
+    await log('warn', `proxy ${kind} ${idx} 上游 ${up.statusCode} id=${id} ep=${ep} v=${variant}`);
+  }
+  const hdr = {
+    'Content-Type': kind === 'seg' ? 'video/mp2t' : (up.headers['content-type'] || 'application/octet-stream'),
+    'Cache-Control': 'no-store',
+    'Accept-Ranges': 'bytes',
+  };
+  if (up.headers['content-length']) hdr['Content-Length'] = up.headers['content-length'];
+  if (up.headers['content-range']) hdr['Content-Range'] = up.headers['content-range'];
+  return send(up.statusCode, hdr, method === 'HEAD' ? undefined : up.body);
+}
+
+function listenProxy(port) {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      handleProxy(req, res).catch((e) => {
+        try { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' }); res.end('proxy error'); } catch (_) {}
+        log('warn', `proxy 异常: ${(e && e.message) || e}`).catch(() => {});
+      });
+    });
+    srv.on('error', (e) => { try { srv.close(); } catch (_) {} reject(e); });
+    srv.listen(port, PROXY_HOST, () => {
+      try { if (srv.unref) srv.unref(); } catch (_) {}
+      resolve(srv);
+    });
+  });
+}
+
+async function startProxyServer() {
+  if (_proxyServer) return _proxyPort;
+  if (_proxyStarting) return _proxyStarting;
+  _proxyStarting = (async () => {
+    let srv = null;
+    try { srv = await listenProxy(PROXY_PORT); }
+    catch (_) { try { srv = await listenProxy(0); } catch (_2) { srv = null; } }
+    if (!srv) { _proxyStarting = null; return 0; }
+    srv.on('error', () => {});
+    _proxyServer = srv;
+    _proxyPort = srv.address().port;
+    _proxyStarting = null;
+    await log('info', `proxy 监听 ${PROXY_HOST}:${_proxyPort}`);
+    return _proxyPort;
+  })();
+  return _proxyStarting;
+}
+
 // ---------- 五个方法 ----------
 async function home(params) {
   try {
@@ -1301,7 +1573,7 @@ async function search(params) {
   }
 }
 
-async function play(params) {
+async function play(params, context) {
   const baseHeader = { 'User-Agent': UA, 'Referer': `${HOST}/` };
   try {
     params = params || {};
@@ -1320,6 +1592,37 @@ async function play(params) {
       pb = await fetchPlayback(id, ep);
     }
     if (pb.ok) {
+      // 优先走脚本内本地代理：宿主播放器（web 页面）会带 `Origin: http://<host>:<port>`，
+      // 带端口 Origin/Referer 会被站点 EdgeOne WAF 567 拦截导致一直转；本地代理出站时不带 Origin/Referer。
+      if (PROXY_ON) {
+        try {
+          const port = await startProxyServer();
+          if (port) {
+            const base = proxyBaseFor(context);
+            const purls = [];
+            if (pb.main) purls.push({ name: '主线', url: `${base}/xg/${id}/${ep}/m/index.m3u8` });
+            if (pb.hevc && pb.hevc !== pb.main) purls.push({ name: 'H265', url: `${base}/xg/${id}/${ep}/h/index.m3u8` });
+            if (pb.preview && pb.preview !== pb.main && pb.preview !== pb.hevc) purls.push({ name: '预览', url: `${base}/xg/${id}/${ep}/p/index.m3u8` });
+            if (purls.length) {
+              let htxt = 'fail';
+              let mtxt = '';
+              try {
+                const hr = await rawGet(`${base}/xg/health`, { timeout: 3000 });
+                htxt = hr.statusCode === 200 ? 'ok' : String(hr.statusCode || 'ERR');
+              } catch (e) { htxt = 'ERR'; }
+              try {
+                const pr = await rawGet(purls[0].url, { timeout: 10000 });
+                const okHls = pr.statusCode === 200 && /#EXTM3U/.test(pr.body.toString('utf8'));
+                mtxt = ` m3u8=${pr.statusCode}/${pr.body.length}B/${okHls ? 'hls' : 'bad'}`;
+              } catch (e) { mtxt = ' m3u8=ERR'; }
+              await log('info', `play v=${SCRIPT_VERSION} proxy=${base} health=${htxt}${mtxt} id=${id} ep=${ep} urls=${purls.length}`);
+              return { url: purls[0].url, urls: purls, flag: FLAG, header: { 'User-Agent': UA }, parse: 0 };
+            }
+          }
+        } catch (e) {
+          await log('warn', `play 本地代理异常，回退直链: ${(e && e.message) || e}`);
+        }
+      }
       const urls = [];
       if (pb.main) urls.push({ name: '主线', url: absUrl(pb.main) });
       if (pb.hevc && pb.hevc !== pb.main) urls.push({ name: 'H265', url: absUrl(pb.hevc) });
