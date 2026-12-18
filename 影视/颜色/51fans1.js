@@ -1,9 +1,33 @@
 // @name 51fans1
 // @author 宝宝巴士
-// @description 51fans1（51fans1.cc 站群，fg4 模板）视频采集：首页 / 173 个分类 / 搜索 / 详情 / 播放。分享页 #article-videos 的 data-url + data-cdnline 与页面 fg4CdnLines 拼出多路线 m3u8 直链（AES-128）
-// @version 1.1.0
+// @description 51fans1 站群（51fans1.cc fg4 模板 / 51fans1.com haijiao3 xqbj 模板）视频采集：自动识别模板，首页 / 分类 / 搜索 / 详情 / 播放
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/51fans1.js
 // @dependencies axios,cheerio
+
+/**
+ * 51fans1 v1.2.0（2026-12-18）
+ *
+ * 两套模板自动识别（detectTemplate）：
+ *  A. fg4（51fans1.cc，沙箱可达）
+ *     路由：/ 、/page/{n}/ 、/category/{slug}/{n}/ 、/search/{kw}/{n}/ 、/video/{id}/
+ *     卡片 article.fg4-card（广告 fg4-card--ad 跳过），img[data-cover]
+ *     详情 #article-videos[data-url][data-cdnline] + 内联 var fg4CdnLines
+ *  B. xqbj / haijiao3（51fans1.com，宿主可达、沙箱 TLS RST）
+ *     路由：/ 、/page/{n}/ 、/category/{slug}/page/{n}/ 、/search/{kw}/page/{n}/ 、/archives/{id}/
+ *     卡片 div.xqbj-list-rows（广告行含 .xqbj-list-rows-placard 跳过），
+ *          a[href="/archives/{id}/"][title] + h3.xqbj-list-rows-image-title，
+ *          img[z-image-loader-url]（值可能被反引号包裹）、.xqbj-list-rows-bottom-tags-text（播放量/日期）
+ *     分页 nav#van-pagination li#total a[href="/page/N/"]
+ *     详情 <h1> 标题、meta article:published_time / article:tag / description、
+ *          og:image 是 social-default.jpg 占位（不能用）→ 封面取正文首图 img[z-image-loader-url]
+ *          视频 <div class="dplayer" data-config='{"video":{"url":m3u8},"video_h265":{"url":m3u8}}'>
+ *          图文帖没有 dplayer → 无播放地址（正常）
+ *     12 个分类 slug：txwh/ztds/txfc/txyc/aidj/txzy/thtp/txll/txhl/txav/txdm/yczm
+ *
+ * stdout 守卫：宿主 Go 侧会把 stdout 首个 JSON 当响应解析（json: cannot unmarshal string），
+ * 故在 require 之前劫持 process.stdout.write / fs.writeSync / fs.write，日志信封或纯文本一律改走 stderr。
+ */
 
 /**
  * 51fans1 v1.1.0（2026-12-18 重写为真实模板 fg4）
@@ -25,6 +49,72 @@
  */
 
 'use strict';
+
+/* ---------------------------- stdout 守卫（必须在所有 require 之前） ----------------------------
+ * 宿主 Go 侧把 stdout 当响应解析（json: cannot unmarshal string into Go value of type
+ * models.SpiderHomeResponse）。SDK 日志若直接写 stdout 会污染响应，这里把日志信封 / 纯文本
+ * 一律改道 stderr，只有合法响应 JSON 才放行。
+ */
+(function () {
+  try {
+    if (process.stdout.__f51Guard) return;
+    process.stdout.__f51Guard = true;
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    const LOG_FIELDS = { level: 1, message: 1, msg: 1, time: 1, timestamp: 1, ts: 1, logger: 1, caller: 1, error: 1, stack: 1, data: 1, args: 1 };
+    const isLogEnv = (v) => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+      const keys = Object.keys(v);
+      if (!keys.length) return false;
+      if (!('level' in v) && !('message' in v) && !('msg' in v)) return false;
+      return keys.every((k) => !!LOG_FIELDS[k]);
+    };
+    const verdict = (text) => {
+      const t = String(text == null ? '' : text).trim();
+      if (!t) return 'log';
+      let v;
+      try { v = JSON.parse(t); } catch (e) {
+        return (t.charAt(0) === '{' || t.charAt(0) === '[') ? 'partial' : 'log';
+      }
+      if (v === null || typeof v !== 'object') return 'log';
+      if (isLogEnv(v)) return 'log';
+      return 'response';
+    };
+    let pending = '';
+    process.stdout.write = function (chunk, enc, cb) {
+      const text = String(chunk == null ? '' : chunk);
+      if (pending) {
+        pending += text;
+        if (verdict(pending) === 'partial') return origOut(chunk, enc, cb);
+        pending = '';
+        return origOut(chunk, enc, cb);
+      }
+      const v = verdict(text);
+      if (v === 'response') return origOut(chunk, enc, cb);
+      if (v === 'partial') { pending = text; return origOut(chunk, enc, cb); }
+      try { return origErr(chunk, enc, cb); } catch (e) { return true; }
+    };
+    try {
+      const fs = require('fs');
+      if (!fs.__f51Guard) {
+        fs.__f51Guard = true;
+        const owSync = fs.writeSync;
+        const ow = fs.write;
+        const isLogChunk = (d) => verdict(d) === 'log';
+        fs.writeSync = function (fd) {
+          const args = Array.prototype.slice.call(arguments);
+          if (fd === 1 && args.length > 1 && isLogChunk(args[1])) args[0] = 2;
+          return owSync.apply(fs, args);
+        };
+        fs.write = function (fd) {
+          const args = Array.prototype.slice.call(arguments);
+          if (fd === 1 && args.length > 1 && isLogChunk(args[1])) args[0] = 2;
+          return ow.apply(fs, args);
+        };
+      }
+    } catch (e) {}
+  } catch (e) {}
+})();
 
 let axios, cheerio;
 try { axios = require('axios'); } catch (_) { axios = null; }
@@ -50,7 +140,7 @@ try {
   runner = { run() {} };
 }
 
-const SCRIPT_VERSION = '1.1.0';
+const SCRIPT_VERSION = '1.2.0';
 const PREFIX = '[51fans1]';
 const DEFAULT_HOSTS = ['https://51fans1.cc', 'https://51fans1.com'];
 const UA = String(process.env.FANS1_UA || '').trim() || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -109,6 +199,58 @@ const CATEGORIES = [
 ];
 
 const CLASSES = [{ type_name: '最新', type_id: 'home' }].concat(CATEGORIES);
+
+/* haijiao3 / xqbj 模板（51fans1.com）的 12 个分类 slug */
+const CATEGORIES_XQ = [
+  { type_name: '网黄精选', type_id: 'txwh' },
+  { type_name: '主题合集', type_id: 'ztds' },
+  { type_name: '国产专栏', type_id: 'txfc' },
+  { type_name: '原创投稿', type_id: 'txyc' },
+  { type_name: 'AI短剧', type_id: 'aidj' },
+  { type_name: '成人综艺', type_id: 'txzy' },
+  { type_name: '探花大神', type_id: 'thtp' },
+  { type_name: '乱伦禁忌', type_id: 'txll' },
+  { type_name: '吃瓜黑料', type_id: 'txhl' },
+  { type_name: 'AV鉴赏', type_id: 'txav' },
+  { type_name: '里番动漫', type_id: 'txdm' },
+  { type_name: '官方公告板', type_id: 'yczm' },
+];
+const CLASSES_XQ = [{ type_name: '最新', type_id: 'home' }].concat(CATEGORIES_XQ);
+
+const CACHE_KEY_TPL = 'f51:tpl';
+let templateHint = '';
+
+/* ---------------------------- 模板识别 ---------------------------- */
+
+function detectTemplate(html) {
+  const s = str(html);
+  if (!s) return '';
+  if (/fg4-card|article-videos|fg4-detail|fg4CdnLines/.test(s)) return 'fg4';
+  if (/xqbj-list-rows|xqbj-container|class="dplayer"|van-pagination/.test(s)) return 'xqbj';
+  if (/\/archives\/\d+\//.test(s)) return 'xqbj';
+  return '';
+}
+
+async function currentTemplate() {
+  if (templateHint) return templateHint;
+  const c = str(await getCacheSafe(CACHE_KEY_TPL));
+  if (c) { templateHint = c; return c; }
+  return '';
+}
+
+async function rememberTemplate(html) {
+  const t = detectTemplate(html);
+  if (!t) return '';
+  if (t !== templateHint) {
+    templateHint = t;
+    await setCacheSafe(CACHE_KEY_TPL, t, 24 * 3600);
+  }
+  return t;
+}
+
+function classesByTemplate(tpl) {
+  return tpl === 'xqbj' ? CLASSES_XQ.slice() : CLASSES.slice();
+}
 
 /* ---------------------------- 基础工具 ---------------------------- */
 
@@ -209,7 +351,8 @@ function looksLikeSite(html) {
   if (!s) return false;
   const head = s.slice(0, 3000);
   if (/Attention Required|Just a moment|challenge-platform|请点击继续访问|Verify you are human/i.test(head)) return false;
-  return /fg4-card|article-videos|fg4-|51fans/i.test(s);
+  if (detectTemplate(s)) return true;
+  return /51fans/i.test(s);
 }
 
 async function getCacheSafe(key) {
@@ -231,6 +374,7 @@ async function fetchPath(path, tag) {
     const r = await httpGet(url);
     if (r.status === 200 && looksLikeSite(r.body)) {
       await setCacheSafe(CACHE_KEY_HOST, host, HOST_TTL);
+      await rememberTemplate(r.body);
       return { ok: true, host, url, html: r.body };
     }
     await log('warn', `fetch ${tag || path} ${host} status=${r.status}${r.error ? ' ' + r.error : ' len=' + str(r.body).length}`);
@@ -241,6 +385,16 @@ async function fetchPath(path, tag) {
 /* ---------------------------- 解析 ---------------------------- */
 
 function parsePageCount($, html) {
+  try {
+    const $total = $('#van-pagination #total a').first();
+    if ($total.length) {
+      const th = str($total.attr('href'));
+      const mt = th.match(/\/page\/(\d+)/) || th.match(/[?&]page=(\d+)/);
+      if (mt) return Math.max(1, Number(mt[1]));
+      const tv = str($total.text()).trim();
+      if (/^\d+$/.test(tv)) return Math.max(1, Number(tv));
+    }
+  } catch (e) {}
   try {
     const info = $('.page-info').first().text();
     const m = str(info).match(/(\d+)\s*\/\s*(\d+)/);
@@ -258,7 +412,8 @@ function parsePageCount($, html) {
     let mx = 1;
     $('a[href]').each((_, el) => {
       const href = str($(el).attr('href'));
-      const m = href.match(/\/(?:page|search\/[^/]+|category\/[^/]+)\/(\d+)\/?$/);
+      const m = href.match(/\/(?:page|search\/[^/]+|category\/[^/]+)\/(\d+)\/?$/)
+        || href.match(/\/page\/(\d+)\/?$/);
       if (m) mx = Math.max(mx, Number(m[1]));
     });
     return mx;
@@ -268,6 +423,56 @@ function parsePageCount($, html) {
 }
 
 function parseCards(html, host) {
+  const tpl = detectTemplate(html);
+  if (tpl === 'xqbj') {
+    const x = parseCardsXq(html, host);
+    if (x.length) return x;
+  }
+  const fg = parseCardsFg4(html, host);
+  if (fg.length) return fg;
+  return parseCardsXq(html, host);
+}
+
+function parseCardsXq(html, host) {
+  const out = [];
+  const seen = new Set();
+  if (!cheerio) return out;
+  let $;
+  try { $ = cheerio.load(str(html)); } catch (e) { return out; }
+  $('.xqbj-list-rows').each((_, el) => {
+    try {
+      const $el = $(el);
+      if ($el.find('.xqbj-list-rows-placard').length) return;
+      const $a = $el.find('a[href*="/archives/"]').first();
+      const href = str($a.attr('href'));
+      const m = href.match(/\/archives\/(\d+)/);
+      if (!m) return;
+      const id = m[1];
+      if (seen.has(id)) return;
+      seen.add(id);
+      const $img = $el.find('img').first();
+      let title = clean(decodeHtml($a.attr('title') || $el.find('h3').first().text() || $img.attr('alt') || ''));
+      let pic = str($img.attr('z-image-loader-url') || $img.attr('src') || $img.attr('data-src') || '').replace(/`/g, '').trim();
+      if (/loading\.(gif|jpg|png)|data:image/i.test(pic) || /^\{\{/.test(pic)) pic = '';
+      const texts = [];
+      $el.find('.xqbj-list-rows-bottom-tags-text').each((_, t) => {
+        const x = clean($(t).text());
+        if (x) texts.push(x);
+      });
+      const views = texts.find((t) => /^[\d.]+[KkMm万亿]?\+?$/.test(t) && /[KkMm万亿+]/.test(t)) || '';
+      const date = texts.find((t) => /^\d{1,2}-\d{1,2}$/.test(t) || /\d{4}年\d{1,2}月\d{1,2}日/.test(t)) || '';
+      out.push({
+        vod_id: id,
+        vod_name: title || ('51fans_' + id),
+        vod_pic: absUrl(pic, host),
+        vod_remarks: [date, views].filter(Boolean).join(' · '),
+      });
+    } catch (e) {}
+  });
+  return out;
+}
+
+function parseCardsFg4(html, host) {
   const out = [];
   const seen = new Set();
   if (!cheerio) return out;
@@ -368,6 +573,51 @@ function parseDetail(html, host, id) {
   return res;
 }
 
+function parseDetailXq(html, host, id) {
+  const res = { title: '', desc: '', tags: [], date: '', duration: '', views: '', pic: '', plays: [], media: '', lines: [], id };
+  if (!cheerio) return res;
+  let $;
+  try { $ = cheerio.load(str(html)); } catch (e) { return res; }
+  res.title = clean(decodeHtml($('h1').first().text() || $('meta[property="og:title"]').attr('content') || ''));
+  res.title = res.title.replace(/\s*\|\s*51fans\s*$/i, '');
+  res.desc = clean(decodeHtml($('meta[name="description"]').attr('content') || ''));
+  const pub = str($('meta[property="article:published_time"]').attr('content') || $('meta[name="article:published_time"]').attr('content') || '');
+  if (pub) res.date = pub.slice(0, 10);
+  if (!res.date) {
+    const m = str(html).match(/发帖时间[：:]\s*(\d{4}-\d{2}-\d{2})/);
+    if (m) res.date = m[1];
+  }
+  const tagStr = str($('meta[property="article:tag"]').attr('content') || $('meta[name="article:tag"]').attr('content') || '');
+  if (tagStr) res.tags = tagStr.split(/[,，]/).map((s) => clean(s)).filter(Boolean);
+  $('.dplayer').each((_, el) => {
+    try {
+      const raw = str($(el).attr('data-config') || '').trim();
+      if (!raw) return;
+      const cfg = JSON.parse(raw);
+      const add = (u, name) => {
+        u = str(u || '').trim();
+        if (!u) return;
+        if (res.plays.some((p) => p.url === u)) return;
+        res.plays.push({ url: u, name: name || ('线路' + (res.plays.length + 1)) });
+      };
+      if (cfg && cfg.video && cfg.video.url) add(cfg.video.url, '播放线路1');
+      if (cfg && cfg.video_h265 && cfg.video_h265.url) add(cfg.video_h265.url, 'H265');
+    } catch (e) {}
+  });
+  let ogimg = str($('meta[property="og:image"]').attr('content') || '');
+  if (/social-default/i.test(ogimg)) ogimg = '';
+  if (!ogimg) {
+    $('img').each((_, el) => {
+      if (ogimg) return;
+      const u = str($(el).attr('z-image-loader-url') || $(el).attr('src') || '').replace(/`/g, '').trim();
+      if (!u || /^\{|avatar|loading\.|data:/i.test(u)) return;
+      if (/^https?:\/\//i.test(u) || u.startsWith('/')) ogimg = u;
+    });
+  }
+  res.pic = ogimg ? absUrl(ogimg, host) : '';
+  return res;
+}
+
 async function lookupCover(host, id, title) {
   if (!title) return '';
   const cacheKey = 'f51:cover:' + id;
@@ -425,9 +675,10 @@ async function home(params) {
   const page = Math.max(1, Number(pick(params, ['page', 'pg']) || 1) || 1);
   const path = page > 1 ? `/page/${page}/` : '/';
   const r = await fetchPath(path, 'home');
+  const tpl = detectTemplate(r.html) || await currentTemplate();
   if (!r.ok) {
     await log('error', `home 失败 hosts=${hosts().join(',')}`);
-    return { class: CLASSES.slice(), page, pagecount: 0, limit: PAGE_SIZE, total: 0, list: [] };
+    return { class: classesByTemplate(tpl), page, pagecount: 0, limit: PAGE_SIZE, total: 0, list: [] };
   }
   let list = [];
   let pagecount = 1;
@@ -435,11 +686,11 @@ async function home(params) {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
-    await log('info', `home v=${SCRIPT_VERSION} host=${r.host} page=${page} list=${list.length} pagecount=${pagecount}`);
+    await log('info', `home v=${SCRIPT_VERSION} host=${r.host} tpl=${tpl} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `home 解析失败: ${e && e.message || e}`);
   }
-  return { class: CLASSES.slice(), page, pagecount, limit: PAGE_SIZE, total: pagecount * PAGE_SIZE, list };
+  return { class: classesByTemplate(tpl), page, pagecount, limit: PAGE_SIZE, total: pagecount * PAGE_SIZE, list };
 }
 
 async function category(params) {
@@ -450,18 +701,26 @@ async function category(params) {
     const h = await home({ page });
     return { page, pagecount: h.pagecount, limit: PAGE_SIZE, total: h.total, list: h.list };
   }
-  const path = page > 1 ? `/category/${encodeURIComponent(tid)}/${page}/` : `/category/${encodeURIComponent(tid)}/`;
-  const r = await fetchPath(path, 'category');
+  const tpl = await currentTemplate();
+  const base = `/category/${encodeURIComponent(tid)}/`;
+  const pageXq = page > 1 ? `${base}page/${page}/` : base;
+  const pageFg = page > 1 ? `${base}${page}/` : base;
+  let r = { ok: false, host: hosts()[0], html: '' };
+  for (const p of (tpl === 'xqbj' ? [pageXq, pageFg] : [pageFg, pageXq])) {
+    const x = await fetchPath(p, 'category');
+    if (x.ok) { r = x; break; }
+  }
   if (!r.ok) {
     await log('error', `category 失败 id=${tid} page=${page}`);
     return { page, pagecount: 0, limit: PAGE_SIZE, total: 0, list: [] };
   }
+  const tplUsed = detectTemplate(r.html) || tpl;
   let list = [], pagecount = 1;
   try {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
-    await log('info', `category id=${tid} page=${page} list=${list.length} pagecount=${pagecount}`);
+    await log('info', `category v=${SCRIPT_VERSION} id=${tid} tpl=${tplUsed} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `category 解析失败: ${e && e.message || e}`);
   }
@@ -473,18 +732,26 @@ async function search(params) {
   const kw = clean(pick(params, ['keyword', 'wd', 'q', 'kw', 'search', 'key']));
   const page = Math.max(1, Number(pick(params, ['page', 'pg']) || 1) || 1);
   if (!kw) return { page, pagecount: 0, limit: PAGE_SIZE, total: 0, list: [] };
-  const path = page > 1 ? `/search/${encodeURIComponent(kw)}/${page}/` : `/search/${encodeURIComponent(kw)}/`;
-  const r = await fetchPath(path, 'search');
+  const tpl = await currentTemplate();
+  const base = `/search/${encodeURIComponent(kw)}/`;
+  const pageXq = page > 1 ? `${base}page/${page}/` : base;
+  const pageFg = page > 1 ? `${base}${page}/` : base;
+  let r = { ok: false, host: hosts()[0], html: '' };
+  for (const p of (tpl === 'xqbj' ? [pageXq, pageFg] : [pageFg, pageXq])) {
+    const x = await fetchPath(p, 'search');
+    if (x.ok) { r = x; break; }
+  }
   if (!r.ok) {
     await log('error', `search 失败 kw=${kw} page=${page}`);
     return { page, pagecount: 0, limit: PAGE_SIZE, total: 0, list: [] };
   }
+  const tplUsed = detectTemplate(r.html) || tpl;
   let list = [], pagecount = 1;
   try {
     const $ = cheerio.load(r.html);
     pagecount = parsePageCount($, r.html);
     list = parseCards(r.html, r.host);
-    await log('info', `search kw=${kw} page=${page} list=${list.length} pagecount=${pagecount}`);
+    await log('info', `search v=${SCRIPT_VERSION} kw=${kw} tpl=${tplUsed} page=${page} list=${list.length} pagecount=${pagecount}`);
   } catch (e) {
     await log('error', `search 解析失败: ${e && e.message || e}`);
   }
@@ -498,29 +765,44 @@ async function detail(params) {
     await log('warn', 'detail 缺少 id');
     return { list: [] };
   }
-  const r = await fetchPath(`/video/${encodeURIComponent(id)}/`, 'detail');
+  const tplNow = await currentTemplate();
+  const paths = tplNow === 'xqbj'
+    ? [`/archives/${encodeURIComponent(id)}/`, `/video/${encodeURIComponent(id)}/`]
+    : [`/video/${encodeURIComponent(id)}/`, `/archives/${encodeURIComponent(id)}/`];
+  let r = { ok: false, host: hosts()[0], url: '', html: '' };
+  for (const p of paths) {
+    const x = await fetchPath(p, 'detail');
+    if (x.ok) { r = x; break; }
+  }
   if (!r.ok) {
     await log('error', `detail 失败 id=${id}`);
     return { list: [] };
   }
+  const tplUsed = detectTemplate(r.html) || tplNow;
   let d;
   try {
-    d = parseDetail(r.html, r.host, id);
+    d = tplUsed === 'xqbj' ? parseDetailXq(r.html, r.host, id) : parseDetail(r.html, r.host, id);
   } catch (e) {
     await log('error', `detail 解析失败 id=${id}: ${e && e.message || e}`);
     return { list: [] };
   }
+  const plays = Array.isArray(d.plays) ? d.plays : [];
+  const noPlay = tplUsed === 'xqbj' ? !plays.length : !d.media;
   const badTitle = /抱歉，您访问的页面出错了|页面不存在|404/.test(d.title || '');
-  const noPlay = !d.media;
   if (badTitle && noPlay) {
     await log('warn', `detail id=${id} 页面无效 title="${d.title}"`);
     return { list: [] };
   }
-  let pic = '';
-  try { pic = await lookupCover(r.host, id, d.title); } catch (e) {}
+  let pic = str(d.pic || '');
+  if (!pic) { try { pic = await lookupCover(r.host, id, d.title); } catch (e) {} }
   const sources = [];
-  const lines = d.lines.slice();
-  if (d.media) {
+  if (tplUsed === 'xqbj') {
+    plays.forEach((p, i) => {
+      const playId = encodePlayId({ u: p.url, n: p.name, h: r.host });
+      sources.push({ name: p.name || `线路${i + 1}`, episodes: [{ name: '正片', playId }] });
+    });
+  } else if (d.media) {
+    const lines = d.lines.slice();
     lines.forEach((ln, i) => {
       const url = /^https?:\/\//i.test(d.media) ? d.media : (ln.base.replace(/\/+$/, '') + '/' + d.media.replace(/^\/+/, ''));
       const playId = encodePlayId({ u: url, n: ln.name, h: r.host });
@@ -537,14 +819,14 @@ async function detail(params) {
     vod_name: d.title || ('51fans_' + id),
     vod_pic: pic,
     vod_content: d.desc,
-    vod_tags: d.tags.join(','),
+    vod_tags: (d.tags || []).join(','),
     vod_year: d.date,
-    vod_remarks: [d.duration, d.views].filter(Boolean).join(' · '),
+    vod_remarks: [d.duration || d.date, d.views].filter(Boolean).join(' · '),
     vod_play_from: sources.map((s) => s.name).join('$$$'),
     vod_play_url: sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$'),
     vod_play_sources: sources,
   };
-  await log('info', `detail id=${id} title="${item.vod_name}" pic=${item.vod_pic ? 'yes' : 'no'} sources=${sources.length}`);
+  await log('info', `detail v=${SCRIPT_VERSION} id=${id} tpl=${tplUsed} title="${item.vod_name}" pic=${item.vod_pic ? 'yes' : 'no'} sources=${sources.length}`);
   return { list: [item] };
 }
 
