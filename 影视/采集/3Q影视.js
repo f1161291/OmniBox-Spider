@@ -1,13 +1,15 @@
 // @name 3Q影视
 // @author W.Q, @wujiwanmei, @lucky_TJQ, tcxp, @shortai, 梦
-// @description 刮削：支持，弹幕：支持，嗅探：支持
+// @description 刮削：支持，弹幕：支持，嗅探：支持（多多影视 dduotv01.top）
 // @dependencies: axios, crypto
-// @version 1.1.2
+// @version 1.1.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/3Q影视.js
 
 /**
  * ============================================================================
  * 多多追剧（已移除发布页动态发现，固定使用内置域名池（翻墙直连））
+ * 2026-12 适配 dduotv01.top：站点 web-sign 已变化，改为自动从首页 index bundle 刷新（456/457/458 自动重试）；
+ *             play 不再返回 header，避免 OmniBox 前端 proxy-play 的 30 秒超时与相对 m3u8/KEY 解析问题。
  * 刮削：支持
  * 弹幕：支持
  * 嗅探：支持
@@ -27,6 +29,7 @@ const https = require("https");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const OmniBox = require("omnibox_sdk");
 
 // ========== 全局配置 ==========
@@ -39,13 +42,17 @@ const HOST_PROBE_TIMEOUT = 8000;
 let ACTIVE_HOST = HOST_CANDIDATES[0];
 let ensureActiveHostPromise = null;
 
+// 站点前端签名（首页 bundle 硬编码）；站点发版后会变化，遇到 456/457/458 时自动从 bundle 刷新
+const SITE_CLIENT_FALLBACK = '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a';
+const SITE_SIGN_FALLBACK = 'ddtvf65f3a83d8d9ad6f';
+
 const config = {
     wasmCacheFile: 'duoduo.wasm',
     headers: {
         'User-Agent': UA,
         'Accept': 'application/json',
-        'X-Client': '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
-        'web-sign': 'ddtvf65f3a83d6d9ad6f',
+        'X-Client': SITE_CLIENT_FALLBACK,
+        'web-sign': SITE_SIGN_FALLBACK,
         'accept-language': 'zh-CN,zh;q=0.9'
     }
 };
@@ -121,6 +128,22 @@ async function probeHost(host) {
         logInfo('域名探测返回非 JSON', { host });
         return false;
     } catch (error) {
+        const status = error?.response?.status;
+        if (status === 456 || status === 457 || status === 458) {
+            logInfo('域名探测命中签名失效，尝试刷新站点签名', { status });
+            if (await refreshSiteCredentials()) {
+                try {
+                    const retryText = await requestTextAbsolute(`${host}/api.php/web/index/home`, {
+                        timeout: HOST_PROBE_TIMEOUT,
+                        headers: config.headers
+                    });
+                    const retryJson = typeof retryText === 'string' ? JSON.parse(retryText) : retryText;
+                    if (retryJson && retryJson.data) return true;
+                } catch (retryError) {
+                    logInfo('域名探测重试失败', { host, error: retryError.message });
+                }
+            }
+        }
         logInfo('域名探测失败', { host, error: error.message });
         return false;
     }
@@ -196,7 +219,23 @@ async function apiGet(url) {
             ACTIVE_HOST = normalizeHost(host);
             await ensureActiveHost(ACTIVE_HOST);
             const target = url.startsWith('/') ? `${ACTIVE_HOST}${url}` : `${ACTIVE_HOST}/${url}`;
-            const response = await _http.get(target, { headers: { ...config.headers, referer: `${ACTIVE_HOST}/` } });
+            const requestHeaders = () => ({ ...config.headers, referer: `${ACTIVE_HOST}/` });
+            let response;
+            try {
+                response = await _http.get(target, { headers: requestHeaders() });
+            } catch (error) {
+                const status = error?.response?.status;
+                if (status === 456 || status === 457 || status === 458) {
+                    logInfo('站点签名失效，尝试自动刷新后重试', { status });
+                    if (await refreshSiteCredentials()) {
+                        response = await _http.get(target, { headers: requestHeaders() });
+                    } else {
+                        throw error;
+                    }
+                } else {
+                    throw error;
+                }
+            }
             if (response?.data?.code === 408) {
                 response.data = { code: 200, msg: response.data.msg || 'success', data: [] };
             }
@@ -207,6 +246,65 @@ async function apiGet(url) {
         }
     }
     throw lastError || new Error(`请求失败: ${url}`);
+}
+
+let signRefreshPromise = null;
+
+/**
+ * 站点签名（X-Client / web-sign）会随前端发版变化。
+ * 从首页 HTML → assets/index-*.js → 提取签名并更新 config.headers。
+ */
+async function refreshSiteCredentials() {
+    if (signRefreshPromise) return signRefreshPromise;
+    signRefreshPromise = (async () => {
+        try {
+            const base = getCurrentHost();
+            const html = String(await requestTextAbsolute(`${base}/`, { timeout: 10000 }) || '');
+            const bundle = html.match(/src=["']([^"']*assets\/index-[^"']+\.js)["']/i);
+            if (!bundle) {
+                logInfo('站点签名刷新失败：首页未找到 index bundle');
+                return false;
+            }
+            const jsUrl = new URL(bundle[1], `${base}/`).toString();
+            const js = String(await requestTextAbsolute(jsUrl, { timeout: 15000 }) || '');
+
+            let client = '';
+            let sign = '';
+            const pair = js.match(/"X-Client"\s*:\s*"([^"]+)"[\s\S]{0,120}?=\s*"([^"]+)"/);
+            if (pair) {
+                client = pair[1];
+                sign = pair[2];
+            }
+            if (!sign) {
+                const use = js.match(/["']web-sign["']\]?\s*=\s*([A-Za-z_$][\w$]*)/);
+                if (use) {
+                    const re = new RegExp("\\b" + use[1].replace(/\$/g, "\\$") + "\\s*=\\s*\"([^\"]+)\"");
+                    const hit = js.match(re);
+                    if (hit) sign = hit[1];
+                }
+            }
+
+            if (!sign && !client) {
+                logInfo('站点签名刷新失败：bundle 未匹配到签名');
+                return false;
+            }
+            if (client) config.headers['X-Client'] = client;
+            if (sign) config.headers['web-sign'] = sign;
+            logInfo('站点签名已刷新', {
+                client: client ? client.slice(0, 8) + '…' : '未变',
+                sign: sign ? sign.slice(0, 8) + '…' : '未变'
+            });
+            return true;
+        } catch (error) {
+            logError('站点签名刷新失败', error);
+            return false;
+        }
+    })();
+    try {
+        return await signRefreshPromise;
+    } finally {
+        signRefreshPromise = null;
+    }
 }
 
 async function sniffPlayUrl(playUrl) {
@@ -622,11 +720,13 @@ async function initWasm() {
     wasmInitPromise = (async () => {
         try {
             // 尝试多个可能的 WASM 文件路径
-            const possiblePaths = [
-                path.join(__dirname, config.wasmCacheFile),
-                '/www/wwwroot/vodspider/vod/routes/duoduo.wasm',
-                '/tmp/duoduo.wasm'
-            ];
+            const possiblePaths = [path.join(os.tmpdir(), config.wasmCacheFile)];
+            try {
+                if (typeof __dirname === 'string' && __dirname) {
+                    possiblePaths.unshift(path.join(__dirname, config.wasmCacheFile));
+                }
+            } catch (e) { }
+            possiblePaths.push('/www/wwwroot/vodspider/vod/routes/duoduo.wasm', '/tmp/duoduo.wasm');
 
             let wasmBuf = null;
 
@@ -648,7 +748,10 @@ async function initWasm() {
                     { timeout: 30000, responseType: 'arraybuffer' }
                 ));
                 try {
-                    fs.writeFileSync(path.join(__dirname, config.wasmCacheFile), wasmBuf);
+                    const cachePath = (typeof __dirname === 'string' && __dirname)
+                        ? path.join(__dirname, config.wasmCacheFile)
+                        : path.join(os.tmpdir(), config.wasmCacheFile);
+                    fs.writeFileSync(cachePath, wasmBuf);
                     logInfo('WASM 文件已缓存到本地');
                 } catch (e) {
                     logError('WASM 文件缓存失败', e);
@@ -1725,7 +1828,6 @@ async function play(params) {
 
         let finalUrl = raw_url;
         let parseFlag = 0;
-        let playHeader = PLAY_HEADERS;
 
         // 1. 如果已经是 HTTP URL
         if (isHttpUrl(raw_url)) {
@@ -1745,8 +1847,7 @@ async function play(params) {
                 // 解码失败，返回空地址
                 return {
                     urls: [{ name: "多多追剧", url: "" }],
-                    parse: 0,
-                    header: PLAY_HEADERS
+                    parse: 0
                 };
             }
         }
@@ -1756,7 +1857,6 @@ async function play(params) {
             const sniffed = await sniffPlayUrl(finalUrl);
             if (sniffed && sniffed.url) {
                 finalUrl = sniffed.url;
-                playHeader = sniffed.header || PLAY_HEADERS;
                 parseFlag = 0;
                 logInfo(`嗅探成功: ${finalUrl.substring(0, 80)}...`);
             } else if (!needsParser(finalUrl)) {
@@ -1765,10 +1865,11 @@ async function play(params) {
         }
 
         // 构建播放响应
+        // 不返回 header：OmniBox 前端仅在 header 非空时才走 /api/spider-source/proxy-play 代理（单请求 30 秒超时），
+        // 直连可避免代理超时与相对分片 / 相对 KEY 解析问题（各线路 CDN 实测均允许跨域直连）。
         const playResponse = {
             urls: [{ name: "多多追剧", url: finalUrl }],
-            parse: parseFlag,
-            header: playHeader
+            parse: parseFlag
         };
 
         // ========== 弹幕匹配 ========== 
@@ -1793,8 +1894,7 @@ async function play(params) {
         logError("播放解析失败", error);
         return {
             urls: [{ name: "多多追剧", url: "" }],
-            parse: 0,
-            header: PLAY_HEADERS
+            parse: 0
         };
     }
 }
