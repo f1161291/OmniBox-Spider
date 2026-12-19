@@ -1,18 +1,18 @@
 // 红果短剧 Web（App API 版）：提取自 sunnysky123/hongguo-web 的 Node.js 实现
 // （纯 JS 接口签名 thl-sign + 匿名播放设备注册 + CENC 解密 MP4），单文件打包为 OmniBox 源。
 // 不依赖仓库里的任何红果脚本，也不需要另外启动 hongguo-web 服务；播放走脚本内同进程
-// 起的本地 /stream 服务（默认 0.0.0.0:10011，Range 支持，CENC 解密后输出可播 mp4）。
+// 起的本地 /stream 服务（默认 127.0.0.1:10001，Range 支持，CENC 解密后输出可播 mp4）。
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.0.1
+// @version 1.0.2
 // @description 红果短剧 App 官方接口版：首页推荐 / 最新 / 榜单 / 筛选 / 搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
-//   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10011（被占用自动换端口；设为 0 随机）
+//   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10001（被占用自动换端口；设为 0 随机）
 //   HONGGUO_WEB_HOST        本地流服务监听地址，默认 127.0.0.1（只监听回环，不对外暴露端口）；设 0.0.0.0 才放开所有网卡
 //   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（跨机/TVBox 播放时设它，脚本会自动改为监听 0.0.0.0 并把它写进播放 URL）
-//   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10011
+//   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10001
 //   HOST_IP                 同上（兼容旧脚本的 HOST_IP 变量）
 //   HONGGUO_HOST            上游 API 域名覆盖，默认 api5-normal-sinfonlinea.fqnovel.com
 //   HG_DEVICE_ID            匿名设备 ID 覆盖（16 位数字，默认首次运行随机生成并落盘到系统临时目录）
@@ -7979,7 +7979,7 @@ function __hgEnsureServer() {
     __hgBindHost = host;
     const portRaw = __hgEnv(['HONGGUO_WEB_PORT']);
     let base = parseInt(portRaw, 10);
-    if (!isFinite(base) || base < 0 || base > 65535) base = 10011;
+    if (!isFinite(base) || base < 0 || base > 65535) base = 10001;
 
     for (let i = 0; i < 10; i++) {
       const port = base + i;
