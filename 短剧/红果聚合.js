@@ -1,7 +1,7 @@
 // @name 红果聚合
 // @author 宝宝巴士
 // @description 红果短剧聚合源（适配 open-apex-drama 项目）：数据内核为 openhongguo SDK（Go/WASM，与 ApexDrama 客户端同源），匿名设备免登录；首页多频道+榜单+上新、分类(筛选/榜单/上新/频道)、搜索、详情(分集/多季)、播放(m3u8/mp4直链)；播放受红果服务端匿名额度限制，受限时回退嗅探。
-// @version 1.0.5
+// @version 1.0.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果聚合.js
 // @dependencies openhongguo
 
@@ -71,6 +71,14 @@ function log(level, msg) {
   try { process.stderr.write(`[${level}] ${PREFIX} ${msg}\n`); } catch (_) {}
 }
 function text(v, d = '') { return v == null ? d : String(v).trim() || d; }
+
+// 进程内缓存 + 请求超时（home/detail 重、SDK 每次调用重新加载很慢）
+const CACHE_TTL = Math.max(0, Number(process.env.HGJU_CACHE_TTL || 600) || 600) * 1000;
+const REQ_TIMEOUT = Math.max(3000, Number(process.env.HGJU_REQ_TIMEOUT || 12000) || 12000);
+const _cache = new Map();
+function cacheGet(key) { const h = _cache.get(key); if (!h) return null; if (Date.now() > h.exp) { _cache.delete(key); return null; } return h.value; }
+function cacheSet(key, value) { if (!CACHE_TTL) return; _cache.set(key, { value, exp: Date.now() + CACHE_TTL }); if (_cache.size > 200) _cache.delete(_cache.keys().next().value); }
+function withTimeout(promise, ms, label) { return Promise.race([promise, new Promise((_, rj) => setTimeout(() => rj(new Error(`${label} 超时 ${ms}ms`)), ms))]); }
 
 /* ---------------- SDK 加载（ESM/WASM 单例） ---------------- */
 let _sdkPromise = null;
@@ -174,25 +182,18 @@ function seriesPageResult(page, pageNo) {
 
 async function home(params, context) {
   const p = params || {};
+  const ck = 'home:recommend';
+  const cached = cacheGet(ck);
+  if (cached) { log('info', `home 命中缓存 list=${cached.list.length}`); return cached; }
   try {
     const { client } = await getSDK();
     const list = [];
-    // 推荐频道主列表
+    // 只拉推荐频道 1 次：实测红果匿名设备对并发/多次 discover 会返回空或叠加到 20~37 秒超时，
+    // 其余频道作为分类入口由 category 按需加载；结果缓存 10 分钟。
     try {
-      const feed = await client.discover({ channel: '' });
+      const feed = await withTimeout(client.discover({ channel: '' }), REQ_TIMEOUT, 'home discover');
       for (const s of (feed.items || [])) list.push(vodFromSeries(s));
     } catch (e) { log('error', `home discover: ${e.message}`); }
-    // 真人剧/漫剧各取一屏（去重）
-    const seen = new Set(list.map((x) => x.vod_id));
-    for (const ch of ['真人剧', '漫剧', '电影']) {
-      try {
-        const feed = await client.discover({ channel: ch });
-        for (const s of (feed.items || [])) {
-          const v = vodFromSeries(s);
-          if (v.vod_id && !seen.has(v.vod_id)) { seen.add(v.vod_id); list.push(v); }
-        }
-      } catch (_) {}
-    }
     // filters 必须按 class 的 type_id 索引，否则宿主筛选按钮渲染异常。
     const filters = {};
     filters.filter = [{
@@ -209,7 +210,7 @@ async function home(params, context) {
       key: 'date', name: '日期', init: '', value: [{ name: '今天', value: '' }],
     }];
     log('info', `home list=${list.length}`);
-    return {
+    const result = {
       class: [
         ...CHANNELS.map((c) => ({ type_id: `ch_${c.id}`, type_name: c.name })),
         { type_id: 'filter', type_name: '短剧筛选' },
@@ -219,6 +220,8 @@ async function home(params, context) {
       filters,
       page: 1, pagecount: 1, total: list.length, limit: PAGE_SIZE, list,
     };
+    if (list.length) cacheSet(ck, result);
+    return result;
   } catch (e) {
     log('error', `home 失败: ${e.message}`);
     return { class: [], filters: {}, page: 1, pagecount: 0, total: 0, limit: PAGE_SIZE, list: [] };
@@ -366,6 +369,9 @@ async function detail(params, context) {
   const p = (typeof params === 'string') ? { videoId: params } : (params || {});
   const sid = text(p.videoId || p.vod_id || p.id);
   if (!sid) return { list: [] };
+  const dck = 'detail:' + sid;
+  const dcached = cacheGet(dck);
+  if (dcached) { log('info', `detail ${sid} 命中缓存`); return dcached; }
   try {
     const { client } = await getSDK();
     let series = null;
@@ -392,7 +398,9 @@ async function detail(params, context) {
     vod.vod_play_url = sources.map((s) => s.episodes.map((e) => `${e.name}$${e.playId}`).join('#')).join('$$$');
     vod.vod_play_sources = sources;
     log('info', `detail ${sid} title="${vod.vod_name.slice(0, 30)}" episodes=${episodes.length}`);
-    return { list: [vod] };
+    const dresult = { list: [vod] };
+    if (episodes.length) cacheSet(dck, dresult);
+    return dresult;
   } catch (e) {
     log('error', `detail ${sid} 失败: ${e.message}`);
     return { list: [] };
