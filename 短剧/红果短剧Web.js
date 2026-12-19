@@ -5,13 +5,13 @@
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.0.0
+// @version 1.0.1
 // @description 红果短剧 App 官方接口版：首页推荐 / 最新 / 榜单 / 筛选 / 搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
 //   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10011（被占用自动换端口；设为 0 随机）
-//   HONGGUO_WEB_HOST        本地流服务监听地址，默认 0.0.0.0
-//   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（跨机/TVBox 播放时给浏览器用），默认取宿主请求的 host 或本机局域网 IP
+//   HONGGUO_WEB_HOST        本地流服务监听地址，默认 127.0.0.1（只监听回环，不对外暴露端口）；设 0.0.0.0 才放开所有网卡
+//   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（跨机/TVBox 播放时设它，脚本会自动改为监听 0.0.0.0 并把它写进播放 URL）
 //   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10011
 //   HOST_IP                 同上（兼容旧脚本的 HOST_IP 变量）
 //   HONGGUO_HOST            上游 API 域名覆盖，默认 api5-normal-sinfonlinea.fqnovel.com
@@ -7779,6 +7779,7 @@ async function search(params, context) {
 let __hgServer = null;        // http.Server（本进程起的）
 let __hgServerPort = 0;       // 已就绪端口（或复用的外部本脚本实例端口）
 let __hgServerStarting = null;
+let __hgBindHost = '';       // 实际监听地址（用于决定对外 URL 用回环还是宿主主机名）
 
 function __hgDetectLanIp() {
   try {
@@ -7799,6 +7800,16 @@ function __hgDetectLanIp() {
     }
   } catch (_) {}
   return '127.0.0.1';
+}
+
+function __hgExplicitPublic() {
+  /* 用户显式要求外部可访问（或整段基址覆盖）时，才放开监听地址 */
+  return __hgEnv(['HONGGUO_WEB_PUBLIC_HOST', 'HONGGUO_WEB_HOSTNAME', 'HONGUO_WEB_PUBLIC_HOST', 'HONGGUO_HOST_IP', 'HOST_IP', 'HONGGUO_WEB_BASE']) !== '';
+}
+
+function __hgIsLoopback(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
 function __hgStreamHost(context) {
@@ -7828,7 +7839,13 @@ function __hgStreamHost(context) {
 function __hgStreamBase(context, port) {
   const envBase = __hgEnv(['HONGGUO_WEB_BASE']);
   if (envBase !== '') return envBase.replace(/\/+$/, '');
-  let host = __hgStreamHost(context);
+  let host = '';
+  if (!__hgExplicitPublic() && __hgBindHost !== '' && __hgIsLoopback(__hgBindHost)) {
+    /* 默认只监听回环：对外地址也只能是回环（浏览器与脚本同机） */
+    host = '127.0.0.1';
+  } else {
+    host = __hgStreamHost(context);
+  }
   if (host.indexOf(':') >= 0 && host.indexOf('[') < 0) host = '[' + host + ']';
   return 'http://' + host + ':' + port;
 }
@@ -7957,7 +7974,9 @@ function __hgEnsureServer() {
   if (__hgServerStarting) return __hgServerStarting;
 
   __hgServerStarting = (async function () {
-    const host = __hgEnv(['HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN']) || '0.0.0.0';
+    const hostEnv = __hgEnv(['HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN']);
+    const host = hostEnv !== '' ? hostEnv : (__hgExplicitPublic() ? '0.0.0.0' : '127.0.0.1');
+    __hgBindHost = host;
     const portRaw = __hgEnv(['HONGGUO_WEB_PORT']);
     let base = parseInt(portRaw, 10);
     if (!isFinite(base) || base < 0 || base > 65535) base = 10011;
@@ -7975,7 +7994,7 @@ function __hgEnsureServer() {
         __hgServer = srv;
         __hgServerPort = realPort;
         try { srv.unref(); } catch (_) {}
-        hgLog('info', 'stream', 'listening ' + host + ':' + realPort + ' path=/stream');
+        hgLog('info', 'stream', 'listening ' + host + ':' + realPort + (__hgIsLoopback(host) ? ' (localhost only)' : (host === '0.0.0.0' || host === '::' ? ' (all interfaces)' : '')) + ' path=/stream');
         return realPort;
       } catch (e) {
         if (e && e.code === 'EADDRINUSE') {
