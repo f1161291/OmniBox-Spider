@@ -1,7 +1,7 @@
 /**
  * @name 爱豆 (aida5)
- * @version 1.6.6
- * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）；v1.6.6 修复视频加载不出来：站点按 UA 分流，移动 UA（Android/iOS）请求 /api/m3u8/ 与全站一律 404、curl/okhttp/Java 类 UA 被挂起（tarpit），宿主网页播放器带着浏览器自己的 UA 无法取到清单 → 脚本内起本地 m3u8 中转（服务端用桌面 UA 取清单回发，分片 URL 不做 UA 校验无需中转）；默认按宿主转发来的 UA 自动判断（移动/抓取 UA → 中转，桌面 UA → 直链），UA 未知时也走中转
+ * @version 1.6.7
+ * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）；v1.6.6 修复视频加载不出来：站点按 UA 分流，移动 UA（Android/iOS）请求 /api/m3u8/ 与全站一律 404、curl/okhttp/Java 类 UA 被挂起（tarpit），宿主网页播放器带着浏览器自己的 UA 无法取到清单 → 脚本内起本地 m3u8 中转（服务端用桌面 UA 取清单回发，分片 URL 不做 UA 校验无需中转）；v1.6.7 按用户要求「没必要时不要走中转」：只在确实识别出移动/抓取类 UA 时才启用本地中转，UA 未知或桌面 UA 一律直链（不占端口）
 
  *
  * 【环境变量】
@@ -12,7 +12,7 @@
  *  AIDOU_COVER_TIMEOUT      封面二进制抓取超时，默认 8000
  *  AIDOU_COVER_CONCURRENCY  封面并发数，默认 6
  *  AIDOU_COVER_DISABLE      设为 1 关闭封面反转（回退原始 URL，仅排障用）
- *  AIDOU_RELAY             m3u8 本地中转开关：'' 自动（移动/抓取 UA 或 UA 未知 → 中转）、'0' 关闭（直链）、'1' 强制中转
+ *  AIDOU_RELAY             m3u8 本地中转开关：'' 自动（仅移动/抓取类 UA → 中转，其余含 UA 未知 → 直链）、'0' 关闭（直链）、'1' 强制中转
  *  AIDOU_RELAY_PORT        中转监听端口，默认 10010（设为 0 用随机端口）
  *  AIDOU_RELAY_HOST        中转监听地址，默认 0.0.0.0
  *  AIDOU_RELAY_BASE        中转对外基地址（端口映射/反代用），例如 http://relay.lan:10010
@@ -46,7 +46,7 @@ module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
 
 const SITE_API = (process.env.W18_AIDA5_BUZZ_API || 'https://w18.aida5.buzz').replace(/\/+$/, '');
-const SCRIPT_VERSION = '1.6.6';
+const SCRIPT_VERSION = '1.6.7';
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 // 站点按 UA 分流：移动 UA 全站 404（含 /api/m3u8/），curl/okhttp/Java 类 UA 被挂起。
 // 宿主网页播放器用浏览器自己的 UA 拉清单，脚本改不了，只能由脚本本地中转（服务端用桌面 UA 取）。
@@ -580,7 +580,7 @@ function relayDecision(context) {
   if (s === '0' || s === 'off' || s === 'false' || s === 'no') return { relay: false, reason: 'env-off' };
   if (s === '1' || s === 'on' || s === 'true' || s === 'yes') return { relay: true, reason: 'env-on' };
   const ua = clientUaOf(context);
-  if (!ua) return { relay: true, reason: 'ua-unknown' };
+  if (!ua) return { relay: false, reason: 'ua-unknown' };
   if (/Mobile|Android|iPhone|iPad|iPod|HarmonyOS|Dalvik|Windows Phone|Opera Mini/i.test(ua)) {
     return { relay: true, reason: 'ua-mobile' };
   }
@@ -803,8 +803,8 @@ async function play(params, context) {
       }
     } catch (_) {}
 
-    // UA 分流：移动 UA / 抓取类 UA（或 UA 未知）→ 走脚本内本地 m3u8 中转；
-    // 桌面浏览器 UA → 直链（站点对这些 UA 返回 200，无需端口）。
+    // UA 分流：只有识别出移动 UA / 抓取类 UA 才走本地 m3u8 中转；
+    // 桌面浏览器 UA、UA 未知（宿主没转发 UA）→ 一律直链，不占端口。
     let outUrl = playId;
     let mode = 'direct';
     const decision = relayDecision(context);
