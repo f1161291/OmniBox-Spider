@@ -5,7 +5,7 @@
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.1.0
+// @version 1.2.0
 // @description 红果短剧 App 官方接口版：首页分类 = 短剧 / 漫剧 / AI短剧 三大类（每类下用「二级分类」筛选主题，另有设定 / 背景 / 排序 / 受众 / 时间），支持搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
@@ -17,6 +17,8 @@
 //   HONGGUO_HOST            上游 API 域名覆盖，默认 api5-normal-sinfonlinea.fqnovel.com
 //   HG_DEVICE_ID            匿名设备 ID 覆盖（16 位数字，默认首次运行随机生成并落盘到系统临时目录）
 //   HONGGUO_STREAM_CACHE    解密后 mp4 缓存目录，默认 <tmpdir>/hongguo-web-stream-cache
+//   【配置位置】以上变量可写在 OmniBox 后台「环境变量」页面（脚本用 OmniBox.getEnv 读取后补进 process.env，
+//               容器/进程环境变量优先；getEnv 里同名的非空值同样生效）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果短剧Web.js
 // @dependencies
 // 说明：只依赖 Node 内置模块（crypto/fs/http/https/os/path/url/zlib），thl-sign.js 为 vendor 内嵌的
@@ -47,12 +49,66 @@ const __hgNodeOs = __hgNodeRequire('os');
 const __hgNodePath = __hgNodeRequire('path');
 const __hgNodeFs = __hgNodeRequire('fs');
 
-/* 解密后的 mp4 缓存固定放系统临时目录，不写宿主工作目录 */
-try {
-  if (!process.env.HONGGUO_STREAM_CACHE || String(process.env.HONGGUO_STREAM_CACHE).trim() === '') {
-    process.env.HONGGUO_STREAM_CACHE = __hgNodePath.join(__hgNodeOs.tmpdir(), 'hongguo-web-stream-cache');
-  }
-} catch (_) {}
+/* ---- 环境变量：系统环境变量 + OmniBox 后台「环境变量」表（OmniBox.getEnv，异步补齐到 process.env） ---- */
+const __HG_HOST_ENV_NAMES = [
+  'HONGGUO_WEB_BASE', 'HONGGUO_WEB_PORT', 'HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN',
+  'HONGGUO_WEB_PUBLIC_HOST', 'HONGGUO_WEB_HOSTNAME', 'HONGUO_WEB_PUBLIC_HOST', 'HONGGUO_HOST_IP',
+  'HOST_IP', 'HONGGUO_HOST', 'HONGGUO_UA', 'HONGGUO_SESSION_API_KEY', 'HONGGUO_STREAM_CACHE',
+  'HG_DEVICE_ID', 'HONGGUO_DEVICE_ID', 'HG_SIGN_LIST', 'HG_THROTTLE_MS', 'HG_MEM_CACHE_MAX',
+  'HG_MEM_CACHE_MAX_MB', 'HG_IMG_CACHE_MAX_MB', 'HG_IMG_MAX_KB', 'HONGGUO_CACHE_MAX_FILES',
+  'HONGGUO_DATA_DIR', 'HONGGUO_DOWNLOAD_DIR', 'HONGGUO_DOWNLOAD_CONCURRENCY', 'HG_OPEN_BROWSER',
+  'HG_RATE_BUCKETS_MAX', 'HG_RATE_BUCKET_IDLE_MS', 'HG_SWEEP_INTERVAL_MS', 'BIND_HOST', 'PORT',
+  'HONGGUO_CONFIG', 'HG_SEARCH_MAX_ITEMS', 'HG_APPSOURCE_DEBUG'
+];
+const __HG_DEFAULT_STREAM_CACHE = __hgNodePath.join(__hgNodeOs.tmpdir(), 'hongguo-web-stream-cache');
+let __hgHostEnvPromise = null;
+
+function __hgApplyDefaultStreamCache() {
+  try {
+    const cur = process.env.HONGGUO_STREAM_CACHE;
+    if (cur === undefined || cur === null || String(cur).trim() === '') {
+      process.env.HONGGUO_STREAM_CACHE = __HG_DEFAULT_STREAM_CACHE;
+    }
+  } catch (_) {}
+}
+
+async function __hgPreloadHostEnv() {
+  if (__hgHostEnvPromise) return __hgHostEnvPromise;
+  __hgHostEnvPromise = (async function () {
+    const loaded = [];
+    let hasGet = false;
+    try {
+      hasGet = typeof OmniBox !== 'undefined' && !!OmniBox && typeof OmniBox.getEnv === 'function';
+    } catch (_) {}
+    if (hasGet) {
+      for (let i = 0; i < __HG_HOST_ENV_NAMES.length; i++) {
+        const name = __HG_HOST_ENV_NAMES[i];
+        try {
+          const curRaw = process.env[name];
+          const cur = (curRaw === undefined || curRaw === null) ? '' : String(curRaw).trim();
+          if (cur !== '' && !(name === 'HONGGUO_STREAM_CACHE' && cur === __HG_DEFAULT_STREAM_CACHE)) continue;
+          const v = await OmniBox.getEnv(name);
+          if (v !== undefined && v !== null && String(v).trim() !== '') {
+            process.env[name] = String(v).trim();
+            loaded.push(name);
+          }
+        } catch (_) {}
+      }
+    }
+    __hgApplyDefaultStreamCache();
+    if (loaded.length) {
+      try {
+        if (typeof OmniBox !== 'undefined' && OmniBox && typeof OmniBox.log === 'function') {
+          const p = OmniBox.log('info', '[红果短剧Web][env] getEnv 读取到: ' + loaded.join(', '));
+          if (p && typeof p.then === 'function') { p.then(function () {}, function () {}); }
+        }
+      } catch (_) {}
+    }
+    return loaded;
+  })();
+  return __hgHostEnvPromise;
+}
+__hgApplyDefaultStreamCache();
 
 /* ----------------------------------------------------------------------------
  * 单文件模块表（hongguo-web 的 util / core / service，自定义 CommonJS 装载器）
@@ -7395,12 +7451,13 @@ module.exports = {
 };
 
 };
+__HG_MODS["adapter"] = function (module, exports, require, __filename, __dirname) {
 /* ============================================================================
  * OmniBox 适配层：把 hongguo-web 的 App 客户端 + 本地 CENC 解密流服务
  * 包装成 OmniBox 的 5 个标准 handler（home / category / detail / search / play）。
  * ========================================================================== */
 
-const __hgVersion = '1.0.0';
+const __hgVersion = '1.2.0';
 const __hgTag = '红果短剧Web';
 const __hgFlag = '红果短剧';
 const __hgPageSize = 24;
@@ -8145,6 +8202,62 @@ async function play(params, context) {
 }
 
 /* ------------------------------------------------------------------ 导出 */
+
+const EXPORTS = { home: home, category: category, detail: detail, search: search, play: play };
+module.exports = EXPORTS;
+
+};
+
+/* ------------------------------------------------------------------ 入口
+ * 第一次调用任一 handler 时：先 await OmniBox.getEnv 把后台「环境变量」表读进 process.env，
+ * 再加载适配层（适配层顶层的 client 模块会在这之后读 process.env，所以必须先 env 后 require）。
+ * ------------------------------------------------------------------------ */
+let __hgAdapter = null;
+let __hgAdapterPromise = null;
+
+async function __hgGetAdapter() {
+  if (__hgAdapter) return __hgAdapter;
+  if (!__hgAdapterPromise) {
+    __hgAdapterPromise = (async function () {
+      await __hgPreloadHostEnv();
+      __hgAdapter = __hgLoad('adapter');
+      return __hgAdapter;
+    })();
+  }
+  return __hgAdapterPromise;
+}
+
+function __hgEntryErr(method, e) {
+  try {
+    const msg = '[红果短剧Web][' + method + '] 入口失败: ' + ((e && e.message) ? e.message : String(e));
+    process.stderr.write(msg + '\n');
+    if (typeof OmniBox !== 'undefined' && OmniBox && typeof OmniBox.log === 'function') {
+      const p = OmniBox.log('error', msg);
+      if (p && typeof p.then === 'function') { p.then(function () {}, function () {}); }
+    }
+  } catch (_) {}
+}
+
+async function home(params, context) {
+  try { return await (await __hgGetAdapter()).home(params, context); }
+  catch (e) { __hgEntryErr('home', e); return { class: [], list: [], filters: {} }; }
+}
+async function category(params, context) {
+  try { return await (await __hgGetAdapter()).category(params, context); }
+  catch (e) { __hgEntryErr('category', e); return { page: (params && params.page) || 1, pagecount: 0, total: 0, list: [] }; }
+}
+async function detail(params, context) {
+  try { return await (await __hgGetAdapter()).detail(params, context); }
+  catch (e) { __hgEntryErr('detail', e); return { list: [] }; }
+}
+async function search(params, context) {
+  try { return await (await __hgGetAdapter()).search(params, context); }
+  catch (e) { __hgEntryErr('search', e); return { page: (params && params.page) || 1, pagecount: 0, total: 0, list: [] }; }
+}
+async function play(params, context) {
+  try { return await (await __hgGetAdapter()).play(params, context); }
+  catch (e) { __hgEntryErr('play', e); return { url: '', urls: [], flag: '红果短剧', header: {}, parse: 0 }; }
+}
 
 const EXPORTS = { home: home, category: category, detail: detail, search: search, play: play };
 module.exports = EXPORTS;
