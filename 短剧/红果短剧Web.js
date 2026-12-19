@@ -1,15 +1,18 @@
 // 红果短剧 Web（App API 版）：提取自 sunnysky123/hongguo-web 的 Node.js 实现
 // （纯 JS 接口签名 thl-sign + 匿名播放设备注册 + CENC 解密 MP4），单文件打包为 OmniBox 源。
-// 不依赖仓库里的任何红果脚本，也不需要另外启动 hongguo-web 服务；播放走脚本内同进程
-// 起的本地 /stream 服务（默认 0.0.0.0:10001，Range 支持，CENC 解密后输出可播 mp4），播放 URL 用宿主请求头 Host 里的主机名。
+// 不依赖仓库里的任何红果脚本，也不需要另外启动 hongguo-web 服务；播放走脚本自己起的本地流服务：
+// 首次 play 时以 detached 子进程拉起「node 本脚本 --hg-stream <port>」（仿 红果.js 的做法，宿主方法调用结束不会回收），
+// 长驻监听默认 0.0.0.0:10001（可用 HONGGUO_WEB_PORT 改），Range 支持，CENC 解密后输出可播 mp4；
+// 子进程日志写到 <tmpdir>/hongguo-web-stream.log；拉起失败则回退同进程监听。
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.2.1
+// @version 1.2.2
 // @description 红果短剧 App 官方接口版：首页分类 = 短剧 / 漫剧 / AI短剧 三大类（每类下用「二级分类」筛选主题，另有设定 / 背景 / 排序 / 受众 / 时间），支持搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
 //   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10001（被占用自动换端口；设为 0 随机）
+//   HONGGUO_WEB_STREAM_SPAWN 设为 0 可禁用 detached 子进程，强制同进程监听（排查用，默认开启）
 //   HONGGUO_WEB_HOST        本地流服务监听地址，默认 0.0.0.0（所有网卡）；设 127.0.0.1 则只监听回环
 //   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（不设时用宿主请求 Host 里的主机名；跨机/TVBox 播放可显式设它）
 //   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10001
@@ -40,6 +43,21 @@ try {
   runner = require('spider_runner');
 } catch (_) {
   runner = { run: function () {} };
+}
+
+/* ---- 独立流服务进程模式（--hg-stream）：由 play/handler 以 detached 子进程拉起，长驻不随宿主方法调用退出 ---- */
+const __HG_STREAM_MODE = (function () {
+  try { return process.argv.indexOf('--hg-stream') >= 0; } catch (_) { return false; }
+})();
+const __HG_SCRIPT_PATH = (function () {
+  try { if (typeof __filename === 'string' && __filename) return __filename; } catch (_) {}
+  try { if (typeof require === 'function' && require.main && require.main.filename) return require.main.filename; } catch (_) {}
+  return '';
+})();
+
+if (__HG_STREAM_MODE) {
+  /* 子进程里不调 OmniBox SDK（宿主日志通道在脱离宿主后无意义），只留 stderr */
+  try { OmniBox = { log: function () {}, request: null }; } catch (_) {}
 }
 
 /* ---- 宿主 Node 内置模块直通（不放进模块表，避免和宿主 require 冲突） ---- */
@@ -78,7 +96,7 @@ async function __hgPreloadHostEnv() {
     const loaded = [];
     let hasGet = false;
     try {
-      hasGet = typeof OmniBox !== 'undefined' && !!OmniBox && typeof OmniBox.getEnv === 'function';
+      hasGet = !__HG_STREAM_MODE && typeof OmniBox !== 'undefined' && !!OmniBox && typeof OmniBox.getEnv === 'function';
     } catch (_) {}
     if (hasGet) {
       for (let i = 0; i < __HG_HOST_ENV_NAMES.length; i++) {
@@ -7459,7 +7477,7 @@ __HG_MODS["adapter"] = function (module, exports, require, __filename, __dirname
  * 包装成 OmniBox 的 5 个标准 handler（home / category / detail / search / play）。
  * ========================================================================== */
 
-const __hgVersion = '1.2.1';
+const __hgVersion = '1.2.2';
 const __hgTag = '红果短剧Web';
 const __hgFlag = '红果短剧';
 const __hgPageSize = 24;
@@ -8079,6 +8097,55 @@ function __hgListen(host, port) {
   });
 }
 
+/* ---- 独立常驻流服务（detached 子进程，仿 红果.js 的 --hg-stream 做法） ---- */
+
+function __hgSpawnStandalone(base) {
+  try {
+    const cp = __hgNodeRequire('child_process');
+    const rawPath = (typeof __HG_SCRIPT_PATH === 'string') ? __HG_SCRIPT_PATH : '';
+    if (!rawPath) return { ok: false, reason: 'no-script-path' };
+    let scriptPath = rawPath;
+    try { scriptPath = __hgNodePath.resolve(rawPath); } catch (_) {}
+    const host = __hgEnv(['HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN']) || '0.0.0.0';
+    let logFd = null;
+    try {
+      const logPath = __hgNodePath.join(__hgNodeOs.tmpdir(), 'hongguo-web-stream.log');
+      logFd = __hgNodeFs.openSync(logPath, 'a');
+    } catch (_) { logFd = null; }
+    const env = Object.assign({}, process.env, {
+      HONGGUO_WEB_PORT: String(base),
+      HONGGUO_WEB_HOST: host,
+      HONGGUO_WEB_CHILD: '1'
+    });
+    const child = cp.spawn(process.execPath, [scriptPath, '--hg-stream', String(base)], {
+      detached: true,
+      stdio: logFd != null ? ['ignore', logFd, logFd] : 'ignore',
+      env: env,
+    });
+    try { child.unref(); } catch (_) {}
+    if (logFd != null) { try { __hgNodeFs.closeSync(logFd); } catch (_) {} }
+    hgLog('info', 'stream', 'spawned standalone stream pid=' + child.pid + ' port=' + base + ' script=' + scriptPath);
+    return { ok: true, pid: child.pid };
+  } catch (e) {
+    return { ok: false, reason: __hgErr(e) };
+  }
+}
+
+async function __hgWaitHealth(port, timeoutMs) {
+  const t0 = Date.now();
+  const limit = timeoutMs || 6000;
+  for (;;) {
+    if (await __hgProbeHealth(port)) return true;
+    if (Date.now() - t0 >= limit) return false;
+    await new Promise(function (r) { setTimeout(r, 250); });
+  }
+}
+
+async function __hgStartStreamServer() {
+  try { return await __hgEnsureServer(null); }
+  catch (e) { hgLog('error', 'stream', 'standalone listen failed: ' + __hgErr(e)); throw e; }
+}
+
 function __hgRebindExternal(port) {
   /* 已按回环监听，但这次请求来自局域网/容器外：改绑 0.0.0.0（同端口优先） */
   return (async function () {
@@ -8128,6 +8195,33 @@ function __hgEnsureServer(context) {
     const portRaw = __hgEnv(['HONGGUO_WEB_PORT']);
     let base = parseInt(portRaw, 10);
     if (!isFinite(base) || base < 0 || base > 65535) base = 10001;
+
+    /* 1) 已有常驻实例（上次调用拉起的独立流服务）→ 直接复用 */
+    if (!__HG_STREAM_MODE && base > 0) {
+      for (let i = 0; i < 3; i++) {
+        if (await __hgProbeHealth(base + i)) {
+          __hgServerPort = base + i;
+          hgLog('info', 'stream', '复用已有实例 127.0.0.1:' + __hgServerPort);
+          return __hgServerPort;
+        }
+      }
+    }
+
+    /* 2) 拉起 detached 独立流服务并等待健康检查（宿主短命进程跑完就退出，同进程 server 活不下来） */
+    if (!__HG_STREAM_MODE && base > 0 && __hgEnv(['HONGGUO_WEB_STREAM_SPAWN']) !== '0') {
+      const sp = __hgSpawnStandalone(base);
+      if (sp.ok) {
+        const up = await __hgWaitHealth(base, 6000);
+        if (up) {
+          __hgServerPort = base;
+          hgLog('info', 'stream', '独立流服务已就绪 127.0.0.1:' + base + ' pid=' + sp.pid);
+          return base;
+        }
+        hgLog('warn', 'stream', '独立流服务 6s 未就绪，回退同进程监听');
+      } else {
+        hgLog('warn', 'stream', '独立流服务拉起失败: ' + sp.reason + '，回退同进程监听');
+      }
+    }
 
     for (let i = 0; i < 10; i++) {
       const port = base + i;
@@ -8189,7 +8283,7 @@ async function play(params, context) {
     const base = __hgStreamBase(context, port);
     const url = base + '/stream?vid=' + encodeURIComponent(vid) + '&q=best';
 
-    hgLog('info', 'play', 'v=' + __hgVersion + ' vid=' + vid + ' url=' + url + ' ctxHost=' + (__hgCtxHostRaw(context) || '-') + ' bind=' + (__hgBindHost || '-') + ' container=' + (__hgInContainer() ? 1 : 0));
+    hgLog('info', 'play', 'v=' + __hgVersion + ' vid=' + vid + ' url=' + url + ' ctxHost=' + (__hgCtxHostRaw(context) || '-') + ' bind=' + (__hgBindHost || '-') + ' container=' + (__hgInContainer() ? 1 : 0) + ' scriptPath=' + (__HG_SCRIPT_PATH ? 1 : 0));
     return {
       url: url,
       urls: [{ name: '播放', url: url }],
@@ -8205,7 +8299,7 @@ async function play(params, context) {
 
 /* ------------------------------------------------------------------ 导出 */
 
-const EXPORTS = { home: home, category: category, detail: detail, search: search, play: play };
+const EXPORTS = { home: home, category: category, detail: detail, search: search, play: play, __hgStartStreamServer: __hgStartStreamServer };
 module.exports = EXPORTS;
 
 };
@@ -8263,6 +8357,23 @@ async function play(params, context) {
 
 const EXPORTS = { home: home, category: category, detail: detail, search: search, play: play };
 module.exports = EXPORTS;
-try {
-  if (runner && typeof runner.run === 'function') runner.run(module.exports);
-} catch (_) {}
+
+if (__HG_STREAM_MODE) {
+  /* 独立常驻流服务进程：不进入 spider_runner，只起本地 /stream 服务并 keepalive */
+  (async function () {
+    try {
+      await __hgPreloadHostEnv();
+      const ad = __hgLoad('adapter');
+      const port = await ad.__hgStartStreamServer();
+      try { process.stderr.write('[红果短剧Web][stream] standalone pid=' + process.pid + ' port=' + port + '\n'); } catch (_) {}
+      setInterval(function () {}, 1 << 30);
+    } catch (e) {
+      try { process.stderr.write('[红果短剧Web][stream] standalone 启动失败: ' + ((e && e.message) ? e.message : String(e)) + '\n'); } catch (_) {}
+      try { process.exit(1); } catch (_) {}
+    }
+  })();
+} else {
+  try {
+    if (runner && typeof runner.run === 'function') runner.run(module.exports);
+  } catch (_) {}
+}
