@@ -5,7 +5,7 @@
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.2.0
+// @version 1.2.1
 // @description 红果短剧 App 官方接口版：首页分类 = 短剧 / 漫剧 / AI短剧 三大类（每类下用「二级分类」筛选主题，另有设定 / 背景 / 排序 / 受众 / 时间），支持搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
@@ -96,14 +96,16 @@ async function __hgPreloadHostEnv() {
       }
     }
     __hgApplyDefaultStreamCache();
-    if (loaded.length) {
-      try {
-        if (typeof OmniBox !== 'undefined' && OmniBox && typeof OmniBox.log === 'function') {
-          const p = OmniBox.log('info', '[红果短剧Web][env] getEnv 读取到: ' + loaded.join(', '));
-          if (p && typeof p.then === 'function') { p.then(function () {}, function () {}); }
-        }
-      } catch (_) {}
-    }
+    try {
+      const envMsg = '[红果短剧Web][env] getEnv=' + (hasGet ? 1 : 0) + ' loaded=' + loaded.length
+        + (loaded.length ? ' names=' + loaded.join(',') : '')
+        + ' processBase=' + (process.env.HONGGUO_WEB_BASE ? process.env.HONGGUO_WEB_BASE : '-');
+      try { process.stderr.write('[info] ' + envMsg + '\n'); } catch (_) {}
+      if (typeof OmniBox !== 'undefined' && OmniBox && typeof OmniBox.log === 'function') {
+        const p = OmniBox.log('info', envMsg);
+        if (p && typeof p.then === 'function') { p.then(function () {}, function () {}); }
+      }
+    } catch (_) {}
     return loaded;
   })();
   return __hgHostEnvPromise;
@@ -7457,7 +7459,7 @@ __HG_MODS["adapter"] = function (module, exports, require, __filename, __dirname
  * 包装成 OmniBox 的 5 个标准 handler（home / category / detail / search / play）。
  * ========================================================================== */
 
-const __hgVersion = '1.2.0';
+const __hgVersion = '1.2.1';
 const __hgTag = '红果短剧Web';
 const __hgFlag = '红果短剧';
 const __hgPageSize = 24;
@@ -7625,7 +7627,7 @@ function buildFilterRows(rows) {
 
 async function home(params, context) {
   try {
-    hgLog('info', 'home', 'start');
+    hgLog('info', 'home', 'v=' + __hgVersion + ' start');
     const settled = await Promise.allSettled([
       HGClient.latest('short_play', false, __hgPageSize),
       HGClient.filters('short_play'),
@@ -7704,7 +7706,7 @@ async function category(params, context) {
   const page = Math.max(1, parseInt(p.page, 10) || 1);
   const skip = (page - 1) * __hgPageSize;
   const filters = p.filters || {};
-  hgLog('info', 'category', 'id=' + cid + ' page=' + page + ' filters=' + JSON.stringify(filters));
+  hgLog('info', 'category', 'v=' + __hgVersion + ' id=' + cid + ' page=' + page + ' filters=' + JSON.stringify(filters));
   try {
     let items = [];
     let hasMore = false;
@@ -7781,7 +7783,7 @@ function __hgYear(ts) {
 async function detail(params, context) {
   const p = params || {};
   const id = String(p.videoId || p.video_id || p.vod_id || p.id || p.ids || '').trim();
-  hgLog('info', 'detail', 'id=' + id);
+  hgLog('info', 'detail', 'v=' + __hgVersion + ' id=' + id);
   if (!id) return { list: [] };
   try {
     const r = await HGClient.getEpisodes(id);
@@ -7837,7 +7839,7 @@ async function search(params, context) {
   const p = params || {};
   const kw = String(p.keyword || p.kw || p.wd || p.key || '').trim();
   const page = Math.max(1, parseInt(p.page, 10) || 1);
-  hgLog('info', 'search', 'keyword=' + kw + ' page=' + page);
+  hgLog('info', 'search', 'v=' + __hgVersion + ' keyword=' + kw + ' page=' + page);
   if (kw === '') return { page: 1, pagecount: 0, total: 0, list: [] };
   try {
     const skip = (page - 1) * __hgPageSize;
@@ -8187,7 +8189,7 @@ async function play(params, context) {
     const base = __hgStreamBase(context, port);
     const url = base + '/stream?vid=' + encodeURIComponent(vid) + '&q=best';
 
-    hgLog('info', 'play', 'vid=' + vid + ' url=' + url + ' ctxHost=' + (__hgCtxHostRaw(context) || '-') + ' bind=' + (__hgBindHost || '-') + ' container=' + (__hgInContainer() ? 1 : 0));
+    hgLog('info', 'play', 'v=' + __hgVersion + ' vid=' + vid + ' url=' + url + ' ctxHost=' + (__hgCtxHostRaw(context) || '-') + ' bind=' + (__hgBindHost || '-') + ' container=' + (__hgInContainer() ? 1 : 0));
     return {
       url: url,
       urls: [{ name: '播放', url: url }],
