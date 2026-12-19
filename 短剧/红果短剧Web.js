@@ -1,18 +1,17 @@
 // 红果短剧 Web（App API 版）：提取自 sunnysky123/hongguo-web 的 Node.js 实现
 // （纯 JS 接口签名 thl-sign + 匿名播放设备注册 + CENC 解密 MP4），单文件打包为 OmniBox 源。
 // 不依赖仓库里的任何红果脚本，也不需要另外启动 hongguo-web 服务；播放走脚本内同进程
-// 起的本地 /stream 服务（默认 127.0.0.1:10001，Range 支持，CENC 解密后输出可播 mp4）；
-// 在 Docker 容器内或宿主用局域网地址访问时，自动改为监听 0.0.0.0 并用宿主主机名拼播放 URL。
+// 起的本地 /stream 服务（默认 0.0.0.0:10001，Range 支持，CENC 解密后输出可播 mp4），播放 URL 用宿主请求头 Host 里的主机名。
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.0.3
+// @version 1.0.4
 // @description 红果短剧 App 官方接口版：首页推荐 / 最新 / 榜单 / 筛选 / 搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
 //   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10001（被占用自动换端口；设为 0 随机）
-//   HONGGUO_WEB_HOST        本地流服务监听地址；不设时自动判断：容器内/宿主经局域网地址访问 → 0.0.0.0，纯本机回环 → 127.0.0.1
-//   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（跨机/TVBox 播放时设它，脚本会自动改为监听 0.0.0.0 并把它写进播放 URL）
+//   HONGGUO_WEB_HOST        本地流服务监听地址，默认 0.0.0.0（所有网卡）；设 127.0.0.1 则只监听回环
+//   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（不设时用宿主请求 Host 里的主机名；跨机/TVBox 播放可显式设它）
 //   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10001
 //   HOST_IP                 同上（兼容旧脚本的 HOST_IP 变量）
 //   HONGGUO_HOST            上游 API 域名覆盖，默认 api5-normal-sinfonlinea.fqnovel.com
@@ -8035,27 +8034,15 @@ function __hgRebindExternal(port) {
 }
 
 function __hgEnsureServer(context) {
-  if (__hgServer) {
-    if (__hgIsLoopback(__hgBindHost) && __hgNeedExternal(context)) return __hgRebindExternal(__hgServerPort);
-    return Promise.resolve(__hgServerPort);
-  }
+  if (__hgServer) return Promise.resolve(__hgServerPort);
   if (__hgServerPort > 0) return Promise.resolve(__hgServerPort);
   if (__hgServerStarting) return __hgServerStarting;
 
   __hgServerStarting = (async function () {
     const hostEnv = __hgEnv(['HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN']);
-    let needExternal = false;
-    let why = 'env';
-    if (hostEnv !== '') {
-      needExternal = !__hgIsLoopback(hostEnv);
-    } else {
-      const ctxHost = __hgCtxHostRaw(context);
-      if (__hgExplicitPublic()) { needExternal = true; why = 'public-env'; }
-      else if (ctxHost !== '' && !__hgIsLoopback(ctxHost)) { needExternal = true; why = 'ctx:' + ctxHost; }
-      else if (__hgInContainer()) { needExternal = true; why = 'container'; }
-      else { needExternal = false; why = 'loopback'; }
-    }
-    const host = hostEnv !== '' ? hostEnv : (needExternal ? '0.0.0.0' : '127.0.0.1');
+    /* 默认监听 0.0.0.0（宿主/容器端口映射都能进来）；只有显式设 HONGGUO_WEB_HOST=127.0.0.1 才只开回环 */
+    const host = hostEnv !== '' ? hostEnv : '0.0.0.0';
+    const why = hostEnv !== '' ? 'env' : 'default';
     __hgBindHost = host;
     const portRaw = __hgEnv(['HONGGUO_WEB_PORT']);
     let base = parseInt(portRaw, 10);
