@@ -5,8 +5,8 @@
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.0.4
-// @description 红果短剧 App 官方接口版：首页推荐 / 最新 / 榜单 / 筛选 / 搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
+// @version 1.1.0
+// @description 红果短剧 App 官方接口版：首页分类 = 短剧 / 漫剧 / AI短剧 三大类（每类下用「二级分类」筛选主题，另有设定 / 背景 / 排序 / 受众 / 时间），支持搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
 //   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10001（被占用自动换端口；设为 0 随机）
@@ -7507,17 +7507,13 @@ function mapVods(items) {
 
 /* ------------------------------------------------------------------ 分类常量 */
 
+/* 一级分类：短剧 / 漫剧 / AI短剧；二级分类走 filters（见 buildFilterRows 的 theme 行） */
 const __hgClasses = [
-  { type_id: 'latest_short_play', type_name: '短剧·最新' },
-  { type_id: 'latest_comic_series', type_name: '漫剧·最新' },
-  { type_id: 'latest_ai_series', type_name: 'AI短剧·最新' },
-  { type_id: 'rank_hot', type_name: '漫剧热播榜' },
-  { type_id: 'rank_recommend', type_name: '漫剧推荐榜' },
-  { type_id: 'rank_new', type_name: '漫剧新剧榜' },
-  { type_id: 'browse_short_play', type_name: '短剧·筛选' },
-  { type_id: 'browse_comic_series', type_name: '漫剧·筛选' },
-  { type_id: 'browse_ai_series', type_name: 'AI短剧·筛选' },
+  { type_id: 'short_play', type_name: '短剧' },
+  { type_id: 'comic_series', type_name: '漫剧' },
+  { type_id: 'ai_series', type_name: 'AI短剧' },
 ];
+const __hgGenres = ['short_play', 'comic_series', 'ai_series'];
 
 /* 上游筛选面板行 type → OmniBox filters 的 key */
 const __hgFilterKey = {
@@ -7527,6 +7523,18 @@ const __hgFilterKey = {
   sort: 'sort',
   gender: 'gender',
   online_time: 'days',
+  creation_status: 'status',
+};
+
+/* 筛选行显示名：theme 行作为二级分类入口 */
+const __hgFilterName = {
+  theme: '二级分类',
+  setting: '设定',
+  background: '背景',
+  sort: '排序',
+  gender: '受众',
+  days: '时间',
+  status: '状态',
 };
 
 function buildFilterRows(rows) {
@@ -7551,7 +7559,7 @@ function buildFilterRows(rows) {
     }
     if (values.length === 0) continue;
     if (key === 'sort') init = String(values[0].value || 'online_time');
-    out.push({ key: key, name: String(r.row_name || key), init: init, value: values });
+    out.push({ key: key, name: __hgFilterName[key] || String(r.row_name || key), init: init, value: values });
   }
   return out;
 }
@@ -7573,14 +7581,13 @@ async function home(params, context) {
     else hgLog('warn', 'home', 'list 失败: ' + __hgErr(settled[0].reason));
 
     const filters = {};
-    const genres = ['short_play', 'comic_series', 'ai_series'];
-    for (let i = 0; i < genres.length; i++) {
+    for (let i = 0; i < __hgGenres.length; i++) {
       const r = settled[i + 1];
       if (r.status === 'fulfilled') {
         const rows = buildFilterRows(r.value);
-        if (rows.length > 0) filters['browse_' + genres[i]] = rows;
+        if (rows.length > 0) filters[__hgGenres[i]] = rows;
       } else {
-        hgLog('warn', 'home', 'filters(' + genres[i] + ') 失败: ' + __hgErr(r.reason));
+        hgLog('warn', 'home', 'filters(' + __hgGenres[i] + ') 失败: ' + __hgErr(r.reason));
       }
     }
 
@@ -7644,7 +7651,22 @@ async function category(params, context) {
   try {
     let items = [];
     let hasMore = false;
-    if (cid.indexOf('rank_') === 0) {
+    if (__hgGenres.indexOf(cid) >= 0) {
+      /* 一级分类（短剧/漫剧/AI短剧）：默认按最新上架浏览；选了二级分类（theme）等筛选则走 browsePage */
+      const opts = {
+        theme: __hgPick(filters, ['theme', 'category_dim_theme']),
+        setting: __hgPick(filters, ['setting', 'category_dim_role']),
+        background: __hgPick(filters, ['background', 'category_dim_epoch']),
+        sort: __hgPick(filters, ['sort']),
+        gender: __hgPick(filters, ['gender']),
+        days: __hgPick(filters, ['days', 'online_time']),
+        status: __hgPick(filters, ['status', 'creation_status']),
+        limit: __hgPageSize,
+      };
+      const r = await fetchBrowsePage(cid, opts, page);
+      items = r.items || [];
+      hasMore = !!r.hasMore;
+    } else if (cid.indexOf('rank_') === 0) {
       const board = cid.slice(5) || 'hot';
       const r = await HGClient.rankPage(board, __hgPageSize, skip);
       items = r.items || [];
