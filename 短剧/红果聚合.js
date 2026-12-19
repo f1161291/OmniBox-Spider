@@ -1,7 +1,7 @@
 // @name 红果聚合
 // @author 宝宝巴士
 // @description 红果短剧聚合源（适配 open-apex-drama 项目）：数据内核为 openhongguo SDK（Go/WASM，与 ApexDrama 客户端同源），匿名设备免登录；首页多频道+榜单+上新、分类(筛选/榜单/上新/频道)、搜索、详情(分集/多季)、播放(m3u8/mp4直链)；播放受红果服务端匿名额度限制，受限时回退嗅探。
-// @version 1.0.3
+// @version 1.0.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果聚合.js
 // @dependencies openhongguo
 
@@ -131,8 +131,16 @@ async function getSDK() {
 }
 
 /* ---------------- 字段映射 ---------------- */
+// 红果封面是带签名的 .heic（image/heic），宿主浏览器不支持 HEIC 会白屏；
+// 改用同一 novel-pic ID 的公开 byteimg .image 端点（image/jpeg，实测 p6 200）。
+function normalizeCover(raw) {
+  const url = text(raw);
+  if (!url || !/fqnovelpic\.com/i.test(url) || !/\.heic(?:[?#]|$)/i.test(url)) return url;
+  const m = url.match(/\/novel-pic\/([^~?/]+)~/);
+  return m && m[1] ? `https://p6-novel.byteimg.com/novel-pic/${m[1]}~tplv-shrink:640:0.image` : url;
+}
 function coverOf(s) {
-  return text(s && (s.cover_url || s.cover));
+  return normalizeCover(s && (s.cover_url || s.cover));
 }
 function idOf(s) {
   return text(s && (s.id || s.series_id || (s.series && s.series.id)));
@@ -185,21 +193,27 @@ async function home(params, context) {
         }
       } catch (_) {}
     }
+    // filters 必须按 class 的 type_id 索引，否则宿主筛选按钮渲染异常。
     const filters = {};
     filters.filter = [{
-      key: 'mode', name: '筛选', init: 'short_play',
+      key: 'genre', name: '体裁', init: 'short_play',
       value: GENRES.map((g) => ({ name: g.name, value: g.id })),
     }];
-    filters.rank = [{
-      key: 'content', name: '榜单', init: 'all',
-      value: RANK_CONTENTS.map((g) => ({ name: g.name, value: g.id })),
+    for (const g of RANK_CONTENTS) {
+      filters[`rank_${g.id}`] = [{
+        key: 'content', name: '榜单分类', init: g.id,
+        value: RANK_CONTENTS.map((x) => ({ name: x.name, value: x.id })),
+      }];
+    }
+    filters.newrelease = [{
+      key: 'date', name: '日期', init: '', value: [{ name: '今天', value: '' }],
     }];
     log('info', `home list=${list.length}`);
     return {
       class: [
-        ...CHANNELS.map((c) => ({ type_id: `ch:${c.id}`, type_name: c.name })),
-        ...GENRES.map((g) => ({ type_id: `filter:${g.id}`, type_name: `${g.name}筛选` })),
-        ...RANK_CONTENTS.map((g) => ({ type_id: `rank:${g.id}`, type_name: g.name })),
+        ...CHANNELS.map((c) => ({ type_id: `ch_${c.id}`, type_name: c.name })),
+        { type_id: 'filter', type_name: '短剧筛选' },
+        ...RANK_CONTENTS.map((g) => ({ type_id: `rank_${g.id}`, type_name: g.name })),
         { type_id: 'newrelease', type_name: '上新日历' },
       ],
       filters,
@@ -213,22 +227,22 @@ async function home(params, context) {
 
 async function category(params, context) {
   const p = params || {};
-  const tid = text(p.categoryId || p.type_id || p.tid || p.id, 'ch:recommend');
+  const tid = text(p.categoryId || p.type_id || p.tid || p.id, 'ch_recommend');
   const page = Math.max(1, Number(p.page || 1) || 1);
   const ext = (p.filters || p.extend || p.ext || p.filter || {}) || {};
   try {
     const { client } = await getSDK();
     let result;
 
-    if (tid.startsWith('ch:')) {
+    if (tid.startsWith('ch_')) {
       // 频道发现：cursor 翻页（SDK 的 discover 用游标，page>1 时尽力取一页）
       const ch = CHANNELS.find((c) => c.id === tid.slice(3));
       const feed = await client.discover({ channel: ch ? ch.channel : '' });
       result = seriesPageResult(feed, page);
 
-    } else if (tid.startsWith('filter:')) {
+    } else if (tid === 'filter') {
       // 短剧筛选：genre + 维度选择
-      const genre = tid.slice(7) || 'short_play';
+      const genre = text(ext.genre) || 'short_play';
       const selections = {};
       if (ext && typeof ext === 'object') {
         for (const [k, v] of Object.entries(ext)) {
@@ -246,7 +260,7 @@ async function category(params, context) {
         result.filters = buildPanelFilters(panel, genre);
       } catch (_) {}
 
-    } else if (tid.startsWith('rank:')) {
+    } else if (tid.startsWith('rank_')) {
       // 榜单：content + board
       const content = tid.slice(5) || 'all';
       const board = text(ext.board);
@@ -265,7 +279,7 @@ async function category(params, context) {
       result.filters = {
         content: [{
           key: 'content', name: '榜单分类', init: content,
-          value: RANK_CONTENTS.map((g) => ({ name: g.name, value: `rank:${g.id}` })),
+          value: RANK_CONTENTS.map((g) => ({ name: g.name, value: `rank_${g.id}` })),
         }],
         board: [{ key: 'board', name: '具体榜单', init: board || '', value: [{ name: '默认', value: '' }, ...boards] }],
       };
