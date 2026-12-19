@@ -1,16 +1,17 @@
 // 红果短剧 Web（App API 版）：提取自 sunnysky123/hongguo-web 的 Node.js 实现
 // （纯 JS 接口签名 thl-sign + 匿名播放设备注册 + CENC 解密 MP4），单文件打包为 OmniBox 源。
 // 不依赖仓库里的任何红果脚本，也不需要另外启动 hongguo-web 服务；播放走脚本内同进程
-// 起的本地 /stream 服务（默认 127.0.0.1:10001，Range 支持，CENC 解密后输出可播 mp4）。
+// 起的本地 /stream 服务（默认 127.0.0.1:10001，Range 支持，CENC 解密后输出可播 mp4）；
+// 在 Docker 容器内或宿主用局域网地址访问时，自动改为监听 0.0.0.0 并用宿主主机名拼播放 URL。
 //
 // @name 红果短剧Web
 // @author OmniBox
-// @version 1.0.2
+// @version 1.0.3
 // @description 红果短剧 App 官方接口版：首页推荐 / 最新 / 榜单 / 筛选 / 搜索 / 选集 / 在线播放，全部走 App 签名接口（x-khronos/x-helios/x-medusa 等六头），不需要网页 _ROUTER_DATA 也不依赖登录态。封面/标题/集数/评分来自多视频详情接口；播放时由脚本内的本地流服务取视频模型（multi_video_model + video_tab + 旧 player/v1 兜底）、下载加密 mp4、用 spade key 做 CENC 解密后以 video/mp4 Range 串流给播放器。
 //
 // 【环境变量】
 //   HONGGUO_WEB_PORT        本地流服务监听端口，默认 10001（被占用自动换端口；设为 0 随机）
-//   HONGGUO_WEB_HOST        本地流服务监听地址，默认 127.0.0.1（只监听回环，不对外暴露端口）；设 0.0.0.0 才放开所有网卡
+//   HONGGUO_WEB_HOST        本地流服务监听地址；不设时自动判断：容器内/宿主经局域网地址访问 → 0.0.0.0，纯本机回环 → 127.0.0.1
 //   HONGGUO_WEB_PUBLIC_HOST 本地流服务对外主机名（跨机/TVBox 播放时设它，脚本会自动改为监听 0.0.0.0 并把它写进播放 URL）
 //   HONGGUO_WEB_BASE        本地流服务对外基地址（端口映射/反代用），例如 http://192.168.1.5:10001
 //   HOST_IP                 同上（兼容旧脚本的 HOST_IP 变量）
@@ -45,6 +46,7 @@ const __hgNodeRequire = require;
 const __hgNodeHttp = __hgNodeRequire('http');
 const __hgNodeOs = __hgNodeRequire('os');
 const __hgNodePath = __hgNodeRequire('path');
+const __hgNodeFs = __hgNodeRequire('fs');
 
 /* 解密后的 mp4 缓存固定放系统临时目录，不写宿主工作目录 */
 try {
@@ -7812,10 +7814,8 @@ function __hgIsLoopback(host) {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
-function __hgStreamHost(context) {
-  const envHost = __hgEnv(['HONGGUO_WEB_PUBLIC_HOST', 'HONGGUO_WEB_HOSTNAME', 'HONGUO_WEB_PUBLIC_HOST', 'HONGGUO_HOST_IP', 'HOST_IP']);
-  if (envHost !== '') return envHost;
-
+function __hgCtxHostRaw(context) {
+  /* 宿主请求头里带的主机名（浏览器访问 OmniBox Web 用的那个地址） */
   let raw = '';
   try {
     const h = (context && context.headers) || {};
@@ -7832,6 +7832,37 @@ function __hgStreamHost(context) {
       if (b) host = new URL(String(b)).hostname;
     } catch (_) {}
   }
+  return host || '';
+}
+
+function __hgInContainer() {
+  /* 容器里 127.0.0.1 是容器自己的回环：宿主/端口映射天然访问不到，必须监听 0.0.0.0 */
+  try {
+    if (__hgNodeFs.existsSync('/.dockerenv')) return true;
+    if (__hgNodeFs.existsSync('/run/.containerenv')) return true;
+  } catch (_) {}
+  try {
+    const cg = __hgNodeFs.readFileSync('/proc/1/cgroup', 'utf8');
+    if (/docker|kubepods|containerd|lxc|podman|libpod|buildkit/i.test(cg)) return true;
+  } catch (_) {}
+  try {
+    if (process.env.KUBERNETES_SERVICE_HOST || process.env.container) return true;
+  } catch (_) {}
+  return false;
+}
+
+function __hgNeedExternal(context) {
+  if (__hgExplicitPublic()) return true;
+  const ctxHost = __hgCtxHostRaw(context);
+  if (ctxHost !== '' && !__hgIsLoopback(ctxHost)) return true;
+  return __hgInContainer();
+}
+
+function __hgStreamHost(context) {
+  const envHost = __hgEnv(['HONGGUO_WEB_PUBLIC_HOST', 'HONGGUO_WEB_HOSTNAME', 'HONGUO_WEB_PUBLIC_HOST', 'HONGGUO_HOST_IP', 'HOST_IP']);
+  if (envHost !== '') return envHost;
+
+  let host = __hgCtxHostRaw(context);
   if (!host) host = __hgDetectLanIp();
   return host;
 }
@@ -7840,8 +7871,8 @@ function __hgStreamBase(context, port) {
   const envBase = __hgEnv(['HONGGUO_WEB_BASE']);
   if (envBase !== '') return envBase.replace(/\/+$/, '');
   let host = '';
-  if (!__hgExplicitPublic() && __hgBindHost !== '' && __hgIsLoopback(__hgBindHost)) {
-    /* 默认只监听回环：对外地址也只能是回环（浏览器与脚本同机） */
+  if (__hgBindHost !== '' && __hgIsLoopback(__hgBindHost)) {
+    /* 只监听回环：对外地址也只能是回环（浏览器与脚本同机） */
     host = '127.0.0.1';
   } else {
     host = __hgStreamHost(context);
@@ -7968,14 +7999,63 @@ function __hgListen(host, port) {
   });
 }
 
-function __hgEnsureServer() {
-  if (__hgServer) return Promise.resolve(__hgServerPort);
+function __hgRebindExternal(port) {
+  /* 已按回环监听，但这次请求来自局域网/容器外：改绑 0.0.0.0（同端口优先） */
+  return (async function () {
+    const old = __hgServer;
+    __hgServer = null;
+    __hgServerPort = 0;
+    try {
+      old.close();
+      if (typeof old.closeAllConnections === 'function') old.closeAllConnections();
+    } catch (_) {}
+    await new Promise(function (resolve) { setTimeout(resolve, 200); });
+    __hgBindHost = '0.0.0.0';
+    for (let i = 0; i < 10; i++) {
+      const pt = port + i;
+      if (pt > 65535) break;
+      try {
+        const srv = await __hgListen('0.0.0.0', pt);
+        __hgServer = srv;
+        __hgServerPort = pt;
+        try { srv.unref(); } catch (_) {}
+        hgLog('info', 'stream', 'listening 0.0.0.0:' + pt + ' (all interfaces, rebind)');
+        return pt;
+      } catch (e) {
+        if (!(e && e.code === 'EADDRINUSE')) hgLog('warn', 'stream', 'rebind ' + pt + ' failed: ' + __hgErr(e));
+      }
+    }
+    const srv = await __hgListen('0.0.0.0', 0);
+    __hgServer = srv;
+    __hgServerPort = srv.address().port;
+    try { srv.unref(); } catch (_) {}
+    hgLog('info', 'stream', 'listening 0.0.0.0:' + __hgServerPort + ' (random, rebind)');
+    return __hgServerPort;
+  })();
+}
+
+function __hgEnsureServer(context) {
+  if (__hgServer) {
+    if (__hgIsLoopback(__hgBindHost) && __hgNeedExternal(context)) return __hgRebindExternal(__hgServerPort);
+    return Promise.resolve(__hgServerPort);
+  }
   if (__hgServerPort > 0) return Promise.resolve(__hgServerPort);
   if (__hgServerStarting) return __hgServerStarting;
 
   __hgServerStarting = (async function () {
     const hostEnv = __hgEnv(['HONGGUO_WEB_HOST', 'HONGGUO_WEB_LISTEN']);
-    const host = hostEnv !== '' ? hostEnv : (__hgExplicitPublic() ? '0.0.0.0' : '127.0.0.1');
+    let needExternal = false;
+    let why = 'env';
+    if (hostEnv !== '') {
+      needExternal = !__hgIsLoopback(hostEnv);
+    } else {
+      const ctxHost = __hgCtxHostRaw(context);
+      if (__hgExplicitPublic()) { needExternal = true; why = 'public-env'; }
+      else if (ctxHost !== '' && !__hgIsLoopback(ctxHost)) { needExternal = true; why = 'ctx:' + ctxHost; }
+      else if (__hgInContainer()) { needExternal = true; why = 'container'; }
+      else { needExternal = false; why = 'loopback'; }
+    }
+    const host = hostEnv !== '' ? hostEnv : (needExternal ? '0.0.0.0' : '127.0.0.1');
     __hgBindHost = host;
     const portRaw = __hgEnv(['HONGGUO_WEB_PORT']);
     let base = parseInt(portRaw, 10);
@@ -7994,7 +8074,7 @@ function __hgEnsureServer() {
         __hgServer = srv;
         __hgServerPort = realPort;
         try { srv.unref(); } catch (_) {}
-        hgLog('info', 'stream', 'listening ' + host + ':' + realPort + (__hgIsLoopback(host) ? ' (localhost only)' : (host === '0.0.0.0' || host === '::' ? ' (all interfaces)' : '')) + ' path=/stream');
+        hgLog('info', 'stream', 'listening ' + host + ':' + realPort + (__hgIsLoopback(host) ? ' (localhost only)' : (host === '0.0.0.0' || host === '::' ? ' (all interfaces)' : '')) + ' mode=' + why + ' path=/stream');
         return realPort;
       } catch (e) {
         if (e && e.code === 'EADDRINUSE') {
@@ -8037,11 +8117,11 @@ async function play(params, context) {
       return { url: '', urls: [], flag: __hgFlag, header: {}, parse: 0 };
     }
 
-    const port = await __hgEnsureServer();
+    const port = await __hgEnsureServer(context);
     const base = __hgStreamBase(context, port);
     const url = base + '/stream?vid=' + encodeURIComponent(vid) + '&q=best';
 
-    hgLog('info', 'play', 'vid=' + vid + ' url=' + url);
+    hgLog('info', 'play', 'vid=' + vid + ' url=' + url + ' ctxHost=' + (__hgCtxHostRaw(context) || '-') + ' bind=' + (__hgBindHost || '-') + ' container=' + (__hgInContainer() ? 1 : 0));
     return {
       url: url,
       urls: [{ name: '播放', url: url }],
