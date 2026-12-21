@@ -1,7 +1,7 @@
 /**
  * @name 718吃瓜
- * @version 1.0.0
- * @description 吃瓜718 (718yule.com)：首页 + 12 分类分页 + 搜索 + 详情（DPlayer 多集）+ 直连 m3u8 播放（parse=0）
+ * @version 1.0.1
+ * @description 吃瓜718 (718yule.com)：首页 + 12 分类分页 + 搜索 + 详情（DPlayer 多集）+ 直连 m3u8 播放（parse=0）+ 封面 AES-CTR 解密内联
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/718吃瓜.js
 
@@ -30,7 +30,7 @@ const SCRIPT_NAME = '718吃瓜';
 const DEFAULT_SITE = 'https://www.718yule.com';
 const DEFAULT_IMG_BASE = 'https://feer.hclaow.cn';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const ENV_KEYS = ['YULE718_HOST', 'SITE_API', 'YULE718_IMG_BASE', 'YULE718_UA', 'YULE718_TIMEOUT', 'YULE718_CACHE_TTL'];
+const ENV_KEYS = ['YULE718_HOST', 'SITE_API', 'YULE718_IMG_BASE', 'YULE718_UA', 'YULE718_TIMEOUT', 'YULE718_CACHE_TTL', 'YULE718_COVER', 'YULE718_COVER_CONCURRENCY', 'YULE718_COVER_TIMEOUT'];
 
 // 分类固定按站点导航顺序（slug -> 名称）
 const CATEGORIES = [
@@ -64,7 +64,133 @@ function readEnvVars() {
 }
 readEnvVars();
 
-// ---------- 日志：stderr + OmniBox.log 双写，绝不写 stdout ----------
+// ---------- 封面：图床图片 = 276 字节占位 webp + AES-256-CTR 密文 ----------
+const COVER_KEY = Buffer.from('K65xztwG4B3FKcJyHOz/QAWiUE+Nh6k2', 'utf8');
+const COVER_IV = Buffer.from('rT/+upBDYhpGn05Q', 'utf8');
+const coverMemCache = new Map();
+
+function coverOpts() {
+  const mode = String(process.env.YULE718_COVER || 'data').toLowerCase();
+  const concurrency = Math.max(1, Math.min(16, parseInt(process.env.YULE718_COVER_CONCURRENCY || '8', 10) || 8));
+  const timeout = Math.max(1000, parseInt(process.env.YULE718_COVER_TIMEOUT || '8000', 10) || 8000);
+  return { mode: mode, concurrency: concurrency, timeout: timeout };
+}
+
+function sniffImageType(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 4).toString('latin1') === 'RIFF' && buf.slice(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (buf.slice(0, 3).toString('latin1') === 'GIF') return 'image/gif';
+  return '';
+}
+
+function coverHttpUrl(u) {
+  if (!/^https?:\/\//i.test(u)) return u;
+  try {
+    const x = new URL(u);
+    if (/(^|\.)hclaow\.cn$/i.test(x.hostname)) return 'http://' + x.host + x.pathname + x.search;
+  } catch (_) {}
+  return u;
+}
+
+function fetchCover(urlStr, timeout) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const req = client.get({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      headers: {
+        'User-Agent': USER_AGENT,
+        Referer: SITE + '/',
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+      timeout: timeout,
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        let next = '';
+        try { next = new URL(res.headers.location, u.href).href; } catch (_) {}
+        if (!next) return reject(new Error('封面重定向地址无效'));
+        return fetchCover(next, timeout).then(resolve, reject);
+      }
+      if (status !== 200) { res.resume(); return reject(new Error('封面 HTTP ' + status)); }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => { try { req.destroy(new Error('封面超时')); } catch (_) {} });
+    req.on('error', reject);
+  });
+}
+
+function decryptCoverImage(buf) {
+  if (!buf || buf.length < 8) return null;
+  if (buf.length > 276) {
+    try {
+      const d = crypto.createDecipheriv('aes-256-ctr', COVER_KEY, COVER_IV);
+      const out = Buffer.concat([d.update(buf.slice(276)), d.final()]);
+      if (sniffImageType(out)) return out;
+    } catch (_) {}
+  }
+  if (sniffImageType(buf)) return buf;
+  return null;
+}
+
+async function resolveCover(url) {
+  const u = String(url || '');
+  if (!u) return '';
+  const opts = coverOpts();
+  if (opts.mode === 'off' || opts.mode === 'url') return u;
+  if (coverMemCache.has(u)) return coverMemCache.get(u);
+  let out = u;
+  try {
+    const buf = await fetchCover(coverHttpUrl(u), opts.timeout);
+    const img = decryptCoverImage(buf);
+    if (img) {
+      const mime = sniffImageType(img) || 'image/webp';
+      out = 'data:' + mime + ';base64,' + img.toString('base64');
+    }
+  } catch (_) {}
+  if (coverMemCache.size > 300) coverMemCache.clear();
+  coverMemCache.set(u, out);
+  return out;
+}
+
+async function resolveCovers(list, method) {
+  const opts = coverOpts();
+  if (!Array.isArray(list) || !list.length || opts.mode === 'off' || opts.mode === 'url') return list;
+  let cursor = 0;
+  let fail = 0;
+  let ok = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const i = cursor++;
+      const it = list[i];
+      if (!it || !it.vod_pic) continue;
+      const before = it.vod_pic;
+      const out = await resolveCover(before);
+      it.vod_pic = out;
+      if (out && out.indexOf('data:') === 0) ok++;
+      else if (out === before) fail++;
+    }
+  };
+  const n = Math.min(opts.concurrency, list.length);
+  const tasks = [];
+  for (let i = 0; i < n; i++) tasks.push(worker());
+  await Promise.all(tasks);
+  await log('info', method, '封面内联 ok=' + ok + ' 未解密=' + fail + ' 总=' + list.length);
+  return list;
+}
+
 async function log(level, method, message) {
   const line = `[${SCRIPT_NAME}][${method}] ${message}`;
   try { process.stderr.write(line + '\n'); } catch (_) {}
@@ -360,6 +486,7 @@ async function home(params, context) {
     await log('info', method, '开始 from=' + ((context && context.from) || '') + ' 站点=' + SITE);
     const html = await fetchHtml('/', { method });
     const list = parseListFromHtml(html, '');
+    await resolveCovers(list, method);
     const pagecount = parsePageCount(html);
     await log('info', method, '完成 list=' + list.length + ' pagecount=' + pagecount + ' class=' + CATEGORIES.length);
     return {
@@ -396,6 +523,7 @@ async function category(params, context) {
 
     const html = await fetchHtml(path, { method });
     const list = parseListFromHtml(html, (cat && cat.type_name) || '');
+    await resolveCovers(list, method);
     const pagecount = Math.max(parsePageCount(html), page);
     await log('info', method, '完成 分类=' + (slug || '(最新)') + ' 第' + page + '页 list=' + list.length + ' pagecount=' + pagecount + ' url=' + path);
     return { page, pagecount, total: pagecount * 30, list };
@@ -431,6 +559,7 @@ async function detail(params, context) {
     const pM = html.match(/<meta[^>]*itemprop=["']image["'][^>]*content=["']([^"']+)["']/i)
       || html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*itemprop=["']image["']/i);
     if (pM) pic = imageUrl(pM[1]);
+    if (pic) pic = (await resolveCover(pic)) || pic;
 
     let content = '';
     const dM = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i)
@@ -510,6 +639,7 @@ async function search(params, context) {
     if (page > 1) return { page, pagecount: 1, total: 0, list: [] };
     const html = await fetchHtml('/search/' + encodeURIComponent(keyword) + '/', { method });
     const list = parseListFromHtml(html, '');
+    await resolveCovers(list, method);
     const pc = list.length ? parsePageCount(html) : 0;
     await log('info', method, '完成 kw=' + keyword + ' list=' + list.length + ' pagecount=' + pc);
     return { page: 1, pagecount: pc, total: list.length, list };
