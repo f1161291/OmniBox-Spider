@@ -17,7 +17,7 @@
 //   ③ 分类页总页数改为读站点 loaderData.pagination（total/totalPages/pageSize），不再 list.length>=12 猜 page+1（第 1 页给 2 页、第 2 页给 3 页）。
 //   另：App 搜索独有的剧集（官网无 _ROUTER_DATA）详情不再报「红果页面没有路由数据」，直接用 App 分集并回填搜索缓存的剧名/封面；
 //   play 返回补单值 url（部分宿主只读 url）；宿主内嵌执行（无 __filename）时跳过独立流进程、直接同进程监听，播放取址 4s → 9ms。
-// @version 2.4.9
+// @version 2.4.10
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/短剧/红果.js
 // @dependencies
 // 说明：只依赖 Node 内置模块（crypto/zlib/http/https/fs/os/path/dgram/child_process），无需 axios/cheerio；无需同目录《红果短剧-代理.py》。详情页/play() 预热、模型短缓存、CDN 保活、首 Range 复用 moov 探测缓存以降低加载延迟；每 6 小时定时清扫内存缓存、日志与历史视频临时文件。
@@ -5386,6 +5386,64 @@ function blockedSearchReason(status, body) {
   return '';
 }
 
+
+/**
+ * openhongguo SDK 搜索兜底（Go/WASM 签名，App JS 通道失效时的最后一道）。
+ * 动态 import，缺失/失败都安全降级，不影响主链路。
+ */
+let _hgSdkPromise = null;
+async function getHongguoSdk() {
+  if (_hgSdkPromise) return _hgSdkPromise;
+  _hgSdkPromise = (async () => {
+    let mod = null;
+    try { mod = await import('openhongguo'); } catch (_) {}
+    if (!mod && typeof __dirname !== 'undefined') {
+      const { pathToFileURL } = require('url');
+      const path = require('path');
+      for (const c of [
+        path.join(__dirname, 'node_modules', 'openhongguo', 'index.js'),
+        path.join(__dirname, '..', 'node_modules', 'openhongguo', 'index.js'),
+      ]) {
+        try { mod = await import(pathToFileURL(c).href); break; } catch (_) {}
+      }
+    }
+    if (!mod || typeof mod.createClient !== 'function') throw new Error('openhongguo SDK 不可用');
+    const clientOpts = {};
+    const signerUrl = String(process.env.HGJU_SIGNER_URL || process.env.HG_SIGNER_URL || '').trim();
+    if (signerUrl) { clientOpts.signerUrl = signerUrl; if (process.env.HGJU_SIGNER_TOKEN) clientOpts.signerToken = process.env.HGJU_SIGNER_TOKEN; }
+    return await mod.createClient(clientOpts);
+  })().catch((e) => { _hgSdkPromise = null; throw e; });
+  return _hgSdkPromise;
+}
+
+async function searchViaSDK(keyword, page) {
+  try {
+    const client = await getHongguoSdk();
+    // SDK 用游标翻页，page>1 时逐页推进
+    let feed = await client.search(keyword);
+    for (let i = 1; i < page && feed && feed.has_more; i++) {
+      feed = await client.search(keyword, { cursor: feed.cursor });
+    }
+    const rows = (feed && feed.items || []).map((x) => ({
+      series_id: String(x.id || ''),
+      series_name: String(x.title || ''),
+      series_cover: String(x.cover_url || ''),
+      series_intro: String(x.description || ''),
+      episode_cnt: x.episode_count || 0,
+    })).filter((x) => x.series_id);
+    if (!rows.length) return null;
+    await log('info', `[hg][search] SDK 通道返回 ${rows.length} 条 query=${keyword} page=${page}`);
+    return {
+      searchList: rows,
+      totalCount: (page - 1) * 20 + rows.length + (feed && feed.has_more ? 1 : 0),
+      totalPages: feed && feed.has_more ? page + 1 : page,
+    };
+  } catch (e) {
+    await log('warn', `[hg][search] SDK 通道失败: ${e && e.message ? e.message : e}`);
+    return null;
+  }
+}
+
 async function searchLoaderApi(keyword, page) {
   const query = text(keyword);
   if (!query) return { searchList: [], totalCount: 0, totalPages: 1 };
@@ -5443,6 +5501,9 @@ async function searchLoaderApi(keyword, page) {
   } catch (err) {
     await log('warn', `[hg][search] App 通道失败: ${err && err.message ? err.message : err}，回退 SSR`);
   }
+  // v2.5.x：SSR 兜底前先试 openhongguo SDK（Go 签名），应对 App JS 通道被风控的场景。
+  const sdkResult = await searchViaSDK(query, page);
+  if (sdkResult) return sdkResult;
   return searchLoader(keyword);
 }
 
