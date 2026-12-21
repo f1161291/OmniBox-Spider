@@ -1,7 +1,7 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.1.1
+// @version 1.1.2
 // @dependencies: axios, crypto
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
@@ -1290,6 +1290,13 @@ async function play(params) {
             const data = await apiRequest(requestParams, API_PATHS.VURL_DETAIL, 'none');
 
             const playUrl = data?.url || '';
+
+            if (!playUrl) {
+                // 播放接口失败/返回空地址时，绝不能返回 url='' 的无效项——
+                // 宿主拿到空地址会直接报「视频加载失败」。改为空 urls + parse=1 嗅探兜底。
+                logError('播放地址为空，返回嗅探兜底', { playId });
+                return { urls: [], header: playHeader, parse: 1 };
+            }
 
             logInfo('播放地址获取成功', { url: playUrl });
 
