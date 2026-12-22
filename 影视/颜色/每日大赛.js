@@ -1,7 +1,7 @@
 // @name 每日大赛
 // @author 宝宝巴士
-// @description 每日大赛（mrds）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；【1.0.6】已移除发布页动态发现，固定访问主站（翻墙直连），内置池 + 健康度轮换兜底
-// @version 1.0.6
+// @description 每日大赛（mrds）：WordPress Mirages 主题；分类/搜索/详情/播放；DPlayer data-config 直取 m3u8；图床图片 AES-128-CBC 加密，脚本内解密还原为 data:image；【1.0.6】已移除发布页动态发现，固定访问主站（翻墙直连），内置池 + 健康度轮换兜底；【1.0.7】列表封面适配 2026-12 新卡片（z-bg-loader-url / meta itemprop=image），修复主页封面不显示
+// @version 1.0.7
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/每日大赛.js
 /**
  * ============================================================================
@@ -24,12 +24,14 @@
  *     <meta itemprop="url mainEntityOfPage" content="/archives/201159/" />
  *     <a href="/archives/201159/">
  *       <div class="post-card" id="post-card-201159">
- *         <script>loadBannerDirect('https://pic.gyezbp.cn/.../xxx.jpeg', ...)</script>
+ *         <div class="blog-background" z-bg-loader-url="https://pic.utukdp.cn/.../xxx.jpeg"></div>
+ *         <meta itemprop="image" content="https://pic.utukdp.cn/.../xxx.jpeg">
  *         <h2 class="post-card-title" itemprop="headline">标题 <div class="wrap">热搜 HOT</div></h2>
  *         <div class="post-card-info"><span itemprop="author">赛里木 • </span>
  *           <span itemprop="datePublished" content="2026-11-10T08:30:00+08:00">2026 年 11 月 10 日 • </span>
  *           <span>每日大赛, 必撸大赛</span></div>
- *   ⚠️ 封面不在 <img>，而在 loadBannerDirect('URL', ...) 的 JS 参数里。
+ *   ⚠️ 封面不在 <img>：[1.0.6 及以前] 在 loadBannerDirect('URL', ...) 的 JS 参数里；
+ *      [2026-12 起] 站点改成 <div class="blog-background" z-bg-loader-url="URL"> + <meta itemprop="image">。
  *
  * 【详情 / 播放】
  *   <div class="dplayer" data-video_id="201869001" data-config='{"...","video":{"url":"https:\/\/hls.ohjzmm.cn\/...\/x.m3u8?auth_key=...&v=3&time=0","type":"hls"}}'>
@@ -104,6 +106,7 @@ const PRIMARY = (process.env.MRDS_HOST || 'https://anyone.lmxbpwjh.cc').replace(
 const BUILTIN_HOSTS = String(process.env.MRDS_NO_BUILTIN || '') === '1' ? [] : [
   // 内置固定线路
   'https://anyone.lmxbpwjh.cc',
+  'https://anyone.lfcnpwcz.cc',   // 2026-12 新主域（旧域 301 到这里）
   'https://car.lmxbpwjh.cc',
   'https://brain.lmxbpwjh.cc',
   'https://auto.nhnjuplk.cc',
@@ -434,8 +437,11 @@ function parseList(html, host) {
     // 但封面又藏在它里面 —— 先单独抽出封面，再把 script 整段剥掉再解析字段。
     const rawBlock = m[0];
     let cover = '';
-    const bm0 = rawBlock.match(/loadBannerDirect\(\s*['"]([^'"]+)['"]/i)
-      || rawBlock.match(/<img[^>]*src="(https?:\/\/[^"]*\.(?:jpe?g|png|webp|gif)[^"]*)"/i);
+    const bm0 = rawBlock.match(/<meta[^>]*itemprop=["']image["'][^>]*content=["']([^"']+)["']/i)
+      || rawBlock.match(/z-bg-loader-url=["']([^"']+)["']/i)
+      || rawBlock.match(/loadBannerDirect\(\s*['"]([^'"]+)['"]/i)
+      || rawBlock.match(/<img[^>]*src="(https?:\/\/[^"]*\.(?:jpe?g|png|webp|gif)[^"]*)"/i)
+      || rawBlock.match(/<img[^>]*data-src="([^"]+)"/i);
     if (bm0) cover = fixUrl(bm0[1], host);
 
     const block = rawBlock
