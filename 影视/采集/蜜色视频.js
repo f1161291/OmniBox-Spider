@@ -1,7 +1,7 @@
 // @name 蜜色视频
 // @author 宝宝巴士
 // @description 蜜色(mis01.com) 采集源：React SPA + 明文 JSON API；首页轮播/最新/推荐，搜索按 keyword；详情 vodPlaySource 直取 m3u8（master→media 展开）；封面明文 JPEG
-// @version 1.0.1
+// @version 1.0.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/蜜色视频.js
 // @dependencies axios
 /**
@@ -20,6 +20,8 @@
  *   ★ 封面明文 JPEG（ffd8ffdb），不需要 AES 解密；
  *   ★ vodPreview / playUrl 是 master m3u8，需展开到 2000kb/hls/index.m3u8。
  *   站点无分类专用 API（getLatestVod 只传 page/limit），题材分类用搜索关键词实现。
+ * v1.0.2（2026-12-23）标题清洗：/api/vod/search 返回的 vodName 带 <em> 高亮标签，
+ *   toVod/detail 改用 plain() 去标签 + 解码 HTML 实体（&amp;/&lt;/&#x...; 等），避免卡片/详情标题显示 "<em>少妇</em>…"。
  * v1.0.1（2026-12-18）宿主兼容修正：
  *   - play 增加单值 url 字段（与 urls[0] 一致），宿主只读单值时也能用。
  *   - detail/play 入参兼容 videoId/video_id/vod_id/vodId/id/ids、playId/play_id/url/id。
@@ -66,6 +68,28 @@ function pickSub(p) {
 
 function log(level, msg) { try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {} }
 function text(v) { return v == null ? '' : String(v).trim(); }
+/** 去 HTML 标签（如搜索接口的 <em>高亮</em>）+ 解码常见 HTML 实体 */
+function plain(v) {
+  let s = text(v);
+  if (!s) return '';
+  if (/<[^>]*>|&#?[0-9a-zA-Z]+;/.test(s)) {
+    s = s.replace(/<[^>]*>/g, '');
+    s = s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (m, e) => {
+      if (e === 'amp') return '&';
+      if (e === 'lt') return '<';
+      if (e === 'gt') return '>';
+      if (e === 'quot') return '"';
+      if (e === 'apos') return "'";
+      if (e === 'nbsp') return ' ';
+      try {
+        if (e.charAt(1) === 'x' || e.charAt(1) === 'X') return String.fromCodePoint(parseInt(e.slice(2), 16));
+        return String.fromCodePoint(parseInt(e.slice(1), 10));
+      } catch (_) { return m; }
+    });
+    s = s.replace(/\s+/g, ' ').trim();
+  }
+  return s;
+}
 function absUrl(href, base) { try { return new URL(String(href || '').trim(), base).href; } catch (_) { return ''; } }
 
 async function apiGet(path, params) {
@@ -86,7 +110,7 @@ function toVod(it) {
   if (!id) return null;
   return {
     vod_id: id,
-    vod_name: text(it.vodName) || `视频 ${id}`,
+    vod_name: plain(it.vodName) || `视频 ${id}`,
     vod_pic: absUrl(text(it.vodPic), SITE),
     vod_remarks: (Array.isArray(it.vodClass) ? it.vodClass.join('/') : text(it.vodClass)) || '',
     _preview: text(it.vodPreview),
@@ -211,7 +235,7 @@ async function detail(params) {
     }
     const out = {
       vod_id: raw,
-      vod_name: text(d.vodName) || `视频 ${raw}`,
+      vod_name: plain(d.vodName) || `视频 ${raw}`,
       vod_pic: absUrl(text(d.vodPic), SITE),
       vod_content: (Array.isArray(d.vodClass) ? d.vodClass.join('/') : ''),
       vod_remarks: text(d.rating),
