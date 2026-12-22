@@ -1,6 +1,6 @@
 /**
  * @name 91PornAsia
- * @version 1.0.0
+ * @version 1.0.1
  * @description 91porn.asia 采集源（WordPress 站：列表/分类/搜索走 /wp-json/wp/v2 REST，封面走 media?include= 批量查询，详情页取 meta itemprop=contentUrl 的 mp4 直链；列表页 HTML 作兜底）
  * @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91PornAsia.js
  *
@@ -15,7 +15,9 @@
  *  - WP REST 可用：/wp-json/wp/v2/posts?per_page=&page=&_fields=id,date,slug,link,title,featured_media
  *    分类过滤 &categories={id}，搜索 &search={kw}；响应头 X-WP-TotalPages 给总页数
  *    （page 超出范围时返回 400 rest_post_invalid_page_number，需当空页处理）
- *  - 封面：/wp-json/wp/v2/media?include=id1,id2&per_page=100&_fields=id,source_url（一次可查 100 个）
+ *  - 封面：/wp-json/wp/v2/media?include=id1,id2&per_page=100&_fields=id,source_url,media_details（一次可查 100 个）
+ *    列表/详情默认给 -scaled 缩略图（400×225），这里取 media_details.original_image 原图文件名（同目录拼接）
+ *    还原原图 URL（如 739×415），无 original_image 时退回 source_url（v1.0.1 起）
  *  - 详情：REST 的 content 里没有视频地址，必须取详情页 HTML，`<meta itemprop="contentUrl" content="https://cdn.91porn.asia/...mp4">`
  *    备用：iframe `player-x.php?q=base64(...)` 解码后是 `[video ...][source src="..."][/video]` 短代码，也含同一个 mp4
  *  - mp4 直链实测 200 video/mp4，无签名、无防盗链（带 Referer 与不带都 200），parse=0
@@ -40,7 +42,7 @@ const https = require('https');
 const http = require('http');
 const zlib = require('zlib');
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.0.1';
 const BASE = String(process.env.PORN91A_HOST || 'https://91porn.asia').replace(/\/+$/, '');
 const UA = process.env.PORN91A_UA
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -216,6 +218,23 @@ async function fetchPosts(opts) {
   return { posts: [], totalPages: totalPages || 0, total, invalidPage, statusCode: r.statusCode };
 }
 
+// 高清封面：WP 的 source_url 常是 -scaled 缩略图（400px），media_details.original_image 是原图文件名
+function hdCoverUrl(m) {
+  if (!m) return '';
+  const su = String(m.source_url || '');
+  if (!su) return '';
+  const oi = m.media_details && m.media_details.original_image;
+  const file = oi && (typeof oi === 'string' ? oi : (oi.file || ''));
+  if (!file) return su;
+  try {
+    const u = new URL(su);
+    const dir = u.pathname.replace(/[^/]*$/, '');
+    return u.origin + dir + encodeURIComponent(file);
+  } catch (_) {
+    return su;
+  }
+}
+
 // 批量取封面（media?include=，一次最多 100）
 async function fetchCovers(ids) {
   const map = {};
@@ -223,9 +242,9 @@ async function fetchCovers(ids) {
   for (let i = 0; i < list.length; i += 100) {
     const chunk = list.slice(i, i + 100);
     try {
-      const r = await wpGet('media', { include: chunk.join(','), per_page: 100, _fields: 'id,source_url' });
+      const r = await wpGet('media', { include: chunk.join(','), per_page: 100, _fields: 'id,source_url,media_details' });
       if (Array.isArray(r.json)) {
-        for (const m of r.json) if (m && m.id && m.source_url) map[String(m.id)] = m.source_url;
+        for (const m of r.json) if (m && m.id && m.source_url) map[String(m.id)] = hdCoverUrl(m);
       } else {
         await log('warn', `media 批量查询失败 status=${r.statusCode} len=${(r.body || '').length}`);
       }
