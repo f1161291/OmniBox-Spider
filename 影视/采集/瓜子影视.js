@@ -1,10 +1,11 @@
 /**
  * @name 瓜子影视
- * @version 1.0.0
+ * @version 1.0.1
  * @description 瓜子影视（gz360.tv）网页端采集源：分类/筛选/搜索/详情/直链播放，双 API 容灾
  * @author OmniBox
  * @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子影视.js
  *
+ * v1.0.1（2026-12-23）宿主入参兼容：detail 支持 videoId，category 支持 categoryId。
  * v1.0.0（2026-12-23）初始适配：
  *   - 站点 https://gz360.tv/（海外 IP 会 301 到 gz.app 下载页），网页实际走
  *     https://haiwaiapi.1fc8ab0.com/Pc 与 https://api.1fc8ab0.com/Pc 双接口：
@@ -375,7 +376,7 @@ async function home(params, context) {
 async function category(params, context) {
   try {
     const p = params || {};
-    const typeId = text(p.type_id || p.id || p.category_id);
+    const typeId = text(p.categoryId || p.type_id || p.id || p.category_id);
     const page = pageNumber(p.page);
     const filters = p.filters || p.extend || p.ext || {};
     log('info', 'category', `type_id=${typeId} page=${page} filters=${JSON.stringify(filters)}`);
@@ -460,9 +461,10 @@ async function fallbackPic(vodId, vodName, method) {
 async function detail(params, context) {
   try {
     const p = params || {};
-    const raw = String(p.vod_id || p.id || '').split('/')[0].trim();
+    const rawInput = String(p.videoId || p.video_id || p.vod_id || p.vodId || p.id || p.ids || '').trim();
+    const raw = rawInput.split('/')[0].trim();
     const vodId = /^[1-9][0-9]*$/.test(raw) ? raw : '';
-    log('info', 'detail', `vod_id=${vodId} raw=${String(p.vod_id || p.id || '')}`);
+    log('info', 'detail', `vod_id=${vodId} raw=${rawInput}`);
     if (!vodId) return { list: [] };
     const [infoRes, plRes] = await Promise.allSettled([
       apiRequest('/Resource/GetVodInfo', { vod_id: vodId }, 'detail'),
@@ -514,7 +516,8 @@ async function detail(params, context) {
 }
 
 async function play(params, context) {
-  const playId = text((params || {}).playId || (params || {}).id || (params || {}).url);
+  const p = params || {};
+  const playId = text(p.playId || p.id || p.url || p.videoId || p.video_id || p.vod_id || p.vodId);
   log('info', 'play', `playId=${playId.slice(0, 160)}`);
   try {
     const direct = mediaUrl(playId);
