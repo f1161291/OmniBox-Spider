@@ -1,7 +1,7 @@
 /**
  * @name 桃子影视
- * @version 1.0.6
- * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 DPlayer video.pic 取真实封面并按 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 兼容两类行为（旧：302 location 跳真实 CDN；新：200 直返 m3u8 正文，master 解析最高带宽变体 / media 直接 parse:0），嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
+ * @version 1.0.7
+ * @description OmniBox Spider for taozi007.com（桃子影视）；home/category/search 解析卡片，detail 从 DPlayer video.pic 取真实封面并按 video_data 拆多集到单一「云播」线路，play 对 /videov/embed/*.m3u8 兼容两类行为（旧：302 location 跳真实 CDN，新：200 直返 m3u8 正文，master 解析最高带宽变体 / media 直接 parse:0）并做 400/502 重试 + 重拉详情换 embed 哈希；302 跳出的 CDN 清单多为相对分片，直连返回不带 header（走客户端 CORS，避免宿主 proxy-play 把相对路径解析错），embed 自身 200 清单无 ACAO 才带 header 走代理；嗅探/parse:1 兜底；SDK 缺失时内置本地调试兜底（stderr 出日志、stdin/argv 驱动）
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/桃子影视.js
 
@@ -353,6 +353,55 @@ async function resolveEmbedRedirect(rawUrl, header){
   return { url: url, statusCode: 0, body: "" };
 }
 
+function sleepMs(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
+function embedPlayable(resolved){
+  if (!resolved || !resolved.url) return false;
+  if (resolved.isPlaylist && isMediaUrl(resolved.url)) return true;
+  if (String(resolved.url).indexOf("/videov/embed/") < 0 && isMediaUrl(resolved.url)) return true;
+  return false;
+}
+
+// embed 网关会随机 400/502（同一 hash 短时稳定失败）：先同 URL 重试 1 次，再重拉详情页换新 embed 哈希重试，最后同 URL 再试
+async function resolveEmbedWithRetry(embedUrl, header, meta){
+  let cur = embedUrl;
+  let last = null;
+  for (let attempt = 0; attempt < 5; attempt++){
+    if (attempt === 2 && meta && meta.sid){
+      try {
+        const html = await fetchHtml(SITE + "/video/" + meta.sid + ".html");
+        const eps = parseVideoData(html);
+        const idx = Math.max(0, (Number(meta.i) || 1) - 1);
+        const pick = eps[idx] || eps[0];
+        if (pick && pick.url){
+          const nu = absUrl(pick.url);
+          if (nu !== cur){ cur = nu; log("info", "play 重拉详情换 embed " + nu.slice(0, 110)); }
+        }
+      } catch (e) { log("warn", "play 重拉详情失败 " + e); }
+    }
+    try {
+      const r = await resolveEmbedRedirect(cur, header);
+      last = r;
+      if (embedPlayable(r)){
+        log("info", "play embed 第" + (attempt + 1) + "次成功 status=" + r.statusCode);
+        return r;
+      }
+      log("warn", "play embed 第" + (attempt + 1) + "次失败 status=" + (r && r.statusCode));
+    } catch (e) {
+      log("warn", "play embed 第" + (attempt + 1) + "次异常 " + e);
+    }
+    await sleepMs(400 + attempt * 300);
+  }
+  return last || { url: cur, statusCode: 0, body: "" };
+}
+
+// embed 自身返回的 200 清单没有 ACAO（浏览器直连会被 CORS 拦），必须带 header 让宿主 proxy-play 代取；
+// 302 跳出的 CDN 清单（play.ly166.com:65、v5.ppqrrs.com 等）多为相对分片（/videos/.../x.jpeg），
+// 必须客户端直连（CDN 带 ACAO *），否则 hls.js 会拿宿主代理 URL 作 base 解析相对分片导致全 404
+function isEmbedHostUrl(u){
+  try { return new URL(u).host === new URL(SITE).host; } catch (_) { return String(u || "").indexOf("/videov/embed/") >= 0; }
+}
+
 async function play(params, context){
   const raw = String(params.playId || params.id || "").trim();
   log("info", "play playId=" + raw.slice(0, 120));
@@ -373,25 +422,25 @@ async function play(params, context){
   const name = meta.e || "播放";
   const header = { "User-Agent": UA, "Referer": SITE + "/" };
 
-  // 1) 明确媒体直链：先 parse:0 直返；本站 /videov/embed 常返回 502，交给端点嗅探/回退更稳
+  // 1) 明确媒体直链：parse:0 直返（CDN 直链多为相对分片，不带 header 让客户端直连 CORS）
   if (isMediaUrl(targetUrl) && targetUrl.indexOf("/videov/embed/") < 0){
     log("info", "play 直链 parse:0 " + targetUrl.slice(0, 100));
-    return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 0, header: header };
+    return { urls: [{ name: name, url: targetUrl }], flag: flag, parse: 0 };
   }
 
-  // 2) /videov/embed/ 跳转入口：读 302 location 拿真实 CDN m3u8（宿主 header 不带时这里会 502/400）
+  // 2) /videov/embed/ 入口：302 跳 CDN 或 200 直返 m3u8；网关随机 400/502 时重试并重拉详情换哈希
   if (targetUrl && targetUrl.indexOf("/videov/embed/") >= 0){
     try {
-      const resolved = await resolveEmbedRedirect(targetUrl, header);
-      // ① 302 跳到真实直链（resolved.url 与 embed 不同）
-      // ② 200 直接返回 media 清单（isPlaylist=true，url 仍是 embed，但已是最终可播地址）
-      if (resolved.url && resolved.isPlaylist && isMediaUrl(resolved.url)){
-        log("info", "play resolved(playlist) parse:0 " + resolved.url.slice(0, 120));
-        return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
-      }
-      if (resolved.url && resolved.url !== targetUrl && isMediaUrl(resolved.url)){
-        log("info", "play resolved parse:0 " + resolved.url.slice(0, 120));
-        return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
+      const resolved = await resolveEmbedWithRetry(targetUrl, header, meta);
+      if (embedPlayable(resolved)){
+        if (isEmbedHostUrl(resolved.url)){
+          // embed 200 直返清单：无 ACAO，浏览器直连会被 CORS 拦 → 带 header 由宿主 proxy-play 代取（其分片为绝对地址）
+          log("info", "play resolved(embed 清单) parse:0 带 header " + resolved.url.slice(0, 110));
+          return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0, header: header };
+        }
+        // 302 跳出的 CDN 清单：多为相对分片（/videos/.../*.jpeg），必须直连（CDN 带 ACAO *），不能包宿主代理
+        log("info", "play resolved(CDN) parse:0 无 header " + resolved.url.slice(0, 110));
+        return { urls: [{ name: name, url: resolved.url }], flag: flag, parse: 0 };
       }
       log("info", "play redirect unresolved status=" + resolved.statusCode);
     } catch (e) { log("error", "play redirect err " + e); }
@@ -408,7 +457,7 @@ async function play(params, context){
         log("info", "play sniff returned embed itself, ignore");
       } else if (su && isMediaUrl(su)){
         log("info", "play sniff hit parse:0 " + String(su).slice(0, 100));
-        return { urls: [{ name: name, url: String(su) }], flag: flag, parse: 0, header: header };
+        return { urls: [{ name: name, url: String(su) }], flag: flag, parse: 0 };
       }
       log("info", "play sniff no media, fallback parse:1");
     } catch (e) { log("error", "play sniff err " + e + " -> fallback parse:1"); }
