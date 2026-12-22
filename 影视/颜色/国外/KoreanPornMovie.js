@@ -1,8 +1,8 @@
 // @name Korean Porn Movie
-// @version 1.0.2
+// @version 1.0.3
 // @author omnibox-spider (基于 宝宝巴士 v1.0.1 重写)
 // @description KoreanPornMovie(koreanpornmovie.com，WordPress+Cloudflare)采集源：首页/最新分页/tag分类/搜索/详情/播放五方法；列表解析 <article> 卡片，详情从 meta itemprop=contentUrl 提取 koreanporn.stream mp4 直链(206 Range)，parse=0 直出。三通道取网页(宿主SDK→原生fetch→云端reader) + 200软拦截内容特征校验；vod_id 用页面 slug，标题/封面解码 HTML 实体；detail/play 入参全兼容(videoId/video_id/vod_id/vodId/id/ids)。日志走 OmniBox.log + stderr 双写。
-// @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/KoreanPornMovie.js
+// @downloadURL https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/KoreanPornMovie.js
 
 /**
  * 实站事实（2026-12-18 实测，改代码前先读这段）

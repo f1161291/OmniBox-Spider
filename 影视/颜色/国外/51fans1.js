@@ -1,8 +1,8 @@
 // @name 51fans1
 // @author 宝宝巴士
 // @description 51fans1 站群（51fans1.cc fg4 模板 / 51fans1.com haijiao3 xqbj 模板）视频采集：自动识别模板，首页 / 分类 / 搜索 / 详情 / 播放
-// @version 1.2.2
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/51fans1.js
+// @version 1.2.3
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/51fans1.js
 // @dependencies axios,cheerio
 
 /**

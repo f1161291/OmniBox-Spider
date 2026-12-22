@@ -1,8 +1,8 @@
 // @name 3Movs
-// @version 1.0.2
+// @version 1.0.3
 // @author omnibox-spider
 // @description 3Movs（KVS/PHP）采集源：首页/分类/最新/搜索五方法；分类翻页严格 ?from=N，搜索翻页走 mode=async；详情内联 flashvars 解析 video_url(720P High Quality)/video_alt_url(360P Low Quality)，按 height 数值降序，最高档恒为 vod_play_sources[0] 与 urls[0]；【1.0.1】按要求删除 720 以下线路，仅保留 720P High Quality
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/3Movs.js
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/3Movs.js
 // @dependencies cheerio
 
 /**

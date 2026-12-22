@@ -1,8 +1,8 @@
 // @name PornTrex
-// @version 1.0.2
+// @version 1.0.3
 // @author omnibox-spider
 // @description porntrex.com 采集源：首页/分类/最新/搜索分页；详情页内联 flashvars 解析 480p/720p/1080p/2160p(4K) 多档 mp4 直链，按真实分辨率数值严格降序，最高档恒为 vod_play_sources[0] 与 play().urls[0]；【1.0.1】按要求删除 720 以下线路，仅保留 2160P/1080P/720P
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/PornTrex.js
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/PornTrex.js
 // @dependencies cheerio
 
 /**

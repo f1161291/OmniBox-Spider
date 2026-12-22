@@ -1,8 +1,8 @@
 // @name thebjav
-// @version 1.0.3
+// @version 1.0.4
 // @author omnibox-spider
 // @description thebjav.com（韩国 BJ 录播）采集源：WordPress REST 直读（posts/_embed 取标题封面分类演员 + X-WP-TotalPages 拿总页数），分类来自 /wp-json/wp/v2/categories，详情回源文章页取 iframe 播放码（embedorigin.cc/e/{code}），播放走「embed 页取一次性 ad token → ?ad= 换出真实 m3u8」两段式，parse=0 直出
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/thebjav.js
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/thebjav.js
 // @dependencies -
 //
 // 环境变量（全部可选）：

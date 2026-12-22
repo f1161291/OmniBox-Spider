@@ -1,8 +1,8 @@
 // @name XHamster
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description xhamster.com 采集源：initials JSON 列表 + 分类/搜索分页 + HLS master 多档（1080P 最高分辨率优先）；【1.0.1】按要求删除 720 以下线路，仅保留 1080P/720P
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/XHamster.js
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/国外/XHamster.js
 // @dependencies cheerio
 
 /**
