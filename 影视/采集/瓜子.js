@@ -1,8 +1,8 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.1.2
-// @dependencies: axios, crypto
+// @version 1.2.0
+// @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
 /**
@@ -64,6 +64,8 @@ const PLAY_UA = "Lavf/57.83.100";
 const PLAY_REFERER = "http://WJiZxLXA2.com/";
 const AUTH_FILE = process.env.GUAZI_AUTH_FILE || path.join(os.tmpdir(), "guazi_auth.json");
 const DANMU_API = process.env.DANMU_API || "";
+const TOKEN_REFRESH_TTL = 10 * 60 * 1000;
+const BAD_HOST_COOLDOWN = 5 * 60 * 1000;
 
 const state = {
     apiHost: API_HOSTS[0],
@@ -74,6 +76,9 @@ const state = {
     registered: false,
     tokenReady: false,
     hostReady: false,
+    tokenRefreshedAt: 0,
+    badHosts: new Map(),
+    tokenInFlight: null,
 };
 
 /**
@@ -463,6 +468,7 @@ function loadAuth() {
             state.deviceId = String(data.deviceId || data.device_id || "");
             state.deviceKey = String(data.deviceKey || data.device_key || "");
             state.registered = !!data.registered || !!state.token;
+            state.tokenRefreshedAt = Number(data.refreshedAt || 0);
         }
     } catch {}
 
@@ -473,6 +479,7 @@ function loadAuth() {
     state.token = "";
     state.tokenId = "";
     state.registered = false;
+    state.tokenRefreshedAt = 0;
     saveAuth();
 }
 
@@ -487,6 +494,7 @@ function saveAuth() {
                     deviceId: state.deviceId,
                     deviceKey: state.deviceKey,
                     registered: state.registered,
+                    refreshedAt: state.tokenRefreshedAt,
                 },
                 null,
                 2
@@ -513,37 +521,57 @@ function getHeaders() {
 }
 
 const client = axios.create({
-    timeout: 22000,
+    timeout: 12000,
     maxRedirects: 3,
     httpAgent: new http.Agent({ keepAlive: true }),
     httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
     validateStatus: () => true,
 });
 
-async function findAvailableHost() {
-    for (const host of API_HOSTS) {
-        try {
-            const res = await axios.head(host, {
-                timeout: 3000,
-                httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-                validateStatus: () => true,
-                headers: { "User-Agent": "Mozilla/5.0" },
-            });
-            if (res.status >= 200 && res.status < 500) {
-                state.apiHost = host;
-                state.hostReady = true;
-                logInfo("选用 API 域名", { host });
-                return host;
-            }
-        } catch {}
+/**
+ * 域名容灾：
+ * 不使用 HEAD 探测（HEAD 200 无法区分真实 API 与已被劫持/停放的跳转页，
+ * 且主域名偶发 HEAD 失败会被误杀）。改为按 API_HOSTS 顺序请求，
+ * 仅当响应是合法加密 JSON 时才认定域名可用；失败自动标记并切换下一个域名。
+ */
+function markBadHost(host, reason) {
+    if (!host) return;
+    state.badHosts.set(host, Date.now() + BAD_HOST_COOLDOWN);
+    if (state.apiHost === host) {
+        state.apiHost = "";
+        state.hostReady = false;
     }
-    state.apiHost = API_HOSTS[0];
+    logWarn(`API 域名不可用，切换备用域名: ${host} (${reason})`);
+}
+
+function getCandidateHosts(preferredHost = "") {
+    const now = Date.now();
+    for (const [host, until] of state.badHosts.entries()) {
+        if (until <= now) state.badHosts.delete(host);
+    }
+    const list = [];
+    if (preferredHost && !state.badHosts.has(preferredHost)) list.push(preferredHost);
+    for (const host of API_HOSTS) {
+        if (!state.badHosts.has(host) && !list.includes(host)) list.push(host);
+    }
+    if (list.length === 0) {
+        // 全部处于冷却期时，只重试主域名一次，避免反复打已确认失效的备用域名
+        return [API_HOSTS[0]];
+    }
+    return list;
+}
+
+async function findAvailableHost() {
+    const host = API_HOSTS.find((h) => !state.badHosts.has(h)) || API_HOSTS[0];
+    state.apiHost = host;
     state.hostReady = true;
-    return state.apiHost;
+    return host;
 }
 
 async function ensureHost() {
-    if (!state.hostReady) await findAvailableHost();
+    if (!state.hostReady || !state.apiHost || state.badHosts.has(state.apiHost)) {
+        await findAvailableHost();
+    }
     return state.apiHost;
 }
 
@@ -553,20 +581,37 @@ function applyAuth(result = {}) {
     state.token = newToken;
     const newTokenId = String(result.app_user_id || result.token_id || "");
     if (newTokenId) state.tokenId = newTokenId;
+    state.tokenRefreshedAt = Date.now();
     saveAuth();
+}
+
+async function postToHost(host, path, body) {
+    const res = await client.post(`${host}${path}`, body, { headers: getHeaders() });
+    if (res.status < 200 || res.status >= 400) {
+        throw new Error(`HTTP ${res.status} ${path}`);
+    }
+    let response;
+    try {
+        response = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    } catch (e) {
+        throw new Error(`非 JSON 响应(域名可能被劫持): ${host}${path}`);
+    }
+    if (!response || typeof response !== "object" || response.code == null) {
+        throw new Error(`无效 API 响应结构: ${host}${path}`);
+    }
+    return response;
 }
 
 async function rawApiRequest(path, params = {}, retry = 0, options = {}) {
     const authPath = String(path).startsWith("/App/Authentication/");
     if (!authPath) await ensureToken();
 
-    const host = await ensureHost();
     const requestParams = { ...(params || {}) };
     if (Object.prototype.hasOwnProperty.call(requestParams, "token")) requestParams.token = state.token;
     if (Object.prototype.hasOwnProperty.call(requestParams, "token_id")) requestParams.token_id = state.tokenId;
 
     const useCache = options.useCache === true && !authPath;
-    const cacheKey = `${host}|${path}|${stableStringify(requestParams)}|${state.tokenId}`;
+    const cacheKey = `${path}|${stableStringify(requestParams)}|${state.tokenId}`;
     if (useCache) {
         const cached = cache.get(cacheKey);
         if (cached) {
@@ -598,37 +643,56 @@ async function rawApiRequest(path, params = {}, retry = 0, options = {}) {
         ad_version: "1",
     }).toString();
 
-    logInfo(`发送API请求`, { url: `${host}${path}`, retry });
-    const res = await client.post(`${host}${path}`, body, { headers: getHeaders() });
-    if (res.status < 200 || res.status >= 400) {
-        throw new Error(`HTTP ${res.status} ${path}`);
-    }
-
-    const response = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    if (!response || typeof response !== "object") throw new Error(`空响应 ${path}`);
-
-    if (response.code != null && Number(response.code) !== 200) {
-        if (retry < 1 && !authPath) {
-            state.tokenReady = false;
-            await ensureToken(true);
-            return rawApiRequest(path, params, retry + 1, options);
+    const hosts = getCandidateHosts(state.apiHost);
+    let lastError = null;
+    for (let i = 0; i < hosts.length; i++) {
+        const host = hosts[i];
+        logInfo(`发送API请求`, { url: `${host}${path}`, retry, attempt: i + 1 });
+        let response;
+        try {
+            response = await postToHost(host, path, body);
+        } catch (e) {
+            lastError = e;
+            markBadHost(host, e.message);
+            continue;
         }
-        throw new Error(`请求失败: ${JSON.stringify(response)}`);
-    }
 
-    const encryptedData = response.data || {};
-    if (!encryptedData.keys || !encryptedData.response_key) {
-        throw new Error(`API 返回缺少加密数据: ${path}`);
+        state.apiHost = host;
+        state.hostReady = true;
+        state.badHosts.delete(host);
+
+        if (response.code != null && Number(response.code) !== 200) {
+            if (retry < 1 && !authPath) {
+                state.tokenReady = false;
+                await ensureToken(true);
+                return rawApiRequest(path, params, retry + 1, options);
+            }
+            throw new Error(`请求失败: ${JSON.stringify(response)}`);
+        }
+
+        let result;
+        try {
+            const encryptedData = response.data || {};
+            if (!encryptedData.keys || !encryptedData.response_key) {
+                throw new Error(`API 返回缺少加密数据: ${path}`);
+            }
+            const keyInfo = JSON.parse(rsaDecrypt(encryptedData.keys));
+            const decrypted = aesDecryptHex(encryptedData.response_key, keyInfo.key, keyInfo.iv);
+            result = JSON.parse(decrypted);
+        } catch (e) {
+            lastError = e;
+            markBadHost(host, `解密失败: ${e.message}`);
+            continue;
+        }
+
+        if (useCache) {
+            const cacheType = options.cacheType || "category";
+            cache.set(cacheKey, result, cacheType);
+        }
+        logInfo("API请求成功", { path, host });
+        return result;
     }
-    const keyInfo = JSON.parse(rsaDecrypt(encryptedData.keys));
-    const decrypted = aesDecryptHex(encryptedData.response_key, keyInfo.key, keyInfo.iv);
-    const result = JSON.parse(decrypted);
-    if (useCache) {
-        const cacheType = options.cacheType || "category";
-        cache.set(cacheKey, result, cacheType);
-    }
-    logInfo("API请求成功", { path });
-    return result;
+    throw lastError || new Error(`所有 API 域名均不可用: ${path}`);
 }
 
 async function signUp() {
@@ -653,24 +717,45 @@ async function signIn() {
 
 async function ensureToken(force = false) {
     if (!force && state.tokenReady && state.token) return;
-    loadAuth();
-    if (!state.token) {
-        if (state.registered) await signIn();
-        else await signUp();
+    if (state.tokenInFlight) {
+        await state.tokenInFlight.catch(() => {});
+        if (!force && state.tokenReady && state.token) return;
     }
-    try {
-        applyAuth(await rawApiRequest(API_PATHS.REFRESH, {}));
-    } catch (error) {
-        if (!state.registered) throw error;
-        await signIn();
-    }
-    state.tokenReady = true;
+    const run = async () => {
+        loadAuth();
+        if (!state.token) {
+            if (state.registered) {
+                await signIn();
+            } else {
+                try {
+                    await signUp();
+                } catch (e) {
+                    // deviceId 随机空间有限，可能撞到已注册设备；服务端会要求改用 signIn
+                    logWarn(`设备注册失败，回退设备登录: ${e.message}`);
+                    await signIn();
+                }
+            }
+        }
+        if (force || !state.tokenRefreshedAt || (Date.now() - state.tokenRefreshedAt) >= TOKEN_REFRESH_TTL) {
+            try {
+                applyAuth(await rawApiRequest(API_PATHS.REFRESH, {}));
+            } catch (error) {
+                logWarn(`Token 刷新失败，回退设备登录: ${error.message}`);
+                await signIn();
+            }
+        }
+        state.tokenReady = true;
+    };
+    state.tokenInFlight = run().finally(() => {
+        state.tokenInFlight = null;
+    });
+    return state.tokenInFlight;
 }
 
 /**
  * API 请求函数（兼容旧调用）
  */
-const apiRequest = async (data, path, cacheType = "category", retries = 1) => {
+const apiRequest = async (data, path, cacheType = "category", retries = 0) => {
     try {
         return await rawApiRequest(path, data, 0, {
             useCache: cacheType !== "none",
@@ -886,7 +971,7 @@ const extractVodIdForApi = (rawVideoId) => {
 /**
  * 获取首页数据
  */
-async function home(params) {
+async function home(params, context) {
     try {
         logInfo('处理首页请求');
 
@@ -926,11 +1011,11 @@ async function home(params) {
 /**
  * 获取分类数据
  */
-async function category(params) {
+async function category(params, context) {
     try {
         const categoryId = params.categoryId;
         const page = params.page || 1;
-        const filters = params.filters || {};
+        const filters = params.filters || params.extend || params.ext || {};
 
         if (!categoryId) {
             throw new Error("分类ID不能为空");
@@ -955,10 +1040,11 @@ async function category(params) {
 
         if (!data || !data.list) {
             logWarn('分类列表数据为空');
-            return { list: [], page: page, pagecount: 0 };
+            return { list: [], page: parseInt(page), pagecount: 0, total: 0 };
         }
 
-        const totalPage = parseInt(data.totalPage || 0);
+        const total = Number(data.total || 0);
+        const totalPage = parseInt(data.totalPage || 0) || (total > 0 ? Math.ceil(total / 20) : 1);
 
         const list = data.list.map(item => ({
             vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
@@ -967,12 +1053,13 @@ async function category(params) {
             vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
         }));
 
-        logInfo('分类列表获取成功', { count: list.length });
+        logInfo('分类列表获取成功', { count: list.length, totalPage, total });
 
         return {
             list: list,
             page: parseInt(page),
-            pagecount: totalPage === 0 ? 999 : totalPage
+            pagecount: totalPage,
+            total: total
         };
     } catch (error) {
         logError('获取分类数据失败', error);
@@ -987,7 +1074,7 @@ async function category(params) {
 /**
  * 搜索视频
  */
-async function search(params) {
+async function search(params, context) {
     try {
         const keyword = params.keyword || params.wd || "";
         const page = params.page || 1;
@@ -1013,23 +1100,28 @@ async function search(params) {
             return { list: [], page: page, pagecount: 0 };
         }
 
-        const totalPage = parseInt(data.totalPage || 0);
+        const total = Number(data.total || 0) || data.list.length;
+        const totalPage = parseInt(data.totalPage || 0) || Math.max(1, Math.ceil(total / 20));
 
-        const filteredList = data.list
-            .filter(item => item.vod_name && item.vod_name.toLowerCase().includes(keyword.toLowerCase()))
-            .map(item => ({
-                vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
-                vod_name: item.vod_name,
-                vod_pic: item.vod_pic,
-                vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
-            }));
+        const matched = data.list.filter(item =>
+            item.vod_name && item.vod_name.toLowerCase().includes(keyword.toLowerCase())
+        );
+        // 上游按别名/拼音命中但标题不含关键词时，回退保留原始列表，避免过度过滤
+        const sourceList = matched.length > 0 ? matched : data.list;
+        const list = sourceList.map(item => ({
+            vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
+            vod_name: item.vod_name,
+            vod_pic: item.vod_pic,
+            vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
+        }));
 
-        logInfo('搜索完成(已过滤)', { keyword, count: filteredList.length });
+        logInfo('搜索完成', { keyword, count: list.length, filtered: matched.length > 0 });
 
         return {
-            list: filteredList,
+            list,
             page: parseInt(page),
-            pagecount: totalPage === 0 ? 1 : totalPage
+            pagecount: totalPage,
+            total
         };
     } catch (error) {
         logError('搜索视频失败', error);
@@ -1044,9 +1136,9 @@ async function search(params) {
 /**
  * 获取视频详情
  */
-async function detail(params) {
+async function detail(params, context) {
     try {
-        const videoId = params.videoId;
+        const videoId = params.videoId || params.video_id || params.id || params.ids;
 
         if (!videoId) {
             throw new Error("视频ID不能为空");
@@ -1216,7 +1308,7 @@ async function detail(params) {
 /**
  * 获取播放地址
  */
-async function play(params) {
+async function play(params, context) {
     try {
         let playId = params.playId;
         let vodName = '';
@@ -1326,7 +1418,11 @@ async function play(params) {
         logError('获取播放地址失败', error);
         return {
             urls: [],
-            parse: 0
+            header: {
+                "User-Agent": PLAY_UA,
+                Referer: PLAY_REFERER,
+            },
+            parse: 1
         };
     }
 }
