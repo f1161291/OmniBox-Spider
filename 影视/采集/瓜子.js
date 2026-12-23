@@ -1,28 +1,30 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 2.2.0
+// @version 2.3.0
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
 /**
  * ============================================================================
- * 瓜子APP - OmniBox 爬虫脚本（v2.2.0 · 网页端元数据 + 双线路播放 + 转发兜底）
+ * 瓜子APP - OmniBox 爬虫脚本（v2.3.0 · 网页端元数据 + 双线路播放 + 代理/转发兜底）
  * ============================================================================
  *
  * 架构：
  *   - 首页/分类/搜索/详情：官方网页端 /Pc 接口（haiwaiapi.1fc8ab0.com 等）
  *     AES-128-CBC(hex) 加密、无需 token，稳定可用。
  *   - 播放：同时准备两条线路的候选直链，探测后按可用性排序返回：
- *       1) APP 线（国内网宿 CDN vd.wmvbo.com）
+ *       1) 网页线（海外 CDN77 wjm.eny7kg.com，优先）
+ *          来自 /Pc/Resource/GetOnePlayList，浏览器 UA + Origin: https://gz360.tv
+ *          （官网 <meta name="referrer" content="no-referrer">，默认不带 Referer）
+ *       2) APP 线（国内网宿 CDN vd.wmvbo.com）
  *          走 App 接口 api.anctjd.com 的 VurlDetail/showOne，
  *          需要动态设备 token（signUp/signIn/refresh），
  *          播放头：User-Agent: okhttp/3.12.0 + Referer: http://WJiZxLXA2.com/
- *       2) 网页线（海外 CDN77 wjm.eny7kg.com）
- *          来自 /Pc/Resource/GetOnePlayList，浏览器 UA + gz360.tv Referer
- *   说明：两条 CDN 均按出口 IP 做风控；若宿主出口被 403，可配置
- *         GUAZI_STREAM_RELAY 指向自有海外转发/Nginx 反代，脚本会自动
- *         组装「转发线」并探测优先返回；全部失败时回退 parse=1 嗅探。
+ *   说明：两条 CDN 均按出口 IP 做风控。探测支持 GUAZI_PROXY（或 HTTPS_PROXY）
+ *         CONNECT 代理；若宿主出口被 403，可配置 GUAZI_STREAM_RELAY 指向自有
+ *         海外转发/Nginx 反代，脚本会自动组装「转发线」并探测优先返回；
+ *         全部失败时回退 parse=1 嗅探。
  *   - 兼容：播放 ID 既支持 gzweb:<直链>，也支持旧版 detail 缓存的
  *     `vod_d_id=..&vurl_id=..` 参数串（自动回查两条线路）。
  * ============================================================================
@@ -34,6 +36,9 @@ const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const http = require("http");
+const https = require("https");
+const tls = require("tls");
 
 const NAME = "瓜子APP";
 
@@ -58,9 +63,18 @@ const IMAGE_HOST = "https://images.67c6c7a.com";
 const PLAY_UA =
     process.env.GUAZI_PLAY_UA !== undefined
         ? process.env.GUAZI_PLAY_UA
-        : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const PLAY_REFERER =
-    process.env.GUAZI_PLAY_REFERER !== undefined ? process.env.GUAZI_PLAY_REFERER : WEB_ORIGIN + "/";
+        : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
+// 官网页面带 <meta name="referrer" content="no-referrer">，默认不带 Referer；
+// 如需强制添加，可显式设置 GUAZI_PLAY_REFERER
+const PLAY_REFERER = process.env.GUAZI_PLAY_REFERER !== undefined ? process.env.GUAZI_PLAY_REFERER : "";
+
+// 可选：探测直链时使用的 HTTP CONNECT 代理，例如 http://192.168.0.103:7893
+const PROXY_URL = (
+    process.env.GUAZI_PROXY ||
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    ""
+).trim();
 
 // 可选：海外/可用网络转发代理。支持 {url} 占位符或自动追加编码后的直链，例如：
 //   GUAZI_STREAM_RELAY="https://my-relay.example.com/proxy?url={url}"
@@ -1164,32 +1178,94 @@ function parseLegacyPlayParams(raw) {
     };
 }
 
+/** 基于 Node 内置模块构造 HTTP CONNECT 代理 Agent（无需第三方依赖） */
+function makeProxyAgents(proxyUrl) {
+    let p;
+    try {
+        p = new URL(proxyUrl);
+    } catch (e) {
+        return null;
+    }
+    if (!p.hostname || !p.port) return null;
+    const connect = (opts, cb) => {
+        const targetHost = String(opts.host || "").replace(/:\d+$/, "");
+        const targetPort = Number(opts.port || (opts.secureEndpoint ? 443 : 80));
+        const isTls = opts.secureEndpoint !== undefined ? opts.secureEndpoint : targetPort === 443;
+        const req = http.request({
+            host: p.hostname,
+            port: Number(p.port),
+            method: "CONNECT",
+            path: `${targetHost}:${targetPort}`,
+            headers: { Host: `${targetHost}:${targetPort}` },
+            timeout: 8000,
+        });
+        req.on("connect", (res, socket) => {
+            if (res.statusCode !== 200) {
+                socket.destroy();
+                return cb(new Error(`代理 CONNECT ${res.statusCode}`));
+            }
+            if (isTls) {
+                cb(null, tls.connect({ socket, servername: opts.servername || targetHost }));
+            } else {
+                cb(null, socket);
+            }
+        });
+        req.on("timeout", () => req.destroy(new Error("代理连接超时")));
+        req.on("error", cb);
+        req.end();
+    };
+    class ProxyHttpsAgent extends https.Agent {
+        createConnection(options, cb) {
+            return connect(options, cb);
+        }
+    }
+    class ProxyHttpAgent extends http.Agent {
+        createConnection(options, cb) {
+            return connect(options, cb);
+        }
+    }
+    return {
+        httpsAgent: new ProxyHttpsAgent(),
+        httpAgent: new ProxyHttpAgent(),
+    };
+}
+
+const PROXY_AGENTS = PROXY_URL ? makeProxyAgents(PROXY_URL) : null;
+
 /**
  * 用极小 Range 请求验证候选直链是否可播
  */
 async function probeCandidate(cand) {
     const started = Date.now();
-    try {
-        const res = await axios.get(cand.url, {
-            headers: { ...cand.header, Range: "bytes=0-255" },
-            timeout: 7000,
-            maxRedirects: 5,
-            validateStatus: () => true,
-            responseType: "text",
-            transformResponse: [(d) => d],
-        });
-        const body = typeof res.data === "string" ? res.data : "";
-        const ok = (res.status === 200 || res.status === 206) && body.includes("#EXTM3U");
-        return {
-            ...cand,
-            status: res.status,
-            ct: (res.headers && res.headers["content-type"]) || "",
-            ok,
-            ms: Date.now() - started,
-        };
-    } catch (e) {
-        return { ...cand, status: 0, ct: "", ok: false, error: e.message, ms: Date.now() - started };
+    // 本地代理偶发 connection reset，网络错误时最多重试一次
+    const attempts = PROXY_AGENTS ? 2 : 1;
+    let last = null;
+    for (let i = 0; i < attempts; i++) {
+        try {
+            const res = await axios.get(cand.url, {
+                headers: { ...cand.header, Range: "bytes=0-255" },
+                timeout: 7000,
+                maxRedirects: 5,
+                validateStatus: () => true,
+                responseType: "text",
+                transformResponse: [(d) => d],
+                ...(PROXY_AGENTS || {}),
+            });
+            const body = typeof res.data === "string" ? res.data : "";
+            const ok = (res.status === 200 || res.status === 206) && body.includes("#EXTM3U");
+            last = {
+                ...cand,
+                status: res.status,
+                ct: (res.headers && res.headers["content-type"]) || "",
+                ok,
+                ms: Date.now() - started,
+            };
+            if (ok || res.status !== 0) return last;
+        } catch (e) {
+            last = { ...cand, status: 0, ct: "", ok: false, error: e.message, ms: Date.now() - started };
+        }
     }
+    return last || { ...cand, status: 0, ct: "", ok: false, ms: Date.now() - started };
 }
 
 /**
@@ -1254,6 +1330,7 @@ async function play(params, context) {
                         header: makeAppPlayHeader(),
                         source: "app",
                         isPreview: Boolean(appLine.isPreview),
+                        priority: appLine.isPreview ? 3 : 1,
                     });
                 }
             } catch (e) {
@@ -1288,6 +1365,7 @@ async function play(params, context) {
                 url: webUrl,
                 header: isAppHost ? makeAppPlayHeader() : makeWebPlayHeader(),
                 source: isAppHost ? "app" : "web",
+                priority: isAppHost ? 1 : 0,
             });
         }
 
@@ -1307,12 +1385,14 @@ async function play(params, context) {
                         header: { "User-Agent": PLAY_UA },
                         source: c.source,
                         isRelay: true,
+                        priority: 0,
                     });
                 }
             }
         }
 
-        // 并行探测 → 命中的线路排前面，未命中的保留作兜底
+        // 并行探测 → 命中的线路排前面；均未命中时优先网页线（海外 CDN77）
+        if (PROXY_AGENTS) logInfo("直链探测已启用代理", { proxy: PROXY_URL.replace(/\/\/[^@]*@/, "//***@") });
         const probed = await Promise.all(candidates.map((c) => probeCandidate(c)));
         probed.forEach((p) => {
             logInfo("播放直链探测", {
@@ -1325,7 +1405,8 @@ async function play(params, context) {
                 error: p.error || undefined,
             });
         });
-        const rank = (p) => (p.ok ? (p.isPreview ? 2 : 0) : p.isPreview ? 3 : 1);
+        const rank = (p) =>
+            p.ok ? (p.isPreview ? 2 : 0) : p.isPreview ? 3 : (p.priority != null ? p.priority : 1) + 1;
         const sorted = [...probed].sort((a, b) => rank(a) - rank(b));
         const hit = sorted.find((p) => p.ok && !p.isPreview) || sorted.find((p) => p.ok);
         if (hit && hit.isRelay) {
