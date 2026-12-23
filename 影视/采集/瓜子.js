@@ -1,7 +1,7 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.2.2
+// @version 1.2.3
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
@@ -60,12 +60,14 @@ L3NhUhsaOVy55MHXnPjdcTX0FaLi+ybXZIfIQ2P4rb19mVq1feMbCXhz+L1rG8oa
 t5lYKfpe8k83ZA==
 -----END PRIVATE KEY-----`;
 
-const PLAY_UA = "Lavf/57.83.100";
-// 可用环境变量 GUAZI_PLAY_REFERER 覆盖（设为空字符串表示不带 Referer）
+// 真机抓包证实的瓜子播放防盗链请求头：UA 必须是 okhttp/3.12.0，Referer 必须是 http://WJiZxLXA2.com/
+// 可用环境变量 GUAZI_PLAY_UA / GUAZI_PLAY_REFERER 覆盖（Referer 设为空字符串表示不带）
+const PLAY_UA = process.env.GUAZI_PLAY_UA !== undefined ? process.env.GUAZI_PLAY_UA : "okhttp/3.12.0";
 const PLAY_REFERER =
     process.env.GUAZI_PLAY_REFERER !== undefined
         ? process.env.GUAZI_PLAY_REFERER
         : "http://WJiZxLXA2.com/";
+const LAVF_UA = "Lavf/57.83.100";
 const PLAY_REFERER_CANDIDATES = ["https://gz.app/", "https://gz360.tv/"];
 const AUTH_FILE = process.env.GUAZI_AUTH_FILE || path.join(os.tmpdir(), "guazi_auth.json");
 const DANMU_API = process.env.DANMU_API || "";
@@ -1336,7 +1338,9 @@ function buildPlayHeaderCandidates(playUrl) {
         cdn: "https://vd.wmvbo.com/",
     };
     const specs = [
-        ["cur_ref", "lavf", refs.cur, false, ""],
+        // 真机 logcat 抓包命中的组合：okhttp UA + 该 Referer，必须放第一位
+        ["okhttp_ref", "okhttp", refs.cur, false, ""],
+        ["lavf_ref", "lavf", refs.cur, false, ""],
         ["lavf_none", "lavf", refs.none, false, ""],
         ["lavf_app", "lavf", refs.app, false, ""],
         ["lavf_site", "lavf", refs.site, false, ""],
@@ -1357,7 +1361,7 @@ function buildPlayHeaderCandidates(playUrl) {
         ["mobile_none", "mobile", refs.none, true, ""],
     ];
     const uas = {
-        lavf: PLAY_UA,
+        lavf: LAVF_UA,
         okhttp: "okhttp/3.12.0",
         exo: "ExoPlayerLib/2.18.1 (Linux; Android 13)",
         dalvik: "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
