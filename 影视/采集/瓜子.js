@@ -1,7 +1,7 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.2.0
+// @version 1.2.1
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
@@ -61,7 +61,12 @@ t5lYKfpe8k83ZA==
 -----END PRIVATE KEY-----`;
 
 const PLAY_UA = "Lavf/57.83.100";
-const PLAY_REFERER = "http://WJiZxLXA2.com/";
+// 可用环境变量 GUAZI_PLAY_REFERER 覆盖（设为空字符串表示不带 Referer）
+const PLAY_REFERER =
+    process.env.GUAZI_PLAY_REFERER !== undefined
+        ? process.env.GUAZI_PLAY_REFERER
+        : "http://WJiZxLXA2.com/";
+const PLAY_REFERER_CANDIDATES = ["https://gz.app/", "https://gz360.tv/"];
 const AUTH_FILE = process.env.GUAZI_AUTH_FILE || path.join(os.tmpdir(), "guazi_auth.json");
 const DANMU_API = process.env.DANMU_API || "";
 const TOKEN_REFRESH_TTL = 10 * 60 * 1000;
@@ -1305,6 +1310,71 @@ async function detail(params, context) {
     }
 }
 
+function makePlayHeader(referer) {
+    const header = { "User-Agent": PLAY_UA };
+    if (referer) header.Referer = referer;
+    return header;
+}
+
+/**
+ * 播放头候选：瓜子 CDN（网宿）对 m3u8 有防盗链，静态猜 Referer 不可靠。
+ * 依次尝试：当前配置 -> 官网 gz.app -> gz360.tv -> 不带 Referer。
+ */
+function buildPlayHeaderCandidates() {
+    const referers = [PLAY_REFERER, ...PLAY_REFERER_CANDIDATES, ""];
+    const seen = new Set();
+    const out = [];
+    for (const r of referers) {
+        const key = String(r || "");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(makePlayHeader(key));
+    }
+    return out;
+}
+
+/**
+ * 用极小 Range 请求探测哪组请求头能拿到 m3u8（200/206 且含 #EXTM3U）。
+ * 网络异常连续两次则提前中止，避免拖慢播放。
+ */
+async function probePlayHeader(playUrl) {
+    const candidates = buildPlayHeaderCandidates();
+    let firstStatus = null;
+    let networkErrors = 0;
+    for (const header of candidates) {
+        try {
+            const res = await axios.get(playUrl, {
+                headers: { ...header, Range: "bytes=0-127" },
+                timeout: 5000,
+                maxRedirects: 3,
+                validateStatus: () => true,
+                responseType: "text",
+                transformResponse: [(d) => d],
+                httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
+            });
+            const body = typeof res.data === "string" ? res.data : "";
+            const status = res.status;
+            if (firstStatus === null) firstStatus = status;
+            const ok = (status === 200 || status === 206) && body.includes("#EXTM3U");
+            logInfo("播放头探测", {
+                referer: header.Referer || "(none)",
+                status,
+                ok,
+                sample: body.slice(0, 32).replace(/\s+/g, " "),
+            });
+            if (ok) return { header, ok: true, firstStatus };
+        } catch (e) {
+            networkErrors += 1;
+            logWarn("播放头探测失败", {
+                referer: header.Referer || "(none)",
+                error: e.message,
+            });
+            if (networkErrors >= 2) break;
+        }
+    }
+    return { header: candidates[0], ok: false, firstStatus };
+}
+
 /**
  * 获取播放地址
  */
@@ -1354,18 +1424,24 @@ async function play(params, context) {
         }
 
         logInfo('获取播放地址', { playId: playId });
+        if (context && context.from) logInfo('播放来源端', { from: context.from });
 
-        const playHeader = {
-            "User-Agent": PLAY_UA,
-            Referer: PLAY_REFERER,
-        };
+        const flag = params.flag || 'play';
+        const playHeader = makePlayHeader(PLAY_REFERER);
 
         const parts = playId.split('||');
         let playResponse;
         if (parts.length < 2) {
+            let finalHeader = playHeader;
+            const probe = await probePlayHeader(playId);
+            if (probe.ok) {
+                finalHeader = probe.header;
+                logInfo('播放头探测命中', { referer: finalHeader.Referer || '(none)' });
+            }
             playResponse = {
-                urls: [{ name: '播放', url: playId }],
-                header: playHeader,
+                urls: [{ name: '播放', url: playId, header: finalHeader }],
+                flag,
+                header: finalHeader,
                 parse: 0
             };
         } else {
@@ -1387,14 +1463,26 @@ async function play(params, context) {
                 // 播放接口失败/返回空地址时，绝不能返回 url='' 的无效项——
                 // 宿主拿到空地址会直接报「视频加载失败」。改为空 urls + parse=1 嗅探兜底。
                 logError('播放地址为空，返回嗅探兜底', { playId });
-                return { urls: [], header: playHeader, parse: 1 };
+                return { urls: [], flag, header: playHeader, parse: 1 };
             }
 
             logInfo('播放地址获取成功', { url: playUrl });
 
+            const probe = await probePlayHeader(playUrl);
+            let finalHeader = playHeader;
+            if (probe.ok) {
+                finalHeader = probe.header;
+                logInfo('播放头探测命中', { referer: finalHeader.Referer || '(none)' });
+            } else {
+                logWarn('播放头探测全部失败，沿用默认请求头（若为 403 可能是 URL 已过期或需其他请求头）', {
+                    firstStatus: probe.firstStatus
+                });
+            }
+
             playResponse = {
-                urls: [{ name: '播放', url: playUrl }],
-                header: playHeader,
+                urls: [{ name: '播放', url: playUrl, header: finalHeader }],
+                flag,
+                header: finalHeader,
                 parse: 0
             };
         }
@@ -1418,10 +1506,8 @@ async function play(params, context) {
         logError('获取播放地址失败', error);
         return {
             urls: [],
-            header: {
-                "User-Agent": PLAY_UA,
-                Referer: PLAY_REFERER,
-            },
+            flag: params.flag || 'play',
+            header: makePlayHeader(PLAY_REFERER),
             parse: 1
         };
     }
