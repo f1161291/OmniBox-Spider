@@ -1,7 +1,7 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.2.1
+// @version 1.2.2
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
@@ -1310,69 +1310,144 @@ async function detail(params, context) {
     }
 }
 
-function makePlayHeader(referer) {
-    const header = { "User-Agent": PLAY_UA };
+function makePlayHeader(referer, ua) {
+    const header = { "User-Agent": ua || PLAY_UA };
     if (referer) header.Referer = referer;
     return header;
 }
 
+const CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const MOBILE_UA =
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.144 Mobile Safari/537.36";
+
 /**
- * 播放头候选：瓜子 CDN（网宿）对 m3u8 有防盗链，静态猜 Referer 不可靠。
- * 依次尝试：当前配置 -> 官网 gz.app -> gz360.tv -> 不带 Referer。
+ * 播放头候选矩阵：瓜子 CDN（网宿）对 m3u8 有访问控制，实测仅变 Referer 时四组均 403，
+ * 因此同时枚举 UA / Referer / Origin / 协议 维度，命中即用。
+ * 每项：{ label, ua, referer, browserLike, scheme }
  */
-function buildPlayHeaderCandidates() {
-    const referers = [PLAY_REFERER, ...PLAY_REFERER_CANDIDATES, ""];
+function buildPlayHeaderCandidates(playUrl) {
+    const refs = {
+        cur: PLAY_REFERER,
+        none: "",
+        app: "https://gz.app/",
+        site: "https://gz360.tv/",
+        api: "https://apinew.uozvr.com/",
+        cdn: "https://vd.wmvbo.com/",
+    };
+    const specs = [
+        ["cur_ref", "lavf", refs.cur, false, ""],
+        ["lavf_none", "lavf", refs.none, false, ""],
+        ["lavf_app", "lavf", refs.app, false, ""],
+        ["lavf_site", "lavf", refs.site, false, ""],
+        ["lavf_api", "lavf", refs.api, false, ""],
+        ["lavf_cdnref", "lavf", refs.cdn, false, ""],
+        ["lavf_none_http", "lavf", refs.none, false, "http"],
+        ["okhttp_none", "okhttp", refs.none, false, ""],
+        ["okhttp_app", "okhttp", refs.app, false, ""],
+        ["exo_none", "exo", refs.none, false, ""],
+        ["dalvik_none", "dalvik", refs.none, false, ""],
+        ["chrome_none", "chrome", refs.none, true, ""],
+        ["chrome_app", "chrome", refs.app, true, ""],
+        ["chrome_site", "chrome", refs.site, true, ""],
+        ["chrome_api", "chrome", refs.api, true, ""],
+        ["chrome_none_http", "chrome", refs.none, true, "http"],
+        ["mobile_app", "mobile", refs.app, true, ""],
+        ["mobile_site", "mobile", refs.site, true, ""],
+        ["mobile_none", "mobile", refs.none, true, ""],
+    ];
+    const uas = {
+        lavf: PLAY_UA,
+        okhttp: "okhttp/3.12.0",
+        exo: "ExoPlayerLib/2.18.1 (Linux; Android 13)",
+        dalvik: "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
+        chrome: CHROME_UA,
+        mobile: MOBILE_UA,
+    };
     const seen = new Set();
     const out = [];
-    for (const r of referers) {
-        const key = String(r || "");
+    for (const [label, uaKey, referer, browserLike, scheme] of specs) {
+        const header = makePlayHeader(referer, uas[uaKey]);
+        if (browserLike) {
+            header.Accept = "*/*";
+            header["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8";
+            if (referer) header.Origin = referer.replace(/\/+$/, "");
+        }
+        const key = JSON.stringify(header) + "|" + scheme + "|" + uaKey;
         if (seen.has(key)) continue;
         seen.add(key);
-        out.push(makePlayHeader(key));
+        let url = playUrl;
+        if (scheme === "http") url = playUrl.replace(/^https:\/\//, "http://");
+        out.push({ label, header, url, browserLike });
     }
     return out;
 }
 
 /**
+ * 播放直链路径带 14 位时间戳（形如 /20261223235509/），记录与当前时间的差值，
+ * 用于判断 403 是否来自直链过期/时间戳异常。
+ */
+function logPlayUrlAge(playUrl) {
+    try {
+        const m = String(playUrl || "").match(/\/(\d{14})\//);
+        if (!m) return;
+        const s = m[1];
+        const ts = Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14)) - 8 * 3600 * 1000;
+        logInfo("播放直链时间戳", { ts: s, ageSec: Math.round((Date.now() - ts) / 1000) });
+    } catch {}
+}
+
+/**
  * 用极小 Range 请求探测哪组请求头能拿到 m3u8（200/206 且含 #EXTM3U）。
- * 网络异常连续两次则提前中止，避免拖慢播放。
+ * 网络异常连续三次则提前中止，避免拖慢播放。
  */
 async function probePlayHeader(playUrl) {
-    const candidates = buildPlayHeaderCandidates();
+    const candidates = buildPlayHeaderCandidates(playUrl);
     let firstStatus = null;
     let networkErrors = 0;
-    for (const header of candidates) {
+    for (const cand of candidates) {
         try {
-            const res = await axios.get(playUrl, {
-                headers: { ...header, Range: "bytes=0-127" },
-                timeout: 5000,
+            const headers = { ...cand.header, Range: "bytes=0-127" };
+            if (cand.browserLike) {
+                headers["Sec-Fetch-Dest"] = "video";
+                headers["Sec-Fetch-Mode"] = "no-cors";
+            }
+            const res = await axios.get(cand.url, {
+                headers,
+                timeout: 4000,
                 maxRedirects: 3,
                 validateStatus: () => true,
                 responseType: "text",
                 transformResponse: [(d) => d],
                 httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
+                httpAgent: new http.Agent({ keepAlive: true }),
             });
             const body = typeof res.data === "string" ? res.data : "";
             const status = res.status;
             if (firstStatus === null) firstStatus = status;
             const ok = (status === 200 || status === 206) && body.includes("#EXTM3U");
             logInfo("播放头探测", {
-                referer: header.Referer || "(none)",
+                label: cand.label,
+                ua: (cand.header["User-Agent"] || "").slice(0, 38),
+                referer: cand.header.Referer || "(none)",
                 status,
+                ct: res.headers && res.headers["content-type"] ? res.headers["content-type"] : "",
                 ok,
-                sample: body.slice(0, 32).replace(/\s+/g, " "),
+                sample: body.slice(0, 24).replace(/\s+/g, " "),
             });
-            if (ok) return { header, ok: true, firstStatus };
+            if (ok) return { header: cand.header, label: cand.label, ok: true, firstStatus };
+            networkErrors = 0;
         } catch (e) {
             networkErrors += 1;
             logWarn("播放头探测失败", {
-                referer: header.Referer || "(none)",
+                label: cand.label,
+                referer: cand.header.Referer || "(none)",
                 error: e.message,
             });
-            if (networkErrors >= 2) break;
+            if (networkErrors >= 3) break;
         }
     }
-    return { header: candidates[0], ok: false, firstStatus };
+    return { header: candidates[0].header, label: candidates[0].label, ok: false, firstStatus };
 }
 
 /**
@@ -1433,10 +1508,11 @@ async function play(params, context) {
         let playResponse;
         if (parts.length < 2) {
             let finalHeader = playHeader;
+            logPlayUrlAge(playId);
             const probe = await probePlayHeader(playId);
             if (probe.ok) {
                 finalHeader = probe.header;
-                logInfo('播放头探测命中', { referer: finalHeader.Referer || '(none)' });
+                logInfo('播放头探测命中', { label: probe.label, referer: finalHeader.Referer || '(none)' });
             }
             playResponse = {
                 urls: [{ name: '播放', url: playId, header: finalHeader }],
@@ -1467,14 +1543,15 @@ async function play(params, context) {
             }
 
             logInfo('播放地址获取成功', { url: playUrl });
+            logPlayUrlAge(playUrl);
 
             const probe = await probePlayHeader(playUrl);
             let finalHeader = playHeader;
             if (probe.ok) {
                 finalHeader = probe.header;
-                logInfo('播放头探测命中', { referer: finalHeader.Referer || '(none)' });
+                logInfo('播放头探测命中', { label: probe.label, referer: finalHeader.Referer || '(none)', ua: (finalHeader["User-Agent"] || '').slice(0, 38) });
             } else {
-                logWarn('播放头探测全部失败，沿用默认请求头（若为 403 可能是 URL 已过期或需其他请求头）', {
+                logWarn('播放头探测全部失败，沿用默认请求头（矩阵 19 组均未命中，详见逐条探测日志）', {
                     firstStatus: probe.firstStatus
                 });
             }
