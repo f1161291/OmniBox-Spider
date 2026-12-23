@@ -1,625 +1,181 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.2.3
+// @version 2.0.0
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
 /**
  * ============================================================================
- * 瓜子APP - OmniBox 爬虫脚本
+ * 瓜子APP - OmniBox 爬虫脚本（v2.0.0 · 改用官方网页端 /Pc 接口）
  * ============================================================================
  *
- * 对齐最新 Guazi 协议（2026-07）：动态 token + 新 AES/headers/多域名
+ * 为什么不再走 App 端 /App 接口：
+ *   App 端（apinew.uozvr.com + RSA/AES 签名 + signUp/signIn token）返回的
+ *   vd.wmvbo.com 直链带网宿 URL 鉴权时间戳，2026-12 起对所有请求头组合一律
+ *   403（Access Denied），App 端链路已无法直接播放。
+ *
+ * 现在改用官方网页端（PC）接口：
+ *   - 接口域：haiwaiapi.1fc8ab0.com（备用 api.anctjd.com / api.nstpsw.com / sdapi.gkfun2x.com）
+ *   - 请求：POST JSON {"params": AES-128-CBC(hex)}，Key=181cc88340ae5b2b，IV=4423d1e2773476ce
+ *   - 响应：{code,data}，data 为 hex 密文，同 Key/IV 解密后为 JSON
+ *   - 无需 token / 签名 / 设备注册
+ *   - 播放直链为普通 m3u8（wjm.eny7kg.com），仅需浏览器 UA + Referer: https://gz360.tv/
  * ============================================================================
  */
 
 const OmniBox = require("omnibox_sdk");
 const crypto = require("crypto");
 const axios = require("axios");
-const https = require("https");
-const http = require("http");
-const fs = require("fs");
-const path = require("path");
-const os = require("os");
 
-/**
- * 对齐最新 Guazi Java 源（2026-07）：动态 token + 新 AES/headers
- */
-const API_HOSTS = [
-    "https://apinew.uozvr.com",
-    "https://api.w32z7vtd.com",
-    "https://api.6a7nnf7.com",
-    "https://api.umygrx3.com",
-    "https://api.rmedphk.com",
+const NAME = "瓜子APP";
+
+/* ============================================================================
+ * 常量与配置
+ * ============================================================================ */
+
+const WEB_HOSTS = [
+    "https://haiwaiapi.1fc8ab0.com",
+    "https://api.anctjd.com",
+    "https://api.nstpsw.com",
+    "https://sdapi.gkfun2x.com",
 ];
 
-const AES_KEY = "OITxa5OqAYjhswxx";
-const AES_IV = "rCMNwZASNBKZ8mXV";
-const DEVICE_OLD_KEY = "aLFBMWpxBrIDAD1Si/KVvm41";
-const RSA_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
-MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDUM5+/y8sPsWkd1/RQS64X259E
-UwxFXFE5HlA65MqrxnPs0JqoSRojSDy5QhwvROlaD6TwRQHKMY2OAZ6SnQeUJsCh
-TEFIR9qUkwrs3/MVUMxjsv6JS6Oe/juclyJGTgVmDhB55EafXsD0SQYVj/QXXsxR
-6ewR5E2kL52yAAD4yQIDAQAB
------END PUBLIC KEY-----`;
-const RSA_PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----
-MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGAe6hKrWLi1zQmjTT1
-ozbE4QdFeJGNxubxld6GrFGximxfMsMB6BpJhpcTouAqywAFppiKetUBBbXwYsYU
-1wNr648XVmPmCMCy4rY8vdliFnbMUj086DU6Z+/oXBdWU3/b1G0DN3E9wULRSwcK
-ZT3wj/cCI1vsCm3gj2R5SqkA9Y0CAwEAAQKBgAJH+4CxV0/zBVcLiBCHvSANm0l7
-HetybTh/j2p0Y1sTXro4ALwAaCTUeqdBjWiLSo9lNwDHFyq8zX90+gNxa7c5EqcW
-V9FmlVXr8VhfBzcZo1nXeNdXFT7tQ2yah/odtdcx+vRMSGJd1t/5k5bDd9wAvYdI
-DblMAg+wiKKZ5KcdAkEA1cCakEN4NexkF5tHPRrR6XOY/XHfkqXxEhMqmNbB9U34
-saTJnLWIHC8IXys6Qmzz30TtzCjuOqKRRy+FMM4TdwJBAJQZFPjsGC+RqcG5UvVM
-iMPhnwe/bXEehShK86yJK/g/UiKrO87h3aEu5gcJqBygTq3BBBoH2md3pr/W+hUM
-WBsCQQChfhTIrdDinKi6lRxrdBnn0Ohjg2cwuqK5zzU9p/N+S9x7Ck8wUI53DKm8
-jUJE8WAG7WLj/oCOWEh+ic6NIwTdAkEAj0X8nhx6AXsgCYRql1klbqtVmL8+95KZ
-K7PnLWG/IfjQUy3pPGoSaZ7fdquG8bq8oyf5+dzjE/oTXcByS+6XRQJAP/5ciy1b
-L3NhUhsaOVy55MHXnPjdcTX0FaLi+ybXZIfIQ2P4rb19mVq1feMbCXhz+L1rG8oa
-t5lYKfpe8k83ZA==
------END PRIVATE KEY-----`;
+const AES_KEY = Buffer.from("181cc88340ae5b2b", "utf8");
+const AES_IV = Buffer.from("4423d1e2773476ce", "utf8");
 
-// 真机抓包证实的瓜子播放防盗链请求头：UA 必须是 okhttp/3.12.0，Referer 必须是 http://WJiZxLXA2.com/
-// 可用环境变量 GUAZI_PLAY_UA / GUAZI_PLAY_REFERER 覆盖（Referer 设为空字符串表示不带）
-const PLAY_UA = process.env.GUAZI_PLAY_UA !== undefined ? process.env.GUAZI_PLAY_UA : "okhttp/3.12.0";
+const WEB_ORIGIN = process.env.GUAZI_WEB_ORIGIN || "https://gz360.tv";
+const IMAGE_HOST = "https://images.67c6c7a.com";
+
+// 网页端播放直链需要的请求头（浏览器 UA + Referer），可用环境变量覆盖
+const PLAY_UA =
+    process.env.GUAZI_PLAY_UA !== undefined
+        ? process.env.GUAZI_PLAY_UA
+        : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PLAY_REFERER =
-    process.env.GUAZI_PLAY_REFERER !== undefined
-        ? process.env.GUAZI_PLAY_REFERER
-        : "http://WJiZxLXA2.com/";
-const LAVF_UA = "Lavf/57.83.100";
-const PLAY_REFERER_CANDIDATES = ["https://gz.app/", "https://gz360.tv/"];
-const AUTH_FILE = process.env.GUAZI_AUTH_FILE || path.join(os.tmpdir(), "guazi_auth.json");
+    process.env.GUAZI_PLAY_REFERER !== undefined ? process.env.GUAZI_PLAY_REFERER : WEB_ORIGIN + "/";
+
 const DANMU_API = process.env.DANMU_API || "";
-const TOKEN_REFRESH_TTL = 10 * 60 * 1000;
 const BAD_HOST_COOLDOWN = 5 * 60 * 1000;
 
-const state = {
-    apiHost: API_HOSTS[0],
-    token: "",
-    tokenId: "",
-    deviceId: "",
-    deviceKey: "",
-    registered: false,
-    tokenReady: false,
-    hostReady: false,
-    tokenRefreshedAt: 0,
-    badHosts: new Map(),
-    tokenInFlight: null,
-};
-
-/**
- * 分类配置
- */
-const CLASSES = [
-    { type_id: "1", type_name: "电影" },
-    { type_id: "2", type_name: "电视剧" },
-    { type_id: "4", type_name: "动漫" },
-    { type_id: "3", type_name: "综艺" },
-    { type_id: "64", type_name: "短剧" }
-];
-
-/**
- * Java SUB_MAP
- */
-const SUB_MAP = {
-    "1": "5",
-    "2": "12",
-    "3": "30",
-    "4": "22",
-    "64": "",
-    "5": "0",
-};
-
-/**
- * 筛选配置
- */
-const FILTERS = {
-    '1': [
-        {
-            key: 'year',
-            name: '年份',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '2026', value: '2026' },
-                { name: '2025', value: '2025' },
-                { name: '2024', value: '2024' },
-                { name: '2023', value: '2023' },
-                { name: '2022', value: '2022' },
-                { name: '2021', value: '2021' },
-                { name: '2020', value: '2020' },
-                { name: '2019', value: '2019' },
-                { name: '2018', value: '2018' },
-                { name: '2017', value: '2017' },
-                { name: '2016', value: '2016' },
-                { name: '2015', value: '2015' },
-                { name: '2014', value: '2014' },
-                { name: '2013', value: '2013' },
-                { name: '2012', value: '2012' },
-                { name: '2011', value: '2011' },
-                { name: '2010', value: '2010' },
-                { name: '2009', value: '2009' },
-                { name: '2008', value: '2008' },
-                { name: '2007', value: '2007' },
-                { name: '2006', value: '2006' },
-                { name: '2005', value: '2005' },
-                { name: '更早', value: '2004' }
-            ]
-        },
-        {
-            key: 'area',
-            name: '地区',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '大陆', value: '大陆' },
-                { name: '香港', value: '香港' },
-                { name: '台湾', value: '台湾' },
-                { name: '美国', value: '美国' },
-                { name: '韩国', value: '韩国' },
-                { name: '日本', value: '日本' },
-                { name: '英国', value: '英国' },
-                { name: '法国', value: '法国' },
-                { name: '泰国', value: '泰国' },
-                { name: '印度', value: '印度' },
-                { name: '其他', value: '其他' }
-            ]
-        },
-        {
-            key: 'sort',
-            name: '排序',
-            init: 'd_id',
-            value: [
-                { name: '最新', value: 'd_id' },
-                { name: '最热', value: 'd_hits' },
-                { name: '推荐', value: 'd_score' }
-            ]
-        }
-    ],
-    '2': [
-        {
-            key: 'year',
-            name: '年份',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '2026', value: '2026' },
-                { name: '2025', value: '2025' },
-                { name: '2024', value: '2024' },
-                { name: '2023', value: '2023' },
-                { name: '2022', value: '2022' },
-                { name: '2021', value: '2021' },
-                { name: '2020', value: '2020' },
-                { name: '2019', value: '2019' },
-                { name: '2018', value: '2018' },
-                { name: '2017', value: '2017' },
-                { name: '2016', value: '2016' },
-                { name: '2015', value: '2015' },
-                { name: '2014', value: '2014' },
-                { name: '2013', value: '2013' },
-                { name: '2012', value: '2012' },
-                { name: '2011', value: '2011' },
-                { name: '2010', value: '2010' },
-                { name: '2009', value: '2009' },
-                { name: '2008', value: '2008' },
-                { name: '2007', value: '2007' },
-                { name: '2006', value: '2006' },
-                { name: '2005', value: '2005' },
-                { name: '更早', value: '2004' }
-            ]
-        },
-        {
-            key: 'area',
-            name: '地区',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '大陆', value: '大陆' },
-                { name: '香港', value: '香港' },
-                { name: '台湾', value: '台湾' },
-                { name: '美国', value: '美国' },
-                { name: '韩国', value: '韩国' },
-                { name: '日本', value: '日本' },
-                { name: '英国', value: '英国' },
-                { name: '法国', value: '法国' },
-                { name: '泰国', value: '泰国' },
-                { name: '印度', value: '印度' },
-                { name: '其他', value: '其他' }
-            ]
-        },
-        {
-            key: 'sort',
-            name: '排序',
-            init: 'd_id',
-            value: [
-                { name: '最新', value: 'd_id' },
-                { name: '最热', value: 'd_hits' },
-                { name: '推荐', value: 'd_score' }
-            ]
-        }
-    ],
-    '4': [
-        {
-            key: 'year',
-            name: '年份',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '2026', value: '2026' },
-                { name: '2025', value: '2025' },
-                { name: '2024', value: '2024' },
-                { name: '2023', value: '2023' },
-                { name: '2022', value: '2022' },
-                { name: '2021', value: '2021' },
-                { name: '2020', value: '2020' },
-                { name: '2019', value: '2019' },
-                { name: '2018', value: '2018' },
-                { name: '2017', value: '2017' },
-                { name: '2016', value: '2016' },
-                { name: '2015', value: '2015' }
-            ]
-        },
-        {
-            key: 'area',
-            name: '地区',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '大陆', value: '大陆' },
-                { name: '日本', value: '日本' },
-                { name: '美国', value: '美国' },
-                { name: '其他', value: '其他' }
-            ]
-        },
-        {
-            key: 'sort',
-            name: '排序',
-            init: 'd_id',
-            value: [
-                { name: '最新', value: 'd_id' },
-                { name: '最热', value: 'd_hits' },
-                { name: '推荐', value: 'd_score' }
-            ]
-        }
-    ],
-    '3': [
-        {
-            key: 'year',
-            name: '年份',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '2026', value: '2026' },
-                { name: '2025', value: '2025' },
-                { name: '2024', value: '2024' },
-                { name: '2023', value: '2023' },
-                { name: '2022', value: '2022' }
-            ]
-        },
-        {
-            key: 'area',
-            name: '地区',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '大陆', value: '大陆' },
-                { name: '台湾', value: '台湾' },
-                { name: '韩国', value: '韩国' }
-            ]
-        },
-        {
-            key: 'sort',
-            name: '排序',
-            init: 'd_id',
-            value: [
-                { name: '最新', value: 'd_id' },
-                { name: '最热', value: 'd_hits' },
-                { name: '推荐', value: 'd_score' }
-            ]
-        }
-    ],
-    '64': [
-        {
-            key: 'year',
-            name: '年份',
-            init: '0',
-            value: [
-                { name: '全部', value: '0' },
-                { name: '2026', value: '2026' },
-                { name: '2025', value: '2025' },
-                { name: '2024', value: '2024' },
-                { name: '2023', value: '2023' }
-            ]
-        },
-        {
-            key: 'sort',
-            name: '排序',
-            init: 'd_id',
-            value: [
-                { name: '最新', value: 'd_id' },
-                { name: '最热', value: 'd_hits' },
-                { name: '推荐', value: 'd_score' }
-            ]
-        }
-    ]
-};
-
-/**
- * API 路径
- */
 const API_PATHS = {
-    INDEX_LIST: '/App/IndexList/indexList',
-    PLAY_INFO: '/App/IndexPlay/playInfo',
-    VURL_SHOW: '/App/Resource/Vurl/show',
-    VURL_DETAIL: '/App/Resource/VurlDetail/showOne',
-    FIND_MORE: '/App/Index/findMoreVod',
-    SIGN_UP: '/App/Authentication/Device/signUp',
-    SIGN_IN: '/App/Authentication/Device/signIn',
-    REFRESH: '/App/Authentication/Authenticator/refresh'
+    CONDITION: "/Pc/Search/GetCondition",
+    HOME: "/Pc/Index/CategoryList",
+    CATEGORY: "/Pc/Search/GetConditionList",
+    SEARCH: "/Pc/Search/GetList",
+    VOD_INFO: "/Pc/Resource/GetVodInfo",
+    PLAY_LIST: "/Pc/Resource/GetOnePlayList",
 };
 
-/**
- * 缓存管理
- */
-const cache = {
-    data: new Map(),
-    ttl: {
-        category: 300000,
-        detail: 600000,
-        play: 300000,
-        search: 60000
-    },
-    get: (key) => {
-        const item = cache.data.get(key);
-        if (!item) return null;
-        if (Date.now() > item.expire) {
-            cache.data.delete(key);
-            return null;
-        }
-        return item.data;
-    },
-    set: (key, data, type = 'category') => {
-        cache.data.set(key, {
-            data,
-            expire: Date.now() + cache.ttl[type]
-        });
-        if (cache.data.size > 200) cache.data.clear();
-    }
+const state = {
+    apiHost: "",
+    badHosts: new Map(),
 };
 
-/**
- * 日志工具
- */
+/* ============================================================================
+ * 日志与通用工具
+ * ============================================================================ */
+
 const logInfo = (message, data = null) => {
     if (data) {
-        OmniBox.log("info", `[瓜子APP] ${message}: ${JSON.stringify(data)}`);
+        OmniBox.log("info", `[${NAME}] ${message}: ${JSON.stringify(data)}`);
     } else {
-        OmniBox.log("info", `[瓜子APP] ${message}`);
+        OmniBox.log("info", `[${NAME}] ${message}`);
     }
 };
 
 const logError = (message, error) => {
-    OmniBox.log("error", `[瓜子APP] ${message}: ${error.message || error}`);
+    OmniBox.log("error", `[${NAME}] ${message}: ${(error && error.message) || error}`);
 };
 
 const logWarn = (message) => {
-    OmniBox.log("warn", `[瓜子APP] ${message}`);
+    OmniBox.log("warn", `[${NAME}] ${message}`);
 };
 
-function stableStringify(value) {
-    if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
-    if (!value || typeof value !== "object") return JSON.stringify(value);
-    return `{${Object.keys(value)
-        .sort()
-        .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
-        .join(",")}}`;
-}
+/* ============================================================================
+ * 缓存（内存，简单 TTL）
+ * ============================================================================ */
 
-function apiJsonStringify(value) {
-    return JSON.stringify(value).replace(/[^\x00-\x7F]/g, (char) => {
-        return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
-    });
-}
-
-function md5Upper(value) {
-    return crypto.createHash("md5").update(String(value)).digest("hex").toUpperCase();
-}
-
-function aesEncryptHex(text, key = AES_KEY, iv = AES_IV) {
-    const cipher = crypto.createCipheriv("aes-128-cbc", Buffer.from(key, "utf8"), Buffer.from(iv, "utf8"));
-    cipher.setAutoPadding(true);
-    return Buffer.concat([cipher.update(String(text), "utf8"), cipher.final()]).toString("hex").toUpperCase();
-}
-
-function aesDecryptHex(hexText, key, iv) {
-    const decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.from(key, "utf8"), Buffer.from(iv, "utf8"));
-    decipher.setAutoPadding(true);
-    return Buffer.concat([
-        decipher.update(Buffer.from(String(hexText || ""), "hex")),
-        decipher.final(),
-    ]).toString("utf8");
-}
-
-function rsaEncrypt(data) {
-    return crypto
-        .publicEncrypt(
-            { key: RSA_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_PADDING },
-            Buffer.from(String(data), "utf8")
-        )
-        .toString("base64");
-}
-
-function rsaDecrypt(encryptedText) {
-    const encrypted = Buffer.from(String(encryptedText || ""), "base64");
-    try {
-        return crypto
-            .privateDecrypt({ key: RSA_PRIVATE_KEY, padding: crypto.constants.RSA_PKCS1_PADDING }, encrypted)
-            .toString("utf8");
-    } catch (error) {
-        if (!crypto.constants.RSA_NO_PADDING) throw error;
-    }
-    const raw = crypto.privateDecrypt({ key: RSA_PRIVATE_KEY, padding: crypto.constants.RSA_NO_PADDING }, encrypted);
-    if (raw[0] !== 0x00 || raw[1] !== 0x02) throw new Error("响应密钥 RSA padding 不匹配");
-    const split = raw.indexOf(0x00, 2);
-    if (split < 10) throw new Error("响应密钥 RSA padding 无效");
-    return raw.slice(split + 1).toString("utf8");
-}
-
-function loadAuth() {
-    try {
-        if (fs.existsSync(AUTH_FILE)) {
-            const data = JSON.parse(fs.readFileSync(AUTH_FILE, "utf8"));
-            state.token = String(data.token || "");
-            state.tokenId = String(data.tokenId || data.token_id || "");
-            state.deviceId = String(data.deviceId || data.device_id || "");
-            state.deviceKey = String(data.deviceKey || data.device_key || "");
-            state.registered = !!data.registered || !!state.token;
-            state.tokenRefreshedAt = Number(data.refreshedAt || 0);
+const cache = {
+    data: new Map(),
+    ttl: {
+        condition: 30 * 60 * 1000,
+        category: 5 * 60 * 1000,
+        detail: 10 * 60 * 1000,
+        search: 2 * 60 * 1000,
+    },
+    get(key) {
+        const item = this.data.get(key);
+        if (!item) return null;
+        if (Date.now() > item.expire) {
+            this.data.delete(key);
+            return null;
         }
-    } catch {}
+        return item.value;
+    },
+    set(key, value, type = "category") {
+        this.data.set(key, { value, expire: Date.now() + (this.ttl[type] || 0) });
+        if (this.data.size > 200) this.data.clear();
+    },
+};
 
-    if (state.deviceId && state.deviceKey) return;
+/* ============================================================================
+ * 加解密与网络请求
+ * ============================================================================ */
 
-    state.deviceId = String(864150060000000 + Math.floor(Math.random() * 10000));
-    state.deviceKey = crypto.randomBytes(20).toString("hex").toUpperCase();
-    state.token = "";
-    state.tokenId = "";
-    state.registered = false;
-    state.tokenRefreshedAt = 0;
-    saveAuth();
+/** AES-128-CBC(PKCS7) → hex */
+function encryptParams(jsonText) {
+    const cipher = crypto.createCipheriv("aes-128-cbc", AES_KEY, AES_IV);
+    let out = cipher.update(jsonText, "utf8", "hex");
+    out += cipher.final("hex");
+    return out;
 }
 
-function saveAuth() {
-    try {
-        fs.writeFileSync(
-            AUTH_FILE,
-            JSON.stringify(
-                {
-                    token: state.token,
-                    tokenId: state.tokenId,
-                    deviceId: state.deviceId,
-                    deviceKey: state.deviceKey,
-                    registered: state.registered,
-                    refreshedAt: state.tokenRefreshedAt,
-                },
-                null,
-                2
-            )
-        );
-    } catch (e) {
-        logWarn(`保存认证信息失败: ${e.message}`);
-    }
-}
-
-function getHeaders() {
-    return {
-        "User-Agent": PLAY_UA,
-        code: "GZ0369",
-        deviceId: state.deviceId || "",
-        lang: "zh_cn",
-        "Cache-Control": "no-cache",
-        "Content-Type": "application/x-www-form-urlencoded",
-        Version: "2604028",
-        PackageName: "com.ae06aebdbb.y286327f5a.ofe849883320260517",
-        Ver: "3.0.3.2",
-        "api-ver": "3.0.3.2",
-    };
+/** hex → AES-128-CBC(PKCS7) → jsonText */
+function decryptData(hexText) {
+    const decipher = crypto.createDecipheriv("aes-128-cbc", AES_KEY, AES_IV);
+    let out = decipher.update(String(hexText).trim(), "hex", "utf8");
+    out += decipher.final("utf8");
+    return out;
 }
 
 const client = axios.create({
-    timeout: 12000,
-    maxRedirects: 3,
-    httpAgent: new http.Agent({ keepAlive: true }),
-    httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
-    validateStatus: () => true,
+    timeout: 15000,
+    maxRedirects: 0,
+    headers: {
+        Accept: "application/json, text/plain, */*",
+    },
 });
 
-/**
- * 域名容灾：
- * 不使用 HEAD 探测（HEAD 200 无法区分真实 API 与已被劫持/停放的跳转页，
- * 且主域名偶发 HEAD 失败会被误杀）。改为按 API_HOSTS 顺序请求，
- * 仅当响应是合法加密 JSON 时才认定域名可用；失败自动标记并切换下一个域名。
- */
-function markBadHost(host, reason) {
-    if (!host) return;
-    state.badHosts.set(host, Date.now() + BAD_HOST_COOLDOWN);
-    if (state.apiHost === host) {
-        state.apiHost = "";
-        state.hostReady = false;
-    }
-    logWarn(`API 域名不可用，切换备用域名: ${host} (${reason})`);
-}
-
-function getCandidateHosts(preferredHost = "") {
+function getCandidateHosts() {
     const now = Date.now();
     for (const [host, until] of state.badHosts.entries()) {
         if (until <= now) state.badHosts.delete(host);
     }
-    const list = [];
-    if (preferredHost && !state.badHosts.has(preferredHost)) list.push(preferredHost);
-    for (const host of API_HOSTS) {
-        if (!state.badHosts.has(host) && !list.includes(host)) list.push(host);
+    const list = WEB_HOSTS.filter((h) => !state.badHosts.has(h));
+    if (state.apiHost && list.includes(state.apiHost)) {
+        // 上次成功的主机优先
+        return [state.apiHost, ...list.filter((h) => h !== state.apiHost)];
     }
-    if (list.length === 0) {
-        // 全部处于冷却期时，只重试主域名一次，避免反复打已确认失效的备用域名
-        return [API_HOSTS[0]];
-    }
-    return list;
+    return list.length > 0 ? list : [WEB_HOSTS[0]];
 }
 
-async function findAvailableHost() {
-    const host = API_HOSTS.find((h) => !state.badHosts.has(h)) || API_HOSTS[0];
-    state.apiHost = host;
-    state.hostReady = true;
-    return host;
+function markBadHost(host, reason) {
+    state.badHosts.set(host, Date.now() + BAD_HOST_COOLDOWN);
+    if (state.apiHost === host) state.apiHost = "";
+    logWarn(`接口域名不可用，切换备用域名: ${host} (${reason})`);
 }
 
-async function ensureHost() {
-    if (!state.hostReady || !state.apiHost || state.badHosts.has(state.apiHost)) {
-        await findAvailableHost();
-    }
-    return state.apiHost;
-}
-
-function applyAuth(result = {}) {
-    const newToken = String(result.token || "");
-    if (!newToken) throw new Error(`Token 获取失败: ${JSON.stringify(result)}`);
-    state.token = newToken;
-    const newTokenId = String(result.app_user_id || result.token_id || "");
-    if (newTokenId) state.tokenId = newTokenId;
-    state.tokenRefreshedAt = Date.now();
-    saveAuth();
-}
-
-async function postToHost(host, path, body) {
-    const res = await client.post(`${host}${path}`, body, { headers: getHeaders() });
-    if (res.status < 200 || res.status >= 400) {
-        throw new Error(`HTTP ${res.status} ${path}`);
-    }
-    let response;
-    try {
-        response = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    } catch (e) {
-        throw new Error(`非 JSON 响应(域名可能被劫持): ${host}${path}`);
-    }
-    if (!response || typeof response !== "object" || response.code == null) {
-        throw new Error(`无效 API 响应结构: ${host}${path}`);
-    }
-    return response;
-}
-
-async function rawApiRequest(path, params = {}, retry = 0, options = {}) {
-    const authPath = String(path).startsWith("/App/Authentication/");
-    if (!authPath) await ensureToken();
-
-    const requestParams = { ...(params || {}) };
-    if (Object.prototype.hasOwnProperty.call(requestParams, "token")) requestParams.token = state.token;
-    if (Object.prototype.hasOwnProperty.call(requestParams, "token_id")) requestParams.token_id = state.tokenId;
-
-    const useCache = options.useCache === true && !authPath;
-    const cacheKey = `${path}|${stableStringify(requestParams)}|${state.tokenId}`;
-    if (useCache) {
+/**
+ * 调用网页端接口
+ * @param {string} path    接口路径，如 /Pc/Index/CategoryList
+ * @param {object} payload 业务参数（自动做 AES 加密、包成 {params:hex}）
+ * @param {object} options { cacheType }
+ */
+async function webRequest(path, payload = {}, options = {}) {
+    const cacheType = options.cacheType || "";
+    const cacheKey = cacheType ? `${path}|${JSON.stringify(payload)}` : "";
+    if (cacheType) {
         const cached = cache.get(cacheKey);
         if (cached) {
             logInfo("使用缓存数据", { path });
@@ -627,168 +183,106 @@ async function rawApiRequest(path, params = {}, retry = 0, options = {}) {
         }
     }
 
-    const jsonParams = apiJsonStringify(requestParams);
-    const requestKey = aesEncryptHex(jsonParams);
-    const time = String(Math.floor(Date.now() / 1000));
-    const keys = rsaEncrypt(JSON.stringify({ iv: AES_IV, key: AES_KEY }));
-    const tokenForSign = state.token || "";
-    const signStr =
-        `token_id=,token=${tokenForSign},phone_type=1,request_key=${requestKey}` +
-        `,app_id=1,time=${time},keys=${keys}*&zvdvdvddbfikkkumtmdwqppp?|4Y!s!2br`;
-    const signature = md5Upper(signStr);
+    const body = JSON.stringify({ params: encryptParams(JSON.stringify(payload || {})) });
+    const headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": PLAY_UA,
+        Origin: WEB_ORIGIN,
+        Referer: WEB_ORIGIN + "/",
+    };
 
-    const body = new URLSearchParams({
-        token: tokenForSign,
-        token_id: "",
-        phone_type: "1",
-        time,
-        phone_model: "xiaomi-25031",
-        keys,
-        request_key: requestKey,
-        signature,
-        app_id: "1",
-        ad_version: "1",
-    }).toString();
-
-    const hosts = getCandidateHosts(state.apiHost);
+    const hosts = getCandidateHosts();
     let lastError = null;
     for (let i = 0; i < hosts.length; i++) {
         const host = hosts[i];
-        logInfo(`发送API请求`, { url: `${host}${path}`, retry, attempt: i + 1 });
-        let response;
         try {
-            response = await postToHost(host, path, body);
-        } catch (e) {
-            lastError = e;
-            markBadHost(host, e.message);
-            continue;
-        }
-
-        state.apiHost = host;
-        state.hostReady = true;
-        state.badHosts.delete(host);
-
-        if (response.code != null && Number(response.code) !== 200) {
-            if (retry < 1 && !authPath) {
-                state.tokenReady = false;
-                await ensureToken(true);
-                return rawApiRequest(path, params, retry + 1, options);
+            const res = await client.post(`${host}${path}`, body, {
+                headers,
+                validateStatus: () => true,
+                responseType: "text",
+                transformResponse: [(d) => d],
+            });
+            if (res.status < 200 || res.status >= 400) {
+                throw new Error(`HTTP ${res.status}`);
             }
-            throw new Error(`请求失败: ${JSON.stringify(response)}`);
-        }
-
-        let result;
-        try {
-            const encryptedData = response.data || {};
-            if (!encryptedData.keys || !encryptedData.response_key) {
-                throw new Error(`API 返回缺少加密数据: ${path}`);
+            const raw = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
+            let json;
+            try {
+                json = JSON.parse(raw);
+            } catch (e) {
+                throw new Error("非 JSON 响应");
             }
-            const keyInfo = JSON.parse(rsaDecrypt(encryptedData.keys));
-            const decrypted = aesDecryptHex(encryptedData.response_key, keyInfo.key, keyInfo.iv);
-            result = JSON.parse(decrypted);
-        } catch (e) {
-            lastError = e;
-            markBadHost(host, `解密失败: ${e.message}`);
-            continue;
-        }
+            if (!json || typeof json !== "object") {
+                throw new Error("无效响应结构");
+            }
+            if (json.code != null && Number(json.code) !== 200 && Number(json.code) !== 0) {
+                // 业务错误：与域名无关，直接抛出
+                const err = new Error(`接口返回错误(${json.code}): ${json.msg || ""}`);
+                err.bizError = true;
+                throw err;
+            }
 
-        if (useCache) {
-            const cacheType = options.cacheType || "category";
-            cache.set(cacheKey, result, cacheType);
-        }
-        logInfo("API请求成功", { path, host });
-        return result;
-    }
-    throw lastError || new Error(`所有 API 域名均不可用: ${path}`);
-}
-
-async function signUp() {
-    const result = await rawApiRequest(API_PATHS.SIGN_UP, {
-        new_key: state.deviceKey,
-        old_key: DEVICE_OLD_KEY,
-        phone_type: 1,
-        code: "",
-    });
-    applyAuth(result);
-    state.registered = true;
-    saveAuth();
-}
-
-async function signIn() {
-    const result = await rawApiRequest(API_PATHS.SIGN_IN, {
-        new_key: state.deviceKey,
-        old_key: DEVICE_OLD_KEY,
-    });
-    applyAuth(result);
-}
-
-async function ensureToken(force = false) {
-    if (!force && state.tokenReady && state.token) return;
-    if (state.tokenInFlight) {
-        await state.tokenInFlight.catch(() => {});
-        if (!force && state.tokenReady && state.token) return;
-    }
-    const run = async () => {
-        loadAuth();
-        if (!state.token) {
-            if (state.registered) {
-                await signIn();
-            } else {
+            let data = json.data;
+            if (typeof data === "string") {
                 try {
-                    await signUp();
+                    data = JSON.parse(decryptData(data));
                 } catch (e) {
-                    // deviceId 随机空间有限，可能撞到已注册设备；服务端会要求改用 signIn
-                    logWarn(`设备注册失败，回退设备登录: ${e.message}`);
-                    await signIn();
+                    throw new Error(`响应解密失败: ${e.message}`);
                 }
             }
+            if (data == null) data = {};
+
+            state.apiHost = host;
+            state.badHosts.delete(host);
+            if (cacheType) cache.set(cacheKey, data, cacheType);
+            logInfo("API请求成功", { path, host });
+            return data;
+        } catch (e) {
+            if (e && e.bizError) throw e;
+            lastError = e;
+            markBadHost(host, (e && e.message) || String(e));
         }
-        if (force || !state.tokenRefreshedAt || (Date.now() - state.tokenRefreshedAt) >= TOKEN_REFRESH_TTL) {
-            try {
-                applyAuth(await rawApiRequest(API_PATHS.REFRESH, {}));
-            } catch (error) {
-                logWarn(`Token 刷新失败，回退设备登录: ${error.message}`);
-                await signIn();
-            }
-        }
-        state.tokenReady = true;
-    };
-    state.tokenInFlight = run().finally(() => {
-        state.tokenInFlight = null;
-    });
-    return state.tokenInFlight;
+    }
+    throw lastError || new Error(`所有接口域名均不可用: ${path}`);
 }
 
-/**
- * API 请求函数（兼容旧调用）
- */
-const apiRequest = async (data, path, cacheType = "category", retries = 0) => {
-    try {
-        return await rawApiRequest(path, data, 0, {
-            useCache: cacheType !== "none",
-            cacheType: cacheType === "none" ? "category" : cacheType,
-        });
-    } catch (e) {
-        if (retries > 0) {
-            logWarn(`API请求失败，重试: ${e.message}`);
-            try {
-                return await rawApiRequest(path, data, 0, {
-                    useCache: false,
-                    cacheType: cacheType === "none" ? "category" : cacheType,
-                });
-            } catch (e2) {
-                logError("API请求最终失败", e2);
-                return null;
-            }
-        }
-        logError("API请求最终失败", e);
-        return null;
-    }
-};
+/* ============================================================================
+ * 数据映射工具
+ * ============================================================================ */
 
-/**
- * 获取分辨率分数（用于排序）
- */
+function normalizePic(raw) {
+    let u = String(raw || "").trim();
+    if (!u) return "";
+    if (/^https?:\/\//i.test(u)) return u;
+    if (u.startsWith("//")) return "https:" + u;
+    return IMAGE_HOST + (u.startsWith("/") ? u : "/" + u);
+}
+
+function formatRemarks(vod = {}) {
+    const nc = String(vod.new_continue || "").trim();
+    if (nc && nc !== "0") return nc;
+    const cont = String(vod.vod_continu == null ? "" : vod.vod_continu).trim();
+    if (cont && cont !== "0") {
+        return /^\d+$/.test(cont) ? `更新至${cont}集` : cont;
+    }
+    const title = String(vod.vod_title || "").trim();
+    if (title) return title;
+    const score = String(vod.vod_scroe || "").trim();
+    if (score && score !== "0" && score !== "0.0") return `${score}分`;
+    return "电影";
+}
+
+function mapVod(item = {}) {
+    const id = String(item.vod_id == null ? "" : item.vod_id).trim();
+    const name = String(item.vod_name || item.c_name || "").trim();
+    return {
+        vod_id: id,
+        vod_name: name,
+        vod_pic: normalizePic(item.vod_pic || item.c_pic || item.pic),
+        vod_remarks: formatRemarks(item),
+    };
+}
+
 const getResolutionScore = (res) => {
     const r = String(res || "").toLowerCase().replace("p", "");
     if (r === "8k") return 100;
@@ -796,40 +290,30 @@ const getResolutionScore = (res) => {
     if (r === "1440") return 80;
     if (r === "1080") return 70;
     if (r === "720") return 60;
-    if (r === "超清") return 50;
-    if (r === "高清") return 40;
-    if (r === "标清") return 30;
+    if (r === "480") return 50;
     return 10;
 };
 
-function parseParamString(value) {
-    const text = String(value || "").replace(/&amp;/g, "&").replace(/^\?/, "");
-    const params = {};
-    for (const [key, val] of new URLSearchParams(text)) {
-        params[key === "vod_d_id" ? "vod_id" : key] = val;
-    }
-    return params;
-}
+/* ============================================================================
+ * 弹幕与元数据工具
+ * ============================================================================ */
 
-/**
- * 弹幕工具函数
- */
 const preprocessTitle = (title) => {
     if (!title) return "";
     return title
         .replace(/4[kK]|[xX]26[45]|720[pP]|1080[pP]|2160[pP]/g, " ")
-        .replace(/[hH]\\.?26[45]/g, " ")
+        .replace(/[hH]\.?26[45]/g, " ")
         .replace(/BluRay|WEB-DL|HDR|REMUX/gi, " ")
         .replace(/\.mp4|\.mkv|\.avi|\.flv/gi, " ");
 };
 
 const chineseToArabic = (cn) => {
-    const map = { '零': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
+    const map = { 零: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
     if (!isNaN(cn)) return parseInt(cn, 10);
     if (cn.length === 1) return map[cn] || cn;
     if (cn.length === 2) {
-        if (cn[0] === '十') return 10 + map[cn[1]];
-        if (cn[1] === '十') return map[cn[0]] * 10;
+        if (cn[0] === "十") return 10 + map[cn[1]];
+        if (cn[1] === "十") return map[cn[0]] * 10;
     }
     if (cn.length === 3) return map[cn[0]] * 10 + map[cn[2]];
     return cn;
@@ -838,59 +322,40 @@ const chineseToArabic = (cn) => {
 const extractEpisode = (title) => {
     if (!title) return "";
     const processedTitle = preprocessTitle(title).trim();
-
     const cnMatch = processedTitle.match(/第\s*([零一二三四五六七八九十0-9]+)\s*[集话章节回期]/);
     if (cnMatch) return String(chineseToArabic(cnMatch[1]));
-
     const seMatch = processedTitle.match(/[Ss](?:\d{1,2})?[-._\s]*[Ee](\d{1,3})/i);
     if (seMatch) return seMatch[1];
-
     const epMatch = processedTitle.match(/\b(?:EP|E)[-._\s]*(\d{1,3})\b/i);
     if (epMatch) return epMatch[1];
-
-    const bracketMatch = processedTitle.match(/[\[\(【(](\d{1,3})[\]\)】)]/);
-    if (bracketMatch) {
-        const num = bracketMatch[1];
-        if (!["720", "1080", "480"].includes(num)) return num;
-    }
-
     return "";
 };
 
 const buildFileNameForDanmu = (vodName, episodeTitle) => {
     if (!vodName) return "";
-    if (!episodeTitle || episodeTitle === '正片' || episodeTitle === '播放') return vodName;
-
+    if (!episodeTitle || episodeTitle === "正片" || episodeTitle === "播放") return vodName;
     const digits = extractEpisode(episodeTitle);
     if (digits) {
         const epNum = parseInt(digits, 10);
         if (epNum > 0) {
-            if (epNum < 10) return `${vodName} S01E0${epNum}`;
-            return `${vodName} S01E${epNum}`;
+            return epNum < 10 ? `${vodName} S01E0${epNum}` : `${vodName} S01E${epNum}`;
         }
     }
     return vodName;
 };
 
 const buildScrapedDanmuFileName = (scrapeData, scrapeType, mapping, fallbackVodName, fallbackEpisodeName) => {
-    if (!scrapeData) {
-        return buildFileNameForDanmu(fallbackVodName, fallbackEpisodeName);
-    }
-
-    if (scrapeType === 'movie') {
-        return scrapeData.title || fallbackVodName;
-    }
-
+    if (!scrapeData) return buildFileNameForDanmu(fallbackVodName, fallbackEpisodeName);
+    if (scrapeType === "movie") return scrapeData.title || fallbackVodName;
     const title = scrapeData.title || fallbackVodName;
-    const seasonAirYear = scrapeData.seasonAirYear || '';
+    const seasonAirYear = scrapeData.seasonAirYear || "";
     const seasonNumber = mapping?.seasonNumber || 1;
     const episodeNumber = mapping?.episodeNumber || 1;
-    return `${title}.${seasonAirYear}.S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+    return `${title}.${seasonAirYear}.S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}`;
 };
 
 const matchDanmu = async (fileName) => {
     if (!DANMU_API || !fileName) return [];
-
     try {
         logInfo(`匹配弹幕: ${fileName}`);
         const matchUrl = `${DANMU_API}/api/v2/match`;
@@ -898,41 +363,28 @@ const matchDanmu = async (fileName) => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent": PLAY_UA,
             },
             body: JSON.stringify({ fileName }),
         });
-
         if (response.statusCode !== 200) {
             logInfo(`弹幕匹配失败: HTTP ${response.statusCode}`);
             return [];
         }
-
         const matchData = JSON.parse(response.body);
         if (!matchData.isMatched) return [];
-
         const matches = matchData.matches || [];
         if (matches.length === 0) return [];
-
         const firstMatch = matches[0];
         const episodeId = firstMatch.episodeId;
         const animeTitle = firstMatch.animeTitle || "";
         const episodeTitle = firstMatch.episodeTitle || "";
         if (!episodeId) return [];
-
         let danmakuName = "弹幕";
-        if (animeTitle && episodeTitle) {
-            danmakuName = `${animeTitle} - ${episodeTitle}`;
-        } else if (animeTitle) {
-            danmakuName = animeTitle;
-        } else if (episodeTitle) {
-            danmakuName = episodeTitle;
-        }
-
-        return [{
-            name: danmakuName,
-            url: `${DANMU_API}/api/v2/comment/${episodeId}?format=xml`,
-        }];
+        if (animeTitle && episodeTitle) danmakuName = `${animeTitle} - ${episodeTitle}`;
+        else if (animeTitle) danmakuName = animeTitle;
+        else if (episodeTitle) danmakuName = episodeTitle;
+        return [{ name: danmakuName, url: `${DANMU_API}/api/v2/comment/${episodeId}?format=xml` }];
     } catch (e) {
         logWarn(`弹幕匹配失败: ${e.message}`);
         return [];
@@ -941,34 +393,31 @@ const matchDanmu = async (fileName) => {
 
 const encodeMeta = (obj) => {
     try {
-        return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+        return Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
     } catch {
-        return '';
+        return "";
     }
 };
 
 const decodeMeta = (str) => {
     try {
-        const raw = Buffer.from(str, 'base64').toString('utf8');
+        const raw = Buffer.from(str, "base64").toString("utf8");
         return JSON.parse(raw);
     } catch {
         return {};
     }
 };
 
+/** 从形如 "164388/12" 的 vod_id 中取出纯数字 ID */
 const extractVodIdForApi = (rawVideoId) => {
-    const text = String(rawVideoId || '').trim();
-    if (!text) return '';
-
+    const text = String(rawVideoId || "").trim();
+    if (!text) return "";
     const decoded = decodeURIComponent(text);
     const pathMatch = decoded.match(/\/id\/(\d+)\.html/i);
     if (pathMatch?.[1]) return pathMatch[1];
-
-    const firstPart = decoded.split('/')[0];
+    const firstPart = decoded.split("/")[0];
     if (/^\d+$/.test(firstPart)) return firstPart;
-
-    const numMatch = decoded.match(/(\d+)/);
-    return numMatch?.[1] || decoded;
+    return decoded;
 };
 
 /* ============================================================================
@@ -980,38 +429,50 @@ const extractVodIdForApi = (rawVideoId) => {
  */
 async function home(params, context) {
     try {
-        logInfo('处理首页请求');
+        logInfo("处理首页请求");
+        const [cond, homeData] = await Promise.all([
+            webRequest(API_PATHS.CONDITION, {}, { cacheType: "condition" }),
+            webRequest(API_PATHS.HOME, {}, { cacheType: "category" }),
+        ]);
 
-        const data = await apiRequest({
-            area: '0',
-            year: '0',
-            pageSize: '100',
-            sort: 'd_id',
-            page: '1'
-        }, API_PATHS.INDEX_LIST, 'category');
+        const classes = (cond.column || [])
+            .filter((c) => Number(c.value) !== 0)
+            .map((c) => ({ type_id: String(c.value), type_name: c.name }));
 
-        let list = [];
-        if (data?.list) {
-            list = data.list.map(item => ({
-                vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
-                vod_name: item.vod_name,
-                vod_pic: item.vod_pic,
-                vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
-            }));
+        const areaVals = (cond.area || []).map((a) => ({ name: a.name, value: String(a.value) }));
+        const yearVals = (cond.year || []).map((y) => ({ name: y.name, value: String(y.value) }));
+        const sortVals = Object.values(cond.sort || {}).map((s) => ({ name: s.name, value: String(s.value) }));
+
+        const filters = {};
+        classes.forEach((c) => {
+            filters[c.type_id] = [
+                { key: "area", name: "地区", init: "0", value: areaVals.length ? areaVals : [{ name: "全部", value: "0" }] },
+                { key: "year", name: "年份", init: "0", value: yearVals.length ? yearVals : [{ name: "全部", value: "0" }] },
+                {
+                    key: "sort",
+                    name: "排序",
+                    init: sortVals.length ? sortVals[0].value : "d_id",
+                    value: sortVals.length ? sortVals : [{ name: "综合", value: "d_id" }],
+                },
+            ];
+        });
+
+        const list = [];
+        const seen = new Set();
+        for (const group of homeData.list || []) {
+            for (const card of group.list || []) {
+                const id = String(card.vod_id == null ? "" : card.vod_id).trim();
+                if (!id || seen.has(id)) continue;
+                seen.add(id);
+                list.push(mapVod(card));
+            }
         }
 
-        return {
-            class: CLASSES,
-            filters: FILTERS,
-            list
-        };
+        logInfo("首页获取成功", { classes: classes.length, list: list.length });
+        return { class: classes, filters, list };
     } catch (error) {
-        logError('获取首页数据失败', error);
-        return {
-            class: [],
-            filters: {},
-            list: []
-        };
+        logError("获取首页数据失败", error);
+        return { class: [], filters: {}, list: [] };
     }
 }
 
@@ -1019,62 +480,41 @@ async function home(params, context) {
  * 获取分类数据
  */
 async function category(params, context) {
+    const categoryId = params.categoryId;
+    const page = parseInt(params.page || 1, 10) || 1;
+    const f = params.filters || params.extend || params.ext || {};
+    if (!categoryId) {
+        logError("获取分类数据失败", new Error("分类ID不能为空"));
+        return { page, pagecount: 0, list: [], total: 0 };
+    }
     try {
-        const categoryId = params.categoryId;
-        const page = params.page || 1;
-        const filters = params.filters || params.extend || params.ext || {};
+        const sort = String(f.sort || "d_id");
+        const area = String(f.area == null ? "0" : f.area);
+        const year = String(f.year == null ? "0" : f.year);
 
-        if (!categoryId) {
-            throw new Error("分类ID不能为空");
-        }
+        const payload = {
+            page,
+            page_size: 24,
+            sort,
+            tid: /^\d+$/.test(String(categoryId)) ? Number(categoryId) : categoryId,
+        };
+        if (area && area !== "0") payload.area = area;
+        if (year && year !== "0") payload.year = year;
 
-        const area = filters.area || '0';
-        const year = filters.year || '0';
-        const sort = filters.sort || 'd_id';
-        const tid = String(categoryId);
+        logInfo("获取分类列表", { categoryId, page, area, year, sort });
 
-        logInfo('获取分类列表', { categoryId, page, area, year, sort });
-
-        const data = await apiRequest({
-            area: area,
-            year: year,
-            pageSize: "20",
-            sort: sort,
-            page: page.toString(),
-            tid: tid,
-            sub: SUB_MAP[tid] != null ? SUB_MAP[tid] : "0",
-        }, API_PATHS.INDEX_LIST, 'category');
-
-        if (!data || !data.list) {
-            logWarn('分类列表数据为空');
-            return { list: [], page: parseInt(page), pagecount: 0, total: 0 };
-        }
-
+        const data = await webRequest(API_PATHS.CATEGORY, payload, { cacheType: "category" });
+        const rawList = Array.isArray(data.list) ? data.list : [];
+        const list = rawList.map(mapVod);
         const total = Number(data.total || 0);
-        const totalPage = parseInt(data.totalPage || 0) || (total > 0 ? Math.ceil(total / 20) : 1);
+        const pageSize = rawList.length > 0 ? rawList.length : 24;
+        const pagecount = total > 0 ? Math.max(1, Math.ceil(total / pageSize)) : list.length > 0 ? page + 1 : page;
 
-        const list = data.list.map(item => ({
-            vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
-            vod_name: item.vod_name,
-            vod_pic: item.vod_pic,
-            vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
-        }));
-
-        logInfo('分类列表获取成功', { count: list.length, totalPage, total });
-
-        return {
-            list: list,
-            page: parseInt(page),
-            pagecount: totalPage,
-            total: total
-        };
+        logInfo("分类列表获取成功", { count: list.length, pagecount, total });
+        return { list, page, pagecount, total };
     } catch (error) {
-        logError('获取分类数据失败', error);
-        return {
-            page: 1,
-            pagecount: 0,
-            list: []
-        };
+        logError("获取分类数据失败", error);
+        return { page, pagecount: 0, list: [] };
     }
 }
 
@@ -1082,62 +522,50 @@ async function category(params, context) {
  * 搜索视频
  */
 async function search(params, context) {
-    try {
-        const keyword = params.keyword || params.wd || "";
-        const page = params.page || 1;
-
-        if (!keyword) {
-            return {
-                page: 1,
-                pagecount: 0,
-                list: []
-            };
-        }
-
-        logInfo('执行搜索', { keyword, page });
-
-        const data = await apiRequest({
-            keywords: keyword,
-            order_val: "1",
-            page: page.toString()
-        }, API_PATHS.FIND_MORE, 'search');
-
-        if (!data || !data.list) {
-            logWarn('搜索结果为空');
-            return { list: [], page: page, pagecount: 0 };
-        }
-
-        const total = Number(data.total || 0) || data.list.length;
-        const totalPage = parseInt(data.totalPage || 0) || Math.max(1, Math.ceil(total / 20));
-
-        const matched = data.list.filter(item =>
-            item.vod_name && item.vod_name.toLowerCase().includes(keyword.toLowerCase())
-        );
-        // 上游按别名/拼音命中但标题不含关键词时，回退保留原始列表，避免过度过滤
-        const sourceList = matched.length > 0 ? matched : data.list;
-        const list = sourceList.map(item => ({
-            vod_id: `${item.vod_id}/${item.vod_continu || 0}`,
-            vod_name: item.vod_name,
-            vod_pic: item.vod_pic,
-            vod_remarks: (item.vod_continu || 0) === 0 ? '电影' : `更新至${item.vod_continu}集`
-        }));
-
-        logInfo('搜索完成', { keyword, count: list.length, filtered: matched.length > 0 });
-
-        return {
-            list,
-            page: parseInt(page),
-            pagecount: totalPage,
-            total
-        };
-    } catch (error) {
-        logError('搜索视频失败', error);
-        return {
-            page: 1,
-            pagecount: 0,
-            list: []
-        };
+    const keyword = String(params.keyword || params.wd || params.words || "").trim();
+    const page = parseInt(params.page || 1, 10) || 1;
+    if (!keyword) {
+        return { page: 1, pagecount: 0, list: [] };
     }
+    try {
+        logInfo("执行搜索", { keyword, page });
+        const data = await webRequest(API_PATHS.SEARCH, { keywords: keyword, page, page_size: 24 }, { cacheType: "search" });
+        const rawList = Array.isArray(data.list) ? data.list : [];
+        const list = rawList.map(mapVod);
+        // 搜索接口不返回 total，按单页 24 条推断是否还有下一页
+        const pagecount = list.length >= 24 ? page + 1 : page;
+        logInfo("搜索完成", { keyword, count: list.length });
+        return { list, page, pagecount };
+    } catch (error) {
+        logError("搜索视频失败", error);
+        return { page: 1, pagecount: 0, list: [] };
+    }
+}
+
+/**
+ * 获取播放列表（全部选集）
+ */
+async function fetchEpisodes(vodId) {
+    const episodes = [];
+    const seen = new Set();
+    let total = 0;
+    for (let pg = 1; pg <= 6; pg++) {
+        const pl = await webRequest(API_PATHS.PLAY_LIST, { vod_id: vodId, page: pg, page_size: 100 }, { cacheType: "detail" });
+        const arr = Array.isArray(pl.urls) ? pl.urls : [];
+        total = Number(pl.total_vod_vurl || 0) || total;
+        for (const u of arr) {
+            const url = String(u.url || "").trim();
+            if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+            seen.add(url);
+            episodes.push({
+                name: String(u.name || "").trim() || `第${episodes.length + 1}集`,
+                url,
+                resolution: String(u.resolution || ""),
+            });
+        }
+        if (arr.length === 0 || arr.length < 100 || (total > 0 && episodes.length >= total)) break;
+    }
+    return episodes;
 }
 
 /**
@@ -1146,427 +574,274 @@ async function search(params, context) {
 async function detail(params, context) {
     try {
         const videoId = params.videoId || params.video_id || params.id || params.ids;
-
-        if (!videoId) {
-            throw new Error("视频ID不能为空");
-        }
-
-        logInfo('获取视频详情', { videoId });
+        if (!videoId) throw new Error("视频ID不能为空");
 
         const ids = Array.isArray(videoId) ? videoId : [videoId];
+        logInfo("获取视频详情", { videoId: ids });
         const results = [];
 
-        await Promise.all(ids.map(async (idStr) => {
-            try {
-                const videoIdForScrape = String(idStr || '');
-                const vodId = extractVodIdForApi(idStr);
+        await Promise.all(
+            ids.map(async (idStr) => {
+                try {
+                    const videoIdForScrape = String(idStr || "");
+                    const vodIdRaw = extractVodIdForApi(idStr);
+                    const vodKey = /^\d+$/.test(vodIdRaw) ? Number(vodIdRaw) : vodIdRaw;
 
-                await ensureToken();
+                    const [infoData, episodes] = await Promise.all([
+                        webRequest(API_PATHS.VOD_INFO, { vod_id: vodKey }, { cacheType: "detail" }),
+                        fetchEpisodes(vodKey),
+                    ]);
 
-                const [detailData, playData] = await Promise.all([
-                    apiRequest({
-                        token_id: state.tokenId,
-                        vod_id: vodId,
-                        mobile_time: Math.floor(Date.now() / 1000).toString(),
-                        token: state.token
-                    }, API_PATHS.PLAY_INFO, 'detail'),
-                    apiRequest({
-                        vurl_cloud_id: "2",
-                        vod_d_id: vodId
-                    }, API_PATHS.VURL_SHOW, 'detail')
-                ]);
-
-                if (!detailData?.vodInfo) {
-                    logWarn(`视频${vodId}详情为空`);
-                    return;
-                }
-
-                const vod = detailData.vodInfo;
-
-                const vodPlaySources = [];
-                const scrapeCandidates = [];
-                if (playData?.list) {
-                    playData.list.forEach((item, index) => {
-                        if (!item.play) return;
-
-                        const resolutions = [];
-                        const params = [];
-
-                        for (const [key, val] of Object.entries(item.play)) {
-                            if (val.param) {
-                                resolutions.push(key);
-                                params.push(val.param);
-                            }
-                        }
-
-                        if (params.length > 0) {
-                            resolutions.sort((a, b) => getResolutionScore(b) - getResolutionScore(a));
-                            const playName = playData.list.length === 1
-                                ? (vod.vod_name || '正片')
-                                : (item.name || (index + 1).toString());
-                            const playUrl = `${params[0]}||${resolutions.join('@')}`;
-
-                            if (vodPlaySources.length === 0) {
-                                vodPlaySources.push({
-                                    name: '瓜子专线',
-                                    episodes: []
-                                });
-                            }
-
-                            const playIdForSource = `${playUrl}|||${encodeMeta({ v: vod.vod_name || '', e: playName, sid: `${videoIdForScrape}#${index}`, fid: `${videoIdForScrape}#${index}` })}`;
-
-                            vodPlaySources[0].episodes.push({
-                                name: playName,
-                                playId: playIdForSource
-                            });
-
-                            scrapeCandidates.push({
-                                fid: `${videoIdForScrape}#${index}`,
-                                file_id: `${videoIdForScrape}#${index}`,
-                                file_name: playName,
-                                name: playName,
-                                format_type: 'video'
-                            });
-                        }
-                    });
-                }
-
-                let scrapeData = null;
-                let videoMappings = [];
-                if (scrapeCandidates.length > 0) {
-                    try {
-                        const scrapingResult = await OmniBox.processScraping(videoId, vod.vod_name || '', vod.vod_name || '', scrapeCandidates);
-                        OmniBox.log('info', `[瓜子APP] 刮削处理完成,结果: ${JSON.stringify(scrapingResult || {}).substring(0, 200)}`);
-                        const metadata = await OmniBox.getScrapeMetadata(videoId);
-                        scrapeData = metadata?.scrapeData || null;
-                        videoMappings = metadata?.videoMappings || [];
-                        logInfo('刮削完成', { vodId, mappingCount: videoMappings.length, hasScrapeData: !!scrapeData });
-                    } catch (e) {
-                        logWarn(`刮削处理失败: ${e.message}`);
+                    const vod = infoData.vodInfo || {};
+                    const vodName = String(vod.vod_name || "").trim();
+                    if (!vodName && episodes.length === 0) {
+                        logWarn(`视频${vodIdRaw}详情为空`);
+                        return;
                     }
-                }
 
-                if (vodPlaySources.length > 0 && Array.isArray(vodPlaySources[0].episodes) && vodPlaySources[0].episodes.length > 0) {
-                    vodPlaySources[0].episodes.forEach((ep) => {
-                        const playIdRaw = ep.playId || '';
-                        const metaRaw = playIdRaw.includes('|||') ? playIdRaw.split('|||')[1] : '';
-                        const meta = decodeMeta(metaRaw || '');
-                        const mapping = videoMappings.find((m) => m?.fileId === meta.fid);
-                        if (mapping?.episodeName) {
-                            const oldName = ep.name;
-                            ep.name = mapping.episodeNumber + "." + mapping.episodeName;
-                            if (oldName !== ep.name) {
-                                OmniBox.log('info', `[瓜子APP] 应用刮削后源文件名: ${oldName} -> ${ep.name}`);
-                            }
-                        }
-                    });
-
-                    const hasEpisodeNumber = vodPlaySources[0].episodes.some((ep) => {
-                        const playIdRaw = ep.playId || '';
-                        const metaRaw = playIdRaw.includes('|||') ? playIdRaw.split('|||')[1] : '';
-                        const meta = decodeMeta(metaRaw || '');
-                        const mapping = videoMappings.find((m) => m?.fileId === meta.fid);
-                        return mapping && mapping.episodeNumber !== undefined && mapping.episodeNumber !== null;
-                    });
-
-                    if (hasEpisodeNumber) {
-                        vodPlaySources[0].episodes.sort((a, b) => {
-                            const metaA = decodeMeta((a.playId || '').split('|||')[1] || '');
-                            const metaB = decodeMeta((b.playId || '').split('|||')[1] || '');
-                            const mapA = videoMappings.find((m) => m?.fileId === metaA.fid) || {};
-                            const mapB = videoMappings.find((m) => m?.fileId === metaB.fid) || {};
-                            const seasonA = mapA.seasonNumber || 0;
-                            const seasonB = mapB.seasonNumber || 0;
-                            if (seasonA !== seasonB) return seasonA - seasonB;
-                            const epA = mapA.episodeNumber || 0;
-                            const epB = mapB.episodeNumber || 0;
-                            return epA - epB;
+                    // 兜底：选集为空但详情里有 play_url
+                    if (episodes.length === 0 && /^https?:\/\//i.test(String(vod.play_url || ""))) {
+                        episodes.push({
+                            name: String(vod.default_play_name || "正片"),
+                            url: String(vod.play_url),
+                            resolution: "",
                         });
                     }
+                    // 同分辨率多线路时，按清晰度从高到低排序（保持候选稳定）
+                    if (episodes.some((e) => e.resolution)) {
+                        episodes.sort((a, b) => getResolutionScore(b.resolution) - getResolutionScore(a.resolution));
+                    }
+
+                    const sourceName = "瓜子专线";
+                    const vodPlaySources = [{ name: sourceName, episodes: [] }];
+                    const scrapeCandidates = [];
+
+                    episodes.forEach((ep, index) => {
+                        const fid = `${videoIdForScrape}#${index}`;
+                        const playIdForSource = `gzweb:${encodeURIComponent(ep.url)}|||${encodeMeta({
+                            v: vodName,
+                            e: ep.name,
+                            sid: fid,
+                            fid,
+                        })}`;
+                        vodPlaySources[0].episodes.push({ name: ep.name, playId: playIdForSource });
+                        scrapeCandidates.push({
+                            fid,
+                            file_id: fid,
+                            file_name: ep.name,
+                            name: ep.name,
+                            format_type: "video",
+                        });
+                    });
+
+                    // 刮削元数据（失败不阻塞）
+                    let scrapeData = null;
+                    let videoMappings = [];
+                    if (scrapeCandidates.length > 0) {
+                        try {
+                            const scrapingResult = await OmniBox.processScraping(videoIdForScrape, vodName, vodName, scrapeCandidates);
+                            OmniBox.log("info", `[${NAME}] 刮削处理完成,结果: ${JSON.stringify(scrapingResult || {}).substring(0, 200)}`);
+                            const metadata = await OmniBox.getScrapeMetadata(videoIdForScrape);
+                            scrapeData = metadata?.scrapeData || null;
+                            videoMappings = metadata?.videoMappings || [];
+                            logInfo("刮削完成", { vodId: vodIdRaw, mappingCount: videoMappings.length, hasScrapeData: !!scrapeData });
+                        } catch (e) {
+                            logWarn(`刮削处理失败: ${e.message}`);
+                        }
+                    }
+
+                    if (vodPlaySources[0].episodes.length > 0 && videoMappings.length > 0) {
+                        const eps = vodPlaySources[0].episodes;
+                        eps.forEach((ep) => {
+                            const metaRaw = (ep.playId || "").includes("|||") ? ep.playId.split("|||")[1] : "";
+                            const meta = decodeMeta(metaRaw || "");
+                            const mapping = videoMappings.find((m) => m?.fileId === meta.fid);
+                            if (mapping?.episodeName) {
+                                ep.name = `${mapping.episodeNumber}.${mapping.episodeName}`;
+                            }
+                        });
+                        const hasEpisodeNumber = eps.some((ep) => {
+                            const metaRaw = (ep.playId || "").includes("|||") ? ep.playId.split("|||")[1] : "";
+                            const meta = decodeMeta(metaRaw || "");
+                            const mapping = videoMappings.find((m) => m?.fileId === meta.fid);
+                            return mapping && mapping.episodeNumber !== undefined && mapping.episodeNumber !== null;
+                        });
+                        if (hasEpisodeNumber) {
+                            eps.sort((a, b) => {
+                                const metaA = decodeMeta((a.playId || "").split("|||")[1] || "");
+                                const metaB = decodeMeta((b.playId || "").split("|||")[1] || "");
+                                const mapA = videoMappings.find((m) => m?.fileId === metaA.fid) || {};
+                                const mapB = videoMappings.find((m) => m?.fileId === metaB.fid) || {};
+                                const sDiff = (mapA.seasonNumber || 0) - (mapB.seasonNumber || 0);
+                                if (sDiff !== 0) return sDiff;
+                                return (mapA.episodeNumber || 0) - (mapB.episodeNumber || 0);
+                            });
+                        }
+                    }
+
+                    const yearStr = String(vod.vod_year || "");
+                    const video = {
+                        vod_id: videoIdForScrape,
+                        vod_name: scrapeData?.title || vodName,
+                        vod_pic: scrapeData?.posterPath
+                            ? `https://image.tmdb.org/t/p/w500${scrapeData.posterPath}`
+                            : normalizePic(vod.vod_pic || vod.pic),
+                        vod_year: scrapeData?.releaseDate
+                            ? String(scrapeData.releaseDate).substring(0, 4)
+                            : yearStr.substring(0, 4),
+                        vod_area: vod.vod_area || "",
+                        vod_actor:
+                            (scrapeData?.credits?.cast || []).slice(0, 5).map((c) => c?.name).filter(Boolean).join(",") ||
+                            vod.vod_actor ||
+                            "",
+                        vod_director:
+                            (scrapeData?.credits?.crew || [])
+                                .filter((c) => c?.job === "Director" || c?.department === "Directing")
+                                .slice(0, 3)
+                                .map((c) => c?.name)
+                                .filter(Boolean)
+                                .join(",") ||
+                            vod.vod_director ||
+                            "",
+                        vod_content: (scrapeData?.overview || vod.vod_use_content || "").trim(),
+                        vod_play_sources: vodPlaySources.length > 0 ? vodPlaySources : undefined,
+                    };
+
+                    results.push(video);
+                } catch (e) {
+                    logError(`获取视频${idStr}详情失败`, e);
                 }
+            })
+        );
 
-                const video = {
-                    vod_id: videoIdForScrape,
-                    vod_name: scrapeData?.title || vod.vod_name,
-                    vod_pic: scrapeData?.posterPath ? `https://image.tmdb.org/t/p/w500${scrapeData.posterPath}` : vod.vod_pic,
-                    vod_year: scrapeData?.releaseDate ? String(scrapeData.releaseDate).substring(0, 4) : vod.vod_year,
-                    vod_area: vod.vod_area,
-                    vod_actor: (scrapeData?.credits?.cast || []).slice(0, 5).map((c) => c?.name).filter(Boolean).join(',') || vod.vod_actor,
-                    vod_director: (scrapeData?.credits?.crew || []).filter((c) => c?.job === 'Director' || c?.department === 'Directing').slice(0, 3).map((c) => c?.name).filter(Boolean).join(',') || '',
-                    vod_content: (scrapeData?.overview || vod.vod_use_content || '').trim(),
-                    vod_play_sources: vodPlaySources.length > 0 ? vodPlaySources : undefined
-                };
-
-                results.push(video);
-            } catch (e) {
-                logError(`获取视频${idStr}详情失败`, e);
-            }
-        }));
-
-        logInfo('详情获取成功', { count: results.length });
-
+        logInfo("详情获取成功", { count: results.length });
         return { list: results };
     } catch (error) {
-        logError('获取视频详情失败', error);
+        logError("获取视频详情失败", error);
         return { list: [] };
     }
 }
 
+/* ============================================================================
+ * 播放
+ * ============================================================================ */
+
 function makePlayHeader(referer, ua) {
     const header = { "User-Agent": ua || PLAY_UA };
     if (referer) header.Referer = referer;
+    header.Origin = WEB_ORIGIN;
     return header;
 }
 
-const CHROME_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-const MOBILE_UA =
-    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.144 Mobile Safari/537.36";
-
-/**
- * 播放头候选矩阵：瓜子 CDN（网宿）对 m3u8 有访问控制，实测仅变 Referer 时四组均 403，
- * 因此同时枚举 UA / Referer / Origin / 协议 维度，命中即用。
- * 每项：{ label, ua, referer, browserLike, scheme }
- */
-function buildPlayHeaderCandidates(playUrl) {
-    const refs = {
-        cur: PLAY_REFERER,
-        none: "",
-        app: "https://gz.app/",
-        site: "https://gz360.tv/",
-        api: "https://apinew.uozvr.com/",
-        cdn: "https://vd.wmvbo.com/",
-    };
-    const specs = [
-        // 真机 logcat 抓包命中的组合：okhttp UA + 该 Referer，必须放第一位
-        ["okhttp_ref", "okhttp", refs.cur, false, ""],
-        ["lavf_ref", "lavf", refs.cur, false, ""],
-        ["lavf_none", "lavf", refs.none, false, ""],
-        ["lavf_app", "lavf", refs.app, false, ""],
-        ["lavf_site", "lavf", refs.site, false, ""],
-        ["lavf_api", "lavf", refs.api, false, ""],
-        ["lavf_cdnref", "lavf", refs.cdn, false, ""],
-        ["lavf_none_http", "lavf", refs.none, false, "http"],
-        ["okhttp_none", "okhttp", refs.none, false, ""],
-        ["okhttp_app", "okhttp", refs.app, false, ""],
-        ["exo_none", "exo", refs.none, false, ""],
-        ["dalvik_none", "dalvik", refs.none, false, ""],
-        ["chrome_none", "chrome", refs.none, true, ""],
-        ["chrome_app", "chrome", refs.app, true, ""],
-        ["chrome_site", "chrome", refs.site, true, ""],
-        ["chrome_api", "chrome", refs.api, true, ""],
-        ["chrome_none_http", "chrome", refs.none, true, "http"],
-        ["mobile_app", "mobile", refs.app, true, ""],
-        ["mobile_site", "mobile", refs.site, true, ""],
-        ["mobile_none", "mobile", refs.none, true, ""],
-    ];
-    const uas = {
-        lavf: LAVF_UA,
-        okhttp: "okhttp/3.12.0",
-        exo: "ExoPlayerLib/2.18.1 (Linux; Android 13)",
-        dalvik: "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
-        chrome: CHROME_UA,
-        mobile: MOBILE_UA,
-    };
-    const seen = new Set();
-    const out = [];
-    for (const [label, uaKey, referer, browserLike, scheme] of specs) {
-        const header = makePlayHeader(referer, uas[uaKey]);
-        if (browserLike) {
-            header.Accept = "*/*";
-            header["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8";
-            if (referer) header.Origin = referer.replace(/\/+$/, "");
-        }
-        const key = JSON.stringify(header) + "|" + scheme + "|" + uaKey;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        let url = playUrl;
-        if (scheme === "http") url = playUrl.replace(/^https:\/\//, "http://");
-        out.push({ label, header, url, browserLike });
-    }
-    return out;
+function hostOf(url) {
+    return String(url || "").replace(/^https?:\/\/([^/]+).*$/, "$1");
 }
 
 /**
- * 播放直链路径带 14 位时间戳（形如 /20261223235509/），记录与当前时间的差值，
- * 用于判断 403 是否来自直链过期/时间戳异常。
+ * 用极小 Range 请求验证直链是否可播（只探一次，用于日志诊断）
  */
-function logPlayUrlAge(playUrl) {
+async function probePlayUrl(url, header) {
     try {
-        const m = String(playUrl || "").match(/\/(\d{14})\//);
-        if (!m) return;
-        const s = m[1];
-        const ts = Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14)) - 8 * 3600 * 1000;
-        logInfo("播放直链时间戳", { ts: s, ageSec: Math.round((Date.now() - ts) / 1000) });
-    } catch {}
-}
-
-/**
- * 用极小 Range 请求探测哪组请求头能拿到 m3u8（200/206 且含 #EXTM3U）。
- * 网络异常连续三次则提前中止，避免拖慢播放。
- */
-async function probePlayHeader(playUrl) {
-    const candidates = buildPlayHeaderCandidates(playUrl);
-    let firstStatus = null;
-    let networkErrors = 0;
-    for (const cand of candidates) {
-        try {
-            const headers = { ...cand.header, Range: "bytes=0-127" };
-            if (cand.browserLike) {
-                headers["Sec-Fetch-Dest"] = "video";
-                headers["Sec-Fetch-Mode"] = "no-cors";
-            }
-            const res = await axios.get(cand.url, {
-                headers,
-                timeout: 4000,
-                maxRedirects: 3,
-                validateStatus: () => true,
-                responseType: "text",
-                transformResponse: [(d) => d],
-                httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
-                httpAgent: new http.Agent({ keepAlive: true }),
-            });
-            const body = typeof res.data === "string" ? res.data : "";
-            const status = res.status;
-            if (firstStatus === null) firstStatus = status;
-            const ok = (status === 200 || status === 206) && body.includes("#EXTM3U");
-            logInfo("播放头探测", {
-                label: cand.label,
-                ua: (cand.header["User-Agent"] || "").slice(0, 38),
-                referer: cand.header.Referer || "(none)",
-                status,
-                ct: res.headers && res.headers["content-type"] ? res.headers["content-type"] : "",
-                ok,
-                sample: body.slice(0, 24).replace(/\s+/g, " "),
-            });
-            if (ok) return { header: cand.header, label: cand.label, ok: true, firstStatus };
-            networkErrors = 0;
-        } catch (e) {
-            networkErrors += 1;
-            logWarn("播放头探测失败", {
-                label: cand.label,
-                referer: cand.header.Referer || "(none)",
-                error: e.message,
-            });
-            if (networkErrors >= 3) break;
+        const res = await axios.get(url, {
+            headers: { ...header, Range: "bytes=0-255" },
+            timeout: 6000,
+            validateStatus: () => true,
+            responseType: "text",
+            transformResponse: [(d) => d],
+        });
+        const body = typeof res.data === "string" ? res.data : "";
+        const ok = (res.status === 200 || res.status === 206) && body.includes("#EXTM3U");
+        logInfo("播放直链探测", {
+            host: hostOf(url),
+            status: res.status,
+            ct: (res.headers && res.headers["content-type"]) || "",
+            ok,
+        });
+        if (!ok) {
+            logWarn(`播放直链返回 ${res.status}（非 200/206 或非 m3u8），若持续失败多为 CDN 地域/IP 限制，可尝试更换网络或代理出口`);
         }
+        return ok;
+    } catch (e) {
+        logWarn(`播放直链探测失败: ${e.message}`);
+        return false;
     }
-    return { header: candidates[0].header, label: candidates[0].label, ok: false, firstStatus };
 }
 
 /**
  * 获取播放地址
  */
 async function play(params, context) {
+    let playId = params.playId || "";
+    const flag = params.flag || "play";
+    const defaultHeader = makePlayHeader(PLAY_REFERER);
     try {
-        let playId = params.playId;
-        let vodName = '';
-        let episodeName = '';
+        if (!playId) throw new Error("播放地址ID不能为空");
+
+        let vodName = "";
+        let episodeName = "";
         let playMeta = {};
 
-        if (!playId) {
-            throw new Error("播放地址ID不能为空");
+        let mainPlayId = playId;
+        if (playId.includes("|||")) {
+            const parts = playId.split("|||");
+            mainPlayId = parts[0];
+            playMeta = decodeMeta(parts[1] || "");
+            vodName = playMeta.v || "";
+            episodeName = playMeta.e || "";
         }
 
-        if (playId.includes('|||')) {
-            const [mainPlayId, metaB64] = playId.split('|||');
-            playId = mainPlayId;
-            playMeta = decodeMeta(metaB64 || '');
-            vodName = playMeta.v || '';
-            episodeName = playMeta.e || '';
+        let playUrl;
+        if (mainPlayId.startsWith("gzweb:")) {
+            playUrl = decodeURIComponent(mainPlayId.slice("gzweb:".length));
+        } else if (/^https?:\/\//i.test(mainPlayId)) {
+            // 兼容宿主直接回传原始直链
+            playUrl = mainPlayId;
+        } else {
+            logError("播放地址ID格式不识别（非 gzweb: 前缀）", new Error(String(mainPlayId).slice(0, 60)));
+            return { urls: [], flag, header: defaultHeader, parse: 1 };
+        }
+        if (!/^https?:\/\//i.test(playUrl)) {
+            throw new Error("播放直链无效");
         }
 
-        let scrapedDanmuFileName = '';
+        logInfo("获取播放地址", { host: hostOf(playUrl), playId: String(playId).slice(0, 50) });
+
+        // 弹幕匹配（读取刮削元数据，失败不影响播放）
+        let scrapedDanmuFileName = "";
         try {
-            const videoIdFromParam = params.vodId ? String(params.vodId) : '';
-            const videoIdFromMeta = playMeta?.sid ? String(playMeta.sid).split('#')[0] : '';
+            const videoIdFromParam = params.vodId ? String(params.vodId) : "";
+            const videoIdFromMeta = playMeta?.sid ? String(playMeta.sid).split("#")[0] : "";
             const videoId = videoIdFromParam || videoIdFromMeta;
-            const sourceIdByVod = videoId;
-
-            let metadata = null;
-            if (sourceIdByVod) {
-                metadata = await OmniBox.getScrapeMetadata(sourceIdByVod);
-            }
-
-            if (metadata && metadata.scrapeData) {
-                const mapping = (metadata.videoMappings || []).find((m) => m?.fileId === playMeta?.fid);
-                scrapedDanmuFileName = buildScrapedDanmuFileName(metadata.scrapeData, metadata.scrapeType || '', mapping, vodName, episodeName);
-                if (metadata.scrapeData.title) {
-                    vodName = metadata.scrapeData.title;
-                }
-                if (mapping?.episodeName) {
-                    episodeName = mapping.episodeName;
+            if (videoId) {
+                const metadata = await OmniBox.getScrapeMetadata(videoId);
+                if (metadata && metadata.scrapeData) {
+                    const mapping = (metadata.videoMappings || []).find((m) => m?.fileId === playMeta?.fid);
+                    scrapedDanmuFileName = buildScrapedDanmuFileName(
+                        metadata.scrapeData,
+                        metadata.scrapeType || "",
+                        mapping,
+                        vodName,
+                        episodeName
+                    );
+                    if (metadata.scrapeData.title) vodName = metadata.scrapeData.title;
+                    if (mapping?.episodeName) episodeName = mapping.episodeName;
                 }
             }
         } catch (e) {
             logWarn(`读取刮削元数据失败: ${e.message}`);
         }
 
-        logInfo('获取播放地址', { playId: playId });
-        if (context && context.from) logInfo('播放来源端', { from: context.from });
+        const header = defaultHeader;
 
-        const flag = params.flag || 'play';
-        const playHeader = makePlayHeader(PLAY_REFERER);
+        const playResponse = {
+            urls: [{ name: "播放", url: playUrl, header }],
+            flag,
+            header,
+            parse: 0,
+        };
 
-        const parts = playId.split('||');
-        let playResponse;
-        if (parts.length < 2) {
-            let finalHeader = playHeader;
-            logPlayUrlAge(playId);
-            const probe = await probePlayHeader(playId);
-            if (probe.ok) {
-                finalHeader = probe.header;
-                logInfo('播放头探测命中', { label: probe.label, referer: finalHeader.Referer || '(none)' });
-            }
-            playResponse = {
-                urls: [{ name: '播放', url: playId, header: finalHeader }],
-                flag,
-                header: finalHeader,
-                parse: 0
-            };
-        } else {
-            const paramStr = parts[0];
-            const resolutions = parts[1].split('@');
-
-            const requestParams = parseParamString(paramStr);
-
-            if (resolutions.length > 0) {
-                resolutions.sort((a, b) => getResolutionScore(b) - getResolutionScore(a));
-                requestParams.resolution = resolutions[0];
-            }
-
-            const data = await apiRequest(requestParams, API_PATHS.VURL_DETAIL, 'none');
-
-            const playUrl = data?.url || '';
-
-            if (!playUrl) {
-                // 播放接口失败/返回空地址时，绝不能返回 url='' 的无效项——
-                // 宿主拿到空地址会直接报「视频加载失败」。改为空 urls + parse=1 嗅探兜底。
-                logError('播放地址为空，返回嗅探兜底', { playId });
-                return { urls: [], flag, header: playHeader, parse: 1 };
-            }
-
-            logInfo('播放地址获取成功', { url: playUrl });
-            logPlayUrlAge(playUrl);
-
-            const probe = await probePlayHeader(playUrl);
-            let finalHeader = playHeader;
-            if (probe.ok) {
-                finalHeader = probe.header;
-                logInfo('播放头探测命中', { label: probe.label, referer: finalHeader.Referer || '(none)', ua: (finalHeader["User-Agent"] || '').slice(0, 38) });
-            } else {
-                logWarn('播放头探测全部失败，沿用默认请求头（矩阵 19 组均未命中，详见逐条探测日志）', {
-                    firstStatus: probe.firstStatus
-                });
-            }
-
-            playResponse = {
-                urls: [{ name: '播放', url: playUrl, header: finalHeader }],
-                flag,
-                header: finalHeader,
-                parse: 0
-            };
-        }
+        // 探测一次，日志提示
+        await probePlayUrl(playUrl, header);
 
         if (DANMU_API && vodName) {
             const fileName = scrapedDanmuFileName || buildFileNameForDanmu(vodName, episodeName);
@@ -1575,22 +850,17 @@ async function play(params, context) {
                 const danmakuList = await matchDanmu(fileName);
                 if (danmakuList.length > 0) {
                     playResponse.danmaku = danmakuList;
-                    logInfo('弹幕已添加到播放响应');
+                    logInfo("弹幕已添加到播放响应");
                 }
             }
         } else if (!DANMU_API) {
-            logInfo('DANMU_API 未配置，跳过弹幕匹配');
+            logInfo("DANMU_API 未配置，跳过弹幕匹配");
         }
 
         return playResponse;
     } catch (error) {
-        logError('获取播放地址失败', error);
-        return {
-            urls: [],
-            flag: params.flag || 'play',
-            header: makePlayHeader(PLAY_REFERER),
-            parse: 1
-        };
+        logError("获取播放地址失败", error);
+        return { urls: [], flag, header: defaultHeader, parse: 1 };
     }
 }
 
@@ -1603,7 +873,7 @@ module.exports = {
     category,
     search,
     detail,
-    play
+    play,
 };
 
 // 使用 OmniBox runner
