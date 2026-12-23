@@ -1,32 +1,39 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 2.0.0
+// @version 2.1.0
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
 /**
  * ============================================================================
- * 瓜子APP - OmniBox 爬虫脚本（v2.0.0 · 改用官方网页端 /Pc 接口）
+ * 瓜子APP - OmniBox 爬虫脚本（v2.1.0 · 网页端元数据 + 双线路播放）
  * ============================================================================
  *
- * 为什么不再走 App 端 /App 接口：
- *   App 端（apinew.uozvr.com + RSA/AES 签名 + signUp/signIn token）返回的
- *   vd.wmvbo.com 直链带网宿 URL 鉴权时间戳，2026-12 起对所有请求头组合一律
- *   403（Access Denied），App 端链路已无法直接播放。
- *
- * 现在改用官方网页端（PC）接口：
- *   - 接口域：haiwaiapi.1fc8ab0.com（备用 api.anctjd.com / api.nstpsw.com / sdapi.gkfun2x.com）
- *   - 请求：POST JSON {"params": AES-128-CBC(hex)}，Key=181cc88340ae5b2b，IV=4423d1e2773476ce
- *   - 响应：{code,data}，data 为 hex 密文，同 Key/IV 解密后为 JSON
- *   - 无需 token / 签名 / 设备注册
- *   - 播放直链为普通 m3u8（wjm.eny7kg.com），仅需浏览器 UA + Referer: https://gz360.tv/
+ * 架构：
+ *   - 首页/分类/搜索/详情：官方网页端 /Pc 接口（haiwaiapi.1fc8ab0.com 等）
+ *     AES-128-CBC(hex) 加密、无需 token，稳定可用。
+ *   - 播放：同时准备两条线路的候选直链，探测后按可用性排序返回：
+ *       1) APP 线（国内网宿 CDN vd.wmvbo.com）
+ *          走 App 接口 api.anctjd.com 的 VurlDetail/showOne，
+ *          需要动态设备 token（signUp/signIn/refresh），
+ *          播放头：User-Agent: okhttp/3.12.0 + Referer: http://WJiZxLXA2.com/
+ *       2) 网页线（海外 CDN77 wjm.eny7kg.com）
+ *          来自 /Pc/Resource/GetOnePlayList，浏览器 UA + gz360.tv Referer
+ *   说明：旧域名 apinew.uozvr.com 等返回的直链已失效（403），
+ *         故 APP_API_HOSTS 以 api.anctjd.com 优先；网页线（海外线）在国内
+ *         访问 CDN77 会被 403，国内网络应优先命中 APP 线。
+ *   - 兼容：播放 ID 既支持 gzweb:<直链>，也支持旧版 detail 缓存的
+ *     `vod_d_id=..&vurl_id=..` 参数串（自动回查两条线路）。
  * ============================================================================
  */
 
 const OmniBox = require("omnibox_sdk");
 const crypto = require("crypto");
 const axios = require("axios");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 
 const NAME = "瓜子APP";
 
@@ -421,6 +428,378 @@ const extractVodIdForApi = (rawVideoId) => {
 };
 
 /* ============================================================================
+ * APP 线（/App 接口，动态 token + RSA/AES 签名）—— 仅用于取 APP 线直链
+ * ============================================================================ */
+
+const APP_API_HOSTS = [
+    "https://api.anctjd.com",
+    "https://api.nstpsw.com",
+    "https://sdapi.gkfun2x.com",
+    "https://apinew.uozvr.com",
+];
+
+const APP_AES_KEY = "OITxa5OqAYjhswxx";
+const APP_AES_IV = "rCMNwZASNBKZ8mXV";
+const APP_DEVICE_OLD_KEY = "aLFBMWpxBrIDAD1Si/KVvm41";
+const APP_RSA_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDUM5+/y8sPsWkd1/RQS64X259E
+UwxFXFE5HlA65MqrxnPs0JqoSRojSDy5QhwvROlaD6TwRQHKMY2OAZ6SnQeUJsCh
+TEFIR9qUkwrs3/MVUMxjsv6JS6Oe/juclyJGTgVmDhB55EafXsD0SQYVj/QXXsxR
+6ewR5E2kL52yAAD4yQIDAQAB
+-----END PUBLIC KEY-----`;
+const APP_RSA_PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----
+MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGAe6hKrWLi1zQmjTT1
+ozbE4QdFeJGNxubxld6GrFGximxfMsMB6BpJhpcTouAqywAFppiKetUBBbXwYsYU
+1wNr648XVmPmCMCy4rY8vdliFnbMUj086DU6Z+/oXBdWU3/b1G0DN3E9wULRSwcK
+ZT3wj/cCI1vsCm3gj2R5SqkA9Y0CAwEAAQKBgAJH+4CxV0/zBVcLiBCHvSANm0l7
+HetybTh/j2p0Y1sTXro4ALwAaCTUeqdBjWiLSo9lNwDHFyq8zX90+gNxa7c5EqcW
+V9FmlVXr8VhfBzcZo1nXeNdXFT7tQ2yah/odtdcx+vRMSGJd1t/5k5bDd9wAvYdI
+DblMAg+wiKKZ5KcdAkEA1cCakEN4NexkF5tHPRrR6XOY/XHfkqXxEhMqmNbB9U34
+saTJnLWIHC8IXys6Qmzz30TtzCjuOqKRRy+FMM4TdwJBAJQZFPjsGC+RqcG5UvVM
+iMPhnwe/bXEehShK86yJK/g/UiKrO87h3aEu5gcJqBygTq3BBBoH2md3pr/W+hUM
+WBsCQQChfhTIrdDinKi6lRxrdBnn0Ohjg2cwuqK5zzU9p/N+S9x7Ck8wUI53DKm8
+jUJE8WAG7WLj/oCOWEh+ic6NIwTdAkEAj0X8nhx6AXsgCYRql1klbqtVmL8+95KZ
+K7PnLWG/IfjQUy3pPGoSaZ7fdquG8bq8oyf5+dzjE/oTXcByS+6XRQJAP/5ciy1b
+L3NhUhsaOVy55MHXnPjdcTX0FaLi+ybXZIfIQ2P4rb19mVq1feMbCXhz+L1rG8oa
+t5lYKfpe8k83ZA==
+-----END PRIVATE KEY-----`;
+
+// 真机抓包：APP 播放器只带 okhttp UA + Referer，不带 Origin/Cookie
+const APP_PLAY_UA = process.env.GUAZI_APP_UA !== undefined ? process.env.GUAZI_APP_UA : "okhttp/3.12.0";
+const APP_PLAY_REFERER =
+    process.env.GUAZI_APP_REFERER !== undefined ? process.env.GUAZI_APP_REFERER : "http://WJiZxLXA2.com/";
+const APP_AUTH_FILE = process.env.GUAZI_AUTH_FILE || path.join(os.tmpdir(), "guazi_auth.json");
+const APP_TOKEN_REFRESH_TTL = 10 * 60 * 1000;
+const APP_HOST_COOLDOWN = 5 * 60 * 1000;
+const APP_DISABLED = process.env.GUAZI_DISABLE_APP_LINE === "1";
+
+const APP_PATHS = {
+    SIGN_UP: "/App/Authentication/Device/signUp",
+    SIGN_IN: "/App/Authentication/Device/signIn",
+    REFRESH: "/App/Authentication/Authenticator/refresh",
+    VURL_DETAIL: "/App/Resource/VurlDetail/showOne",
+};
+
+const appState = {
+    apiHost: APP_API_HOSTS[0],
+    token: "",
+    tokenId: "",
+    deviceId: "",
+    deviceKey: "",
+    registered: false,
+    tokenReady: false,
+    tokenRefreshedAt: 0,
+    badHosts: new Map(),
+    tokenInFlight: null,
+};
+
+function appMd5Upper(value) {
+    return crypto.createHash("md5").update(String(value)).digest("hex").toUpperCase();
+}
+
+function appAesEncryptHex(text, key = APP_AES_KEY, iv = APP_AES_IV) {
+    const cipher = crypto.createCipheriv("aes-128-cbc", Buffer.from(key, "utf8"), Buffer.from(iv, "utf8"));
+    cipher.setAutoPadding(true);
+    return Buffer.concat([cipher.update(String(text), "utf8"), cipher.final()]).toString("hex").toUpperCase();
+}
+
+function appAesDecryptHex(hexText, key, iv) {
+    const decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.from(key, "utf8"), Buffer.from(iv, "utf8"));
+    decipher.setAutoPadding(true);
+    return Buffer.concat([
+        decipher.update(Buffer.from(String(hexText || ""), "hex")),
+        decipher.final(),
+    ]).toString("utf8");
+}
+
+function appRsaEncrypt(data) {
+    return crypto
+        .publicEncrypt(
+            { key: APP_RSA_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_PADDING },
+            Buffer.from(String(data), "utf8")
+        )
+        .toString("base64");
+}
+
+function appRsaDecrypt(encryptedText) {
+    const encrypted = Buffer.from(String(encryptedText || ""), "base64");
+    try {
+        return crypto
+            .privateDecrypt({ key: APP_RSA_PRIVATE_KEY, padding: crypto.constants.RSA_PKCS1_PADDING }, encrypted)
+            .toString("utf8");
+    } catch (error) {
+        if (!crypto.constants.RSA_NO_PADDING) throw error;
+    }
+    const raw = crypto.privateDecrypt({ key: APP_RSA_PRIVATE_KEY, padding: crypto.constants.RSA_NO_PADDING }, encrypted);
+    if (raw[0] !== 0x00 || raw[1] !== 0x02) throw new Error("响应密钥 RSA padding 不匹配");
+    const split = raw.indexOf(0x00, 2);
+    if (split < 10) throw new Error("响应密钥 RSA padding 无效");
+    return raw.slice(split + 1).toString("utf8");
+}
+
+function appLoadAuth() {
+    try {
+        if (fs.existsSync(APP_AUTH_FILE)) {
+            const data = JSON.parse(fs.readFileSync(APP_AUTH_FILE, "utf8"));
+            appState.token = String(data.token || "");
+            appState.tokenId = String(data.tokenId || data.token_id || "");
+            appState.deviceId = String(data.deviceId || data.device_id || "");
+            appState.deviceKey = String(data.deviceKey || data.device_key || "");
+            appState.registered = !!data.registered || !!appState.token;
+            appState.tokenRefreshedAt = Number(data.refreshedAt || 0);
+        }
+    } catch {}
+    if (appState.deviceId && appState.deviceKey) return;
+    appState.deviceId = String(864150060000000 + Math.floor(Math.random() * 10000));
+    appState.deviceKey = crypto.randomBytes(20).toString("hex").toUpperCase();
+    appState.token = "";
+    appState.tokenId = "";
+    appState.registered = false;
+    appState.tokenRefreshedAt = 0;
+    appSaveAuth();
+}
+
+function appSaveAuth() {
+    try {
+        fs.writeFileSync(
+            APP_AUTH_FILE,
+            JSON.stringify(
+                {
+                    token: appState.token,
+                    tokenId: appState.tokenId,
+                    deviceId: appState.deviceId,
+                    deviceKey: appState.deviceKey,
+                    registered: appState.registered,
+                    refreshedAt: appState.tokenRefreshedAt,
+                },
+                null,
+                2
+            )
+        );
+    } catch (e) {
+        logWarn(`保存 App 认证信息失败: ${e.message}`);
+    }
+}
+
+function appHeaders() {
+    return {
+        "User-Agent": APP_PLAY_UA,
+        code: "GZ0369",
+        deviceId: appState.deviceId || "",
+        lang: "zh_cn",
+        "Cache-Control": "no-cache",
+        "Content-Type": "application/x-www-form-urlencoded",
+        Version: "2604028",
+        PackageName: "com.ae06aebdbb.y286327f5a.ofe849883320260517",
+        Ver: "3.0.3.2",
+        "api-ver": "3.0.3.2",
+    };
+}
+
+function appMarkBadHost(host, reason) {
+    if (!host) return;
+    appState.badHosts.set(host, Date.now() + APP_HOST_COOLDOWN);
+    if (appState.apiHost === host) appState.apiHost = "";
+    logWarn(`App 接口域名不可用，切换备用域名: ${host} (${reason})`);
+}
+
+function appGetCandidateHosts() {
+    const now = Date.now();
+    for (const [host, until] of appState.badHosts.entries()) {
+        if (until <= now) appState.badHosts.delete(host);
+    }
+    const list = [];
+    if (appState.apiHost && !appState.badHosts.has(appState.apiHost)) list.push(appState.apiHost);
+    for (const host of APP_API_HOSTS) {
+        if (!appState.badHosts.has(host) && !list.includes(host)) list.push(host);
+    }
+    return list.length > 0 ? list : [APP_API_HOSTS[0]];
+}
+
+function appApplyAuth(result = {}) {
+    const newToken = String(result.token || "");
+    if (!newToken) throw new Error(`Token 获取失败: ${JSON.stringify(result)}`);
+    appState.token = newToken;
+    const newTokenId = String(result.app_user_id || result.token_id || "");
+    if (newTokenId) appState.tokenId = newTokenId;
+    appState.tokenRefreshedAt = Date.now();
+    appSaveAuth();
+}
+
+async function appPostToHost(host, apiPath, body) {
+    const res = await client.post(`${host}${apiPath}`, body, {
+        headers: appHeaders(),
+        timeout: 12000,
+        validateStatus: () => true,
+        responseType: "text",
+        transformResponse: [(d) => d],
+    });
+    if (res.status < 200 || res.status >= 400) {
+        throw new Error(`HTTP ${res.status} ${apiPath}`);
+    }
+    let response;
+    try {
+        response = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    } catch (e) {
+        throw new Error(`非 JSON 响应(域名可能被劫持): ${host}${apiPath}`);
+    }
+    if (!response || typeof response !== "object" || response.code == null) {
+        throw new Error(`无效 API 响应结构: ${host}${apiPath}`);
+    }
+    return response;
+}
+
+async function appRawApiRequest(apiPath, params = {}, retry = 0) {
+    const authPath = String(apiPath).startsWith("/App/Authentication/");
+    if (!authPath) await appEnsureToken();
+
+    const requestParams = { ...(params || {}) };
+    if (Object.prototype.hasOwnProperty.call(requestParams, "token")) requestParams.token = appState.token;
+    if (Object.prototype.hasOwnProperty.call(requestParams, "token_id")) requestParams.token_id = appState.tokenId;
+
+    const jsonParams = JSON.stringify(requestParams).replace(/[^\x00-\x7F]/g, (char) => {
+        return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    });
+    const requestKey = appAesEncryptHex(jsonParams);
+    const time = String(Math.floor(Date.now() / 1000));
+    const keys = appRsaEncrypt(JSON.stringify({ iv: APP_AES_IV, key: APP_AES_KEY }));
+    const tokenForSign = appState.token || "";
+    const signStr =
+        `token_id=,token=${tokenForSign},phone_type=1,request_key=${requestKey}` +
+        `,app_id=1,time=${time},keys=${keys}*&zvdvdvddbfikkkumtmdwqppp?|4Y!s!2br`;
+    const signature = appMd5Upper(signStr);
+
+    const body = new URLSearchParams({
+        token: tokenForSign,
+        token_id: "",
+        phone_type: "1",
+        time,
+        phone_model: "xiaomi-25031",
+        keys,
+        request_key: requestKey,
+        signature,
+        app_id: "1",
+        ad_version: "1",
+    }).toString();
+
+    const hosts = appGetCandidateHosts();
+    let lastError = null;
+    for (let i = 0; i < hosts.length; i++) {
+        const host = hosts[i];
+        let response;
+        try {
+            response = await appPostToHost(host, apiPath, body);
+        } catch (e) {
+            lastError = e;
+            appMarkBadHost(host, (e && e.message) || String(e));
+            continue;
+        }
+
+        appState.apiHost = host;
+        appState.badHosts.delete(host);
+
+        if (response.code != null && Number(response.code) !== 200) {
+            if (retry < 1 && !authPath) {
+                appState.tokenReady = false;
+                await appEnsureToken(true);
+                return appRawApiRequest(apiPath, params, retry + 1);
+            }
+            throw new Error(`App 接口返回失败: ${JSON.stringify(response).slice(0, 160)}`);
+        }
+
+        let result;
+        try {
+            const encryptedData = response.data || {};
+            if (!encryptedData.keys || !encryptedData.response_key) {
+                throw new Error(`App 接口返回缺少加密数据: ${apiPath}`);
+            }
+            const keyInfo = JSON.parse(appRsaDecrypt(encryptedData.keys));
+            const decrypted = appAesDecryptHex(encryptedData.response_key, keyInfo.key, keyInfo.iv);
+            result = JSON.parse(decrypted);
+        } catch (e) {
+            lastError = e;
+            appMarkBadHost(host, `解密失败: ${e.message}`);
+            continue;
+        }
+        logInfo("App API请求成功", { path: apiPath, host });
+        return result;
+    }
+    throw lastError || new Error(`所有 App 接口域名均不可用: ${apiPath}`);
+}
+
+async function appSignUp() {
+    const result = await appRawApiRequest(APP_PATHS.SIGN_UP, {
+        new_key: appState.deviceKey,
+        old_key: APP_DEVICE_OLD_KEY,
+        phone_type: 1,
+        code: "",
+    });
+    appApplyAuth(result);
+    appState.registered = true;
+    appSaveAuth();
+}
+
+async function appSignIn() {
+    const result = await appRawApiRequest(APP_PATHS.SIGN_IN, {
+        new_key: appState.deviceKey,
+        old_key: APP_DEVICE_OLD_KEY,
+    });
+    appApplyAuth(result);
+}
+
+async function appEnsureToken(force = false) {
+    if (!force && appState.tokenReady && appState.token) return;
+    if (appState.tokenInFlight) {
+        await appState.tokenInFlight.catch(() => {});
+        if (!force && appState.tokenReady && appState.token) return;
+    }
+    const run = async () => {
+        appLoadAuth();
+        if (!appState.token) {
+            if (appState.registered) {
+                await appSignIn();
+            } else {
+                try {
+                    await appSignUp();
+                } catch (e) {
+                    logWarn(`App 设备注册失败，回退设备登录: ${e.message}`);
+                    await appSignIn();
+                }
+            }
+        }
+        if (force || !appState.tokenRefreshedAt || Date.now() - appState.tokenRefreshedAt >= APP_TOKEN_REFRESH_TTL) {
+            try {
+                appApplyAuth(await appRawApiRequest(APP_PATHS.REFRESH, {}));
+            } catch (error) {
+                logWarn(`App Token 刷新失败，回退设备登录: ${error.message}`);
+                await appSignIn();
+            }
+        }
+        appState.tokenReady = true;
+    };
+    appState.tokenInFlight = run().finally(() => {
+        appState.tokenInFlight = null;
+    });
+    return appState.tokenInFlight;
+}
+
+/**
+ * 取 APP 线播放直链（vd.wmvbo.com）
+ */
+async function appShowPlayUrl(vodId, vurlId, resolution = "1080", type = "play") {
+    const result = await appRawApiRequest(APP_PATHS.VURL_DETAIL, {
+        vod_d_id: String(vodId),
+        vurl_id: String(vurlId),
+        domain_type: "8",
+        resolution: String(resolution || "1080"),
+        type: type || "play",
+    });
+    const url = result && result.url ? String(result.url) : "";
+    if (!/^https?:\/\//i.test(url)) throw new Error("App 接口未返回播放直链");
+    return { url, state: result.state || "", vip: result.vip || "" };
+}
+
+/* ============================================================================
  * OmniBox 接口实现
  * ============================================================================ */
 
@@ -561,6 +940,7 @@ async function fetchEpisodes(vodId) {
                 name: String(u.name || "").trim() || `第${episodes.length + 1}集`,
                 url,
                 resolution: String(u.resolution || ""),
+                vurlId: u.vurl_id != null ? String(u.vurl_id) : "",
             });
         }
         if (arr.length === 0 || arr.length < 100 || (total > 0 && episodes.length >= total)) break;
@@ -605,6 +985,7 @@ async function detail(params, context) {
                             name: String(vod.default_play_name || "正片"),
                             url: String(vod.play_url),
                             resolution: "",
+                            vurlId: "",
                         });
                     }
                     // 同分辨率多线路时，按清晰度从高到低排序（保持候选稳定）
@@ -623,6 +1004,9 @@ async function detail(params, context) {
                             e: ep.name,
                             sid: fid,
                             fid,
+                            n: vodIdRaw,
+                            u: ep.vurlId || "",
+                            r: ep.resolution || "",
                         })}`;
                         vodPlaySources[0].episodes.push({ name: ep.name, playId: playIdForSource });
                         scrapeCandidates.push({
@@ -726,10 +1110,16 @@ async function detail(params, context) {
  * 播放
  * ============================================================================ */
 
-function makePlayHeader(referer, ua) {
-    const header = { "User-Agent": ua || PLAY_UA };
-    if (referer) header.Referer = referer;
+function makeWebPlayHeader() {
+    const header = { "User-Agent": PLAY_UA };
+    if (PLAY_REFERER) header.Referer = PLAY_REFERER;
     header.Origin = WEB_ORIGIN;
+    return header;
+}
+
+function makeAppPlayHeader() {
+    const header = { "User-Agent": APP_PLAY_UA };
+    if (APP_PLAY_REFERER) header.Referer = APP_PLAY_REFERER;
     return header;
 }
 
@@ -737,33 +1127,49 @@ function hostOf(url) {
     return String(url || "").replace(/^https?:\/\/([^/]+).*$/, "$1");
 }
 
+/** 解析旧版 detail 缓存的 playId 参数串：vod_d_id=..&vurl_id=..&resolution=..&type=.. */
+function parseLegacyPlayParams(raw) {
+    const text = String(raw || "");
+    if (!/vod_d_id=/.test(text) || !/vurl_id=/.test(text)) return null;
+    const out = {};
+    text.split("&").forEach((pair) => {
+        const i = pair.indexOf("=");
+        if (i > 0) out[pair.slice(0, i)] = pair.slice(i + 1);
+    });
+    if (!out.vod_d_id || !out.vurl_id) return null;
+    return {
+        vodId: out.vod_d_id,
+        vurlId: out.vurl_id,
+        resolution: out.resolution || "1080",
+        type: out.type || "play",
+    };
+}
+
 /**
- * 用极小 Range 请求验证直链是否可播（只探一次，用于日志诊断）
+ * 用极小 Range 请求验证候选直链是否可播
  */
-async function probePlayUrl(url, header) {
+async function probeCandidate(cand) {
+    const started = Date.now();
     try {
-        const res = await axios.get(url, {
-            headers: { ...header, Range: "bytes=0-255" },
-            timeout: 6000,
+        const res = await axios.get(cand.url, {
+            headers: { ...cand.header, Range: "bytes=0-255" },
+            timeout: 7000,
+            maxRedirects: 5,
             validateStatus: () => true,
             responseType: "text",
             transformResponse: [(d) => d],
         });
         const body = typeof res.data === "string" ? res.data : "";
         const ok = (res.status === 200 || res.status === 206) && body.includes("#EXTM3U");
-        logInfo("播放直链探测", {
-            host: hostOf(url),
+        return {
+            ...cand,
             status: res.status,
             ct: (res.headers && res.headers["content-type"]) || "",
             ok,
-        });
-        if (!ok) {
-            logWarn(`播放直链返回 ${res.status}（非 200/206 或非 m3u8），若持续失败多为 CDN 地域/IP 限制，可尝试更换网络或代理出口`);
-        }
-        return ok;
+            ms: Date.now() - started,
+        };
     } catch (e) {
-        logWarn(`播放直链探测失败: ${e.message}`);
-        return false;
+        return { ...cand, status: 0, ct: "", ok: false, error: e.message, ms: Date.now() - started };
     }
 }
 
@@ -773,7 +1179,7 @@ async function probePlayUrl(url, header) {
 async function play(params, context) {
     let playId = params.playId || "";
     const flag = params.flag || "play";
-    const defaultHeader = makePlayHeader(PLAY_REFERER);
+    const defaultHeader = makeAppPlayHeader();
     try {
         if (!playId) throw new Error("播放地址ID不能为空");
 
@@ -790,28 +1196,115 @@ async function play(params, context) {
             episodeName = playMeta.e || "";
         }
 
-        let playUrl;
+        let webUrl = "";
+        let vodId = playMeta.n != null ? String(playMeta.n) : "";
+        let vurlId = playMeta.u != null ? String(playMeta.u) : "";
+        let resolution = playMeta.r || "1080";
+        let playType = "play";
+
         if (mainPlayId.startsWith("gzweb:")) {
-            playUrl = decodeURIComponent(mainPlayId.slice("gzweb:".length));
+            webUrl = decodeURIComponent(mainPlayId.slice("gzweb:".length));
         } else if (/^https?:\/\//i.test(mainPlayId)) {
             // 兼容宿主直接回传原始直链
-            playUrl = mainPlayId;
+            webUrl = mainPlayId;
         } else {
-            logError("播放地址ID格式不识别（非 gzweb: 前缀）", new Error(String(mainPlayId).slice(0, 60)));
-            return { urls: [], flag, header: defaultHeader, parse: 1 };
-        }
-        if (!/^https?:\/\//i.test(playUrl)) {
-            throw new Error("播放直链无效");
+            const legacy = parseLegacyPlayParams(mainPlayId);
+            if (legacy) {
+                vodId = legacy.vodId;
+                vurlId = legacy.vurlId;
+                resolution = legacy.resolution;
+                playType = legacy.type;
+                logInfo("兼容旧版 playId 参数", { vodId, vurlId, resolution, playType });
+            } else {
+                logError("播放地址ID格式不识别（非 gzweb: 或 vod_d_id/vurl_id 参数）", new Error(String(mainPlayId).slice(0, 60)));
+                return { urls: [], flag, header: defaultHeader, parse: 1 };
+            }
         }
 
-        logInfo("获取播放地址", { host: hostOf(playUrl), playId: String(playId).slice(0, 50) });
+        /* ---------- 组装候选线路 ---------- */
+        const candidates = [];
+
+        // 线路一：APP 线（国内网宿 CDN vd.wmvbo.com，okhttp 头）
+        if (!APP_DISABLED && vodId && vurlId) {
+            try {
+                const appLine = await appShowPlayUrl(vodId, vurlId, resolution, playType);
+                if (/^https?:\/\//i.test(appLine.url)) {
+                    candidates.push({ name: "APP线", url: appLine.url, header: makeAppPlayHeader(), source: "app" });
+                }
+            } catch (e) {
+                logWarn(`APP 线直链获取失败: ${e.message}`);
+            }
+        }
+
+        // 线路二：网页线（海外 CDN77 wjm.eny7kg.com，浏览器头）
+        // 旧版 playId 没有直链时，按 vod_id + vurl_id 回查 /Pc 选集接口
+        if (!webUrl && vodId) {
+            try {
+                const pl = await webRequest(API_PATHS.PLAY_LIST, {
+                    vod_id: /^\d+$/.test(vodId) ? Number(vodId) : vodId,
+                    page: 1,
+                    page_size: 100,
+                });
+                const arr = Array.isArray(pl.urls) ? pl.urls : [];
+                const hit = vurlId ? arr.find((u) => String(u.vurl_id) === String(vurlId)) : null;
+                const pick = hit || arr[0];
+                if (pick && /^https?:\/\//i.test(String(pick.url || ""))) {
+                    webUrl = String(pick.url);
+                }
+            } catch (e) {
+                logWarn(`网页线直链回查失败: ${e.message}`);
+            }
+        }
+        if (webUrl && /^https?:\/\//i.test(webUrl)) {
+            // 兼容直接回传的 APP 线直链（wmvbo）用 okhttp 头
+            const isAppHost = /(^|\.)wmvbo\.com$/i.test(hostOf(webUrl));
+            candidates.push({
+                name: isAppHost ? "APP线" : "网页线",
+                url: webUrl,
+                header: isAppHost ? makeAppPlayHeader() : makeWebPlayHeader(),
+                source: isAppHost ? "app" : "web",
+            });
+        }
+
+        if (candidates.length === 0) {
+            throw new Error("两条线路均未取到播放直链");
+        }
+
+        // 并行探测 → 命中的线路排前面，未命中的保留作兜底
+        const probed = await Promise.all(candidates.map((c) => probeCandidate(c)));
+        probed.forEach((p) => {
+            logInfo("播放直链探测", {
+                line: p.name,
+                host: hostOf(p.url),
+                status: p.status,
+                ct: p.ct || "",
+                ok: p.ok,
+                ms: p.ms,
+                error: p.error || undefined,
+            });
+        });
+        const sorted = [...probed.filter((p) => p.ok), ...probed.filter((p) => !p.ok)];
+        if (!sorted.some((p) => p.ok)) {
+            logWarn("两条线路探测均未命中（可能受 CDN 地域/风控限制），仍按默认顺序返回给播放器尝试");
+        }
+
+        const urls = sorted.map((p) => ({ name: p.name, url: p.url, header: p.header }));
+        const header = urls[0].header;
+        const playResponse = { urls, flag, header, parse: 0 };
+        logInfo("获取播放地址", {
+            lines: urls.length,
+            first: urls[0].name,
+            host: hostOf(urls[0].url),
+            vodId: vodId || undefined,
+            vurlId: vurlId || undefined,
+        });
 
         // 弹幕匹配（读取刮削元数据，失败不影响播放）
         let scrapedDanmuFileName = "";
         try {
             const videoIdFromParam = params.vodId ? String(params.vodId) : "";
             const videoIdFromMeta = playMeta?.sid ? String(playMeta.sid).split("#")[0] : "";
-            const videoId = videoIdFromParam || videoIdFromMeta;
+            const videoId = videoIdFromParam || videoIdFromMeta || vodId;
             if (videoId) {
                 const metadata = await OmniBox.getScrapeMetadata(videoId);
                 if (metadata && metadata.scrapeData) {
@@ -830,18 +1323,6 @@ async function play(params, context) {
         } catch (e) {
             logWarn(`读取刮削元数据失败: ${e.message}`);
         }
-
-        const header = defaultHeader;
-
-        const playResponse = {
-            urls: [{ name: "播放", url: playUrl, header }],
-            flag,
-            header,
-            parse: 0,
-        };
-
-        // 探测一次，日志提示
-        await probePlayUrl(playUrl, header);
 
         if (DANMU_API && vodName) {
             const fileName = scrapedDanmuFileName || buildFileNameForDanmu(vodName, episodeName);
