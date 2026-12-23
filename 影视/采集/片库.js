@@ -2,7 +2,7 @@
 // @author OpenClaw Taizi
 // @description 刮削：支持，弹幕：支持，嗅探：支持，CF盾绕过：支持，滑块验证：支持
 // @dependencies: axios, cheerio, crypto
-// @version 1.2.2
+// @version 1.2.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/片库.js
 
 /**
@@ -299,29 +299,67 @@ async function passSliderVerify(html) {
   try {
     if (await tryExternalVerify(html)) return true;
 
-    const scriptPath = (String(html || "").match(/src=["']([^"']*huadong_[^"']+\.js\?id=\d+)["']/i) || [])[1];
-    if (!scriptPath) return false;
-    const scriptUrl = scriptPath.startsWith("http") ? scriptPath : `${host}${scriptPath}`;
-    const jsRes = await axiosInstance.get(scriptUrl, {
-      headers: { ...baseHeaders, Cookie: VERIFY_STORE.cookie, Referer: `${host}/` },
-    });
-    VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, jsRes.headers && jsRes.headers["set-cookie"]);
-    const js = String(jsRes.data || "");
-    const key = (js.match(/key\s*=\s*["']([^"']+)["']/) || [])[1];
-    const value = (js.match(/value\s*=\s*["']([^"']+)["']/) || [])[1];
-    const verifyPath = (js.match(/c\.get\(["']([^"']*yanzheng_huadong\.php\?[^"']*)["']\s*\+/) || [])[1]
-      || (js.match(/([\w_\/.-]*yanzheng_huadong\.php\?type=[^"']+)&key=/) || [])[1];
-    if (!key || !value || !verifyPath) return false;
+    const page = String(html || "");
+    // 兼容新版安全验证页：脚本名可能带 huadong / yanzheng / verify，且不一定带 ?id=\d+
+    const scriptSrcs = [];
+    const srcRe = /<script[^>]+src=["']([^"']+)["']/gi;
+    let sm;
+    while ((sm = srcRe.exec(page)) !== null) {
+      const src = sm[1];
+      if (/huadong|yanzheng|verify|captcha/i.test(src)) scriptSrcs.push(src);
+    }
+    logInfo(`滑块验证脚本候选=${JSON.stringify(scriptSrcs.slice(0, 5))} pageLen=${page.length}`);
+    if (!scriptSrcs.length) {
+      const inline = (page.match(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi) || [])
+        .map(s => s.replace(/^<script[^>]*>/i, "").replace(/<\/script>$/i, "").trim())
+        .filter(Boolean);
+      logInfo(`未找到滑块脚本，内联脚本片段=${JSON.stringify(inline.map(s => s.slice(0, 400)))}`);
+      return false;
+    }
 
-    const verifyUrl = verifyPath.includes("&key=")
-      ? `${host}${verifyPath}${encodeURIComponent(key)}&value=${md5(stringtoHex(value))}`
-      : `${host}${verifyPath}&key=${encodeURIComponent(key)}&value=${md5(stringtoHex(value))}`;
-    const verifyRes = await axiosInstance.get(verifyUrl, {
-      headers: { ...baseHeaders, Cookie: VERIFY_STORE.cookie, Referer: `${host}/` },
-    });
-    VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, verifyRes.headers && verifyRes.headers["set-cookie"]);
-    logInfo(`滑块验证完成 status=${verifyRes.status}`);
-    return verifyRes.status >= 200 && verifyRes.status < 400;
+    for (const scriptPath of scriptSrcs.slice(0, 3)) {
+      const scriptUrl = scriptPath.startsWith("http") ? scriptPath : `${host}${scriptPath.startsWith("/") ? "" : "/"}${scriptPath}`;
+      const jsRes = await axiosInstance.get(scriptUrl, {
+        headers: { ...baseHeaders, Cookie: VERIFY_STORE.cookie, Referer: `${host}/` },
+        httpsAgent: INSECURE_HTTPS_AGENT,
+      });
+      VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, jsRes.headers && jsRes.headers["set-cookie"]);
+      const js = String(jsRes.data || "");
+      const key = (js.match(/key\s*[=:]\s*["']([^"']+)["']/i) || [])[1];
+      const value = (js.match(/value\s*[=:]\s*["']([^"']+)["']/i) || [])[1];
+      const type = (js.match(/type\s*=\s*["']?([a-f0-9]{32})["']?/i) || [])[1]
+        || (js.match(/type["']\s*:\s*["']([a-f0-9]{32})["']/i) || [])[1];
+      const endpoint = (js.match(/([\w_\/.-]*yanzheng_huadong\.php)/i) || [])[1]
+        || (js.match(/["']([^"']*yanzheng[^"']*\.php)/i) || [])[1];
+      if (!key || !value) {
+        logInfo(`滑块脚本参数缺失 key=${!!key} value=${!!value} type=${!!type} endpoint=${!!endpoint}`);
+        continue;
+      }
+      const idMatch = scriptPath.match(/[?&]id=(\d+)/);
+      let verifyUrl = endpoint
+        ? `${host}${endpoint.startsWith("/") ? "" : "/"}${endpoint}`
+        : `${host}/a20be899_96a6_40b2_88ba_32f1f75f1552_yanzheng_huadong.php`;
+      const params = [];
+      if (type) params.push(`type=${type}`);
+      if (idMatch) params.push(`id=${idMatch[1]}`);
+      params.push(`key=${encodeURIComponent(key)}`);
+      params.push(`value=${md5(stringtoHex(value))}`);
+      verifyUrl += (verifyUrl.includes("?") ? "&" : "?") + params.join("&");
+      const verifyRes = await axiosInstance.get(verifyUrl, {
+        headers: {
+          ...baseHeaders,
+          Cookie: VERIFY_STORE.cookie,
+          Referer: `${host}/`,
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        httpsAgent: INSECURE_HTTPS_AGENT,
+      });
+      VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, verifyRes.headers && verifyRes.headers["set-cookie"]);
+      const ok = verifyRes.status >= 200 && verifyRes.status < 400 && !isVerifyPage(verifyRes.data);
+      logInfo(`滑块验证提交 status=${verifyRes.status} ok=${ok} url=${verifyUrl.slice(0, 160)} result=${String(verifyRes.data || "").substring(0, 120)}`);
+      if (ok) return true;
+    }
+    return false;
   } catch (e) {
     logError("滑块验证失败", e);
     return false;
@@ -402,20 +440,21 @@ async function requestWithVerify(url, options = {}) {
     }
   }
 
-  // Step 2: 滑块验证
+  // Step 2: 滑块验证（缓存 cookie 失效时也必须重验）
   if (isVerifyPage(res.data)) {
-    if (!VERIFY_STORE.verifiedAt || res.status === 403) {
-      if (VERIFY_STORE.verifiedAt) await clearVerifyCache();
-      const ok = await passSliderVerify(res.data);
-      if (ok) {
-        await saveVerifyCache();
-        const retryHeaders = { ...baseHeaders, ...(options.headers || {}) };
-        if (cachedCfCookie) retryHeaders.Cookie = mergeCookie(retryHeaders.Cookie || "", cachedCfCookie);
-        if (VERIFY_STORE.cookie) retryHeaders.Cookie = mergeCookie(retryHeaders.Cookie || "", VERIFY_STORE.cookie);
-        res = await axiosInstance.get(url, { ...options, httpsAgent: INSECURE_HTTPS_AGENT, headers: retryHeaders });
-        VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, res.headers && res.headers["set-cookie"]);
-        if (isVerifyPage(res.data)) await clearVerifyCache();
-      }
+    if (VERIFY_STORE.verifiedAt) await clearVerifyCache();
+    logInfo("检测到安全验证页，尝试自动滑块验证");
+    const ok = await passSliderVerify(res.data);
+    logInfo(`自动滑块验证结果 ok=${ok}`);
+    if (ok) {
+      await saveVerifyCache();
+      const retryHeaders = { ...baseHeaders, ...(options.headers || {}) };
+      if (cachedCfCookie) retryHeaders.Cookie = mergeCookie(retryHeaders.Cookie || "", cachedCfCookie);
+      if (VERIFY_STORE.cookie) retryHeaders.Cookie = mergeCookie(retryHeaders.Cookie || "", VERIFY_STORE.cookie);
+      res = await axiosInstance.get(url, { ...options, httpsAgent: INSECURE_HTTPS_AGENT, headers: retryHeaders });
+      VERIFY_STORE.cookie = mergeCookie(VERIFY_STORE.cookie, res.headers && res.headers["set-cookie"]);
+      logInfo(`滑块验证后重试 status=${res.status} isVerify=${isVerifyPage(res.data)} len=${String(res.data || "").length}`);
+      if (isVerifyPage(res.data)) await clearVerifyCache();
     }
   }
 
