@@ -1,13 +1,13 @@
 // @name 瓜子APP
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 2.1.0
+// @version 2.2.0
 // @dependencies: axios
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/瓜子.js
 
 /**
  * ============================================================================
- * 瓜子APP - OmniBox 爬虫脚本（v2.1.0 · 网页端元数据 + 双线路播放）
+ * 瓜子APP - OmniBox 爬虫脚本（v2.2.0 · 网页端元数据 + 双线路播放 + 转发兜底）
  * ============================================================================
  *
  * 架构：
@@ -20,9 +20,9 @@
  *          播放头：User-Agent: okhttp/3.12.0 + Referer: http://WJiZxLXA2.com/
  *       2) 网页线（海外 CDN77 wjm.eny7kg.com）
  *          来自 /Pc/Resource/GetOnePlayList，浏览器 UA + gz360.tv Referer
- *   说明：旧域名 apinew.uozvr.com 等返回的直链已失效（403），
- *         故 APP_API_HOSTS 以 api.anctjd.com 优先；网页线（海外线）在国内
- *         访问 CDN77 会被 403，国内网络应优先命中 APP 线。
+ *   说明：两条 CDN 均按出口 IP 做风控；若宿主出口被 403，可配置
+ *         GUAZI_STREAM_RELAY 指向自有海外转发/Nginx 反代，脚本会自动
+ *         组装「转发线」并探测优先返回；全部失败时回退 parse=1 嗅探。
  *   - 兼容：播放 ID 既支持 gzweb:<直链>，也支持旧版 detail 缓存的
  *     `vod_d_id=..&vurl_id=..` 参数串（自动回查两条线路）。
  * ============================================================================
@@ -61,6 +61,11 @@ const PLAY_UA =
         : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PLAY_REFERER =
     process.env.GUAZI_PLAY_REFERER !== undefined ? process.env.GUAZI_PLAY_REFERER : WEB_ORIGIN + "/";
+
+// 可选：海外/可用网络转发代理。支持 {url} 占位符或自动追加编码后的直链，例如：
+//   GUAZI_STREAM_RELAY="https://my-relay.example.com/proxy?url={url}"
+//   GUAZI_STREAM_RELAY="https://my-relay.example.com/proxy?url="
+const STREAM_RELAY = (process.env.GUAZI_STREAM_RELAY || "").trim();
 
 const DANMU_API = process.env.DANMU_API || "";
 const BAD_HOST_COOLDOWN = 5 * 60 * 1000;
@@ -796,7 +801,9 @@ async function appShowPlayUrl(vodId, vurlId, resolution = "1080", type = "play")
     });
     const url = result && result.url ? String(result.url) : "";
     if (!/^https?:\/\//i.test(url)) throw new Error("App 接口未返回播放直链");
-    return { url, state: result.state || "", vip: result.vip || "" };
+    // VIP 未解锁 / 风控时 App 接口会返回通用 44 秒宣传片，不能当正片返回
+    const isPreview = /wanglaoshi\.xn--fiqs8s\/hls\/index\.m3u8/i.test(url) || /\/hls\/index\.m3u8(?:\?|$)/i.test(url);
+    return { url, state: result.state || "", vip: result.vip || "", isPreview };
 }
 
 /* ============================================================================
@@ -1127,6 +1134,18 @@ function hostOf(url) {
     return String(url || "").replace(/^https?:\/\/([^/]+).*$/, "$1");
 }
 
+/** 用 GUAZI_STREAM_RELAY 组装转发地址 */
+function buildRelayUrl(rawUrl) {
+    if (!STREAM_RELAY || !/^https?:\/\//i.test(String(rawUrl || ""))) return "";
+    if (STREAM_RELAY.includes("{url}")) {
+        return STREAM_RELAY.replace(/\{url\}/g, encodeURIComponent(rawUrl));
+    }
+    if (/[?&][^?&=]*=$/.test(STREAM_RELAY)) {
+        return STREAM_RELAY + encodeURIComponent(rawUrl);
+    }
+    return STREAM_RELAY.replace(/\/$/, "") + "/" + rawUrl.replace(/^https?:\/\//i, "");
+}
+
 /** 解析旧版 detail 缓存的 playId 参数串：vod_d_id=..&vurl_id=..&resolution=..&type=.. */
 function parseLegacyPlayParams(raw) {
     const text = String(raw || "");
@@ -1229,7 +1248,13 @@ async function play(params, context) {
             try {
                 const appLine = await appShowPlayUrl(vodId, vurlId, resolution, playType);
                 if (/^https?:\/\//i.test(appLine.url)) {
-                    candidates.push({ name: "APP线", url: appLine.url, header: makeAppPlayHeader(), source: "app" });
+                    candidates.push({
+                        name: appLine.isPreview ? "APP预览线" : "APP线",
+                        url: appLine.url,
+                        header: makeAppPlayHeader(),
+                        source: "app",
+                        isPreview: Boolean(appLine.isPreview),
+                    });
                 }
             } catch (e) {
                 logWarn(`APP 线直链获取失败: ${e.message}`);
@@ -1270,6 +1295,23 @@ async function play(params, context) {
             throw new Error("两条线路均未取到播放直链");
         }
 
+        // 可选转发线：宿主出口被 CDN 403 时，走用户配置的海外/可用网络代理
+        if (STREAM_RELAY) {
+            for (const c of [...candidates]) {
+                if (c.isPreview) continue;
+                const relayUrl = buildRelayUrl(c.url);
+                if (relayUrl) {
+                    candidates.push({
+                        name: `${c.name}-转发`,
+                        url: relayUrl,
+                        header: { "User-Agent": PLAY_UA },
+                        source: c.source,
+                        isRelay: true,
+                    });
+                }
+            }
+        }
+
         // 并行探测 → 命中的线路排前面，未命中的保留作兜底
         const probed = await Promise.all(candidates.map((c) => probeCandidate(c)));
         probed.forEach((p) => {
@@ -1283,14 +1325,20 @@ async function play(params, context) {
                 error: p.error || undefined,
             });
         });
-        const sorted = [...probed.filter((p) => p.ok), ...probed.filter((p) => !p.ok)];
-        if (!sorted.some((p) => p.ok)) {
+        const rank = (p) => (p.ok ? (p.isPreview ? 2 : 0) : p.isPreview ? 3 : 1);
+        const sorted = [...probed].sort((a, b) => rank(a) - rank(b));
+        const hit = sorted.find((p) => p.ok && !p.isPreview) || sorted.find((p) => p.ok);
+        if (hit && hit.isRelay) {
+            logInfo("转发线命中，已优先返回", { line: hit.name });
+        }
+        if (!hit) {
             logWarn("两条线路探测均未命中（可能受 CDN 地域/风控限制），仍按默认顺序返回给播放器尝试");
         }
 
         const urls = sorted.map((p) => ({ name: p.name, url: p.url, header: p.header }));
         const header = urls[0].header;
-        const playResponse = { urls, flag, header, parse: 0 };
+        const playResponse = { urls, flag, header, parse: hit ? 0 : 1 };
+        if (!hit) playResponse.url = urls[0].url;
         logInfo("获取播放地址", {
             lines: urls.length,
             first: urls[0].name,
