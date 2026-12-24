@@ -1,5 +1,5 @@
 // @name porn吃瓜网
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description porncgw.com 采集源：首页/20+ 分类列表、搜索、详情（含多集短剧选集）、播放（POST playback 接口取 m3u8 直链，parse=0）。站点带 Cloudflare，需带浏览器 UA；API 为明文 JSON，无需登录态。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/porn吃瓜网.js
@@ -32,7 +32,7 @@ const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.0.1';
 const PREFIX = '[porncgw]';
 const DEBUG = String(process.env.PCGW_DEBUG || '') === '1';
 
@@ -283,7 +283,7 @@ async function home(params, context) {
       }
     }
     await logI(`[home] 返回 list=${list.length} total=${((res && res.pagination) || {}).total || 0}`);
-    return { class: CATEGORIES, filters: [], list };
+    return { class: CATEGORIES, filters: {}, list };
   } catch (e) {
     await logE(`[home] 失败: ${(e && e.message) || e}`);
     return { class: CATEGORIES, filters: [], list: [] };
