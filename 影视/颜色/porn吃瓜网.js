@@ -1,5 +1,5 @@
 // @name porn吃瓜网
-// @version 1.0.2
+// @version 1.0.3
 // @author omnibox-spider
 // @description porncgw.com 采集源：首页/20+ 分类列表、搜索、详情（含多集短剧选集）、播放（POST playback 接口取 m3u8 直链，parse=0）。站点带 Cloudflare，需带浏览器 UA；API 为明文 JSON，无需登录态。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/porn吃瓜网.js
@@ -33,7 +33,7 @@ const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const SCRIPT_VERSION = '1.0.2';
+const SCRIPT_VERSION = '1.0.3';
 const PREFIX = '[porncgw]';
 const DEBUG = String(process.env.PCGW_DEBUG || '') === '1';
 
@@ -509,15 +509,17 @@ async function detail(params, context) {
 async function play(params, context) {
   const raw = cleanText(params && (params.playId || params.play_url || params.url || params.id || params.vod_id || params.videoId));
   const flag = cleanText(params && (params.flag || params.playFrom || params.from)) || 'porn吃瓜';
-  const header = { 'User-Agent': UA, 'Referer': HOST + '/' };
+  await logI(`[play] 开始 playId=${raw.slice(0, 80)} flag=${flag}`);
+  // CDN 的 m3u8 / enc.key / .ts 均为 Access-Control-Allow-Origin: *，
+  // 不返回 header，避免宿主把 URL 包进 /api/spider-source/proxy-play（30s 超时且破坏相对分片）
   if (/^https?:\/\//i.test(raw)) {
-    return { url: raw, urls: [{ name: '正片', url: raw }], flag, header, parse: 0 };
+    return { url: raw, urls: [{ name: '正片', url: raw }], flag, parse: 0 };
   }
   const parsed = parsePlayId(raw);
   const id = parsed.id;
   if (!/^\d+$/.test(id)) {
     await logW(`[play] 无效 playId: ${raw}`);
-    return { urls: [], flag, header, parse: 0 };
+    return { urls: [], flag, parse: 0 };
   }
   try {
     const path = parsed.ep > 0
@@ -529,16 +531,13 @@ async function play(params, context) {
     const url = cleanText(streams.main) || cleanText(streams.hevc) || cleanText(streams.preview);
     if (!url) {
       await logW(`[play] id=${id} 无可用流`);
-      return { urls: [], flag, header, parse: 0 };
+      return { urls: [], flag, parse: 0 };
     }
-    const cdn = d.cdn || {};
-    if (cdn.authKey && cdn.authValue) header[cdn.authKey] = cdn.authValue;
-    if (cdn.app) header['x-cdn-app'] = cdn.app;
     await logI(`[play] 返回 m3u8=${url.slice(0, 120)}...`);
-    return { url, urls: [{ name: '正片', url }], flag, header, parse: 0 };
+    return { url, urls: [{ name: '正片', url }], flag, parse: 0 };
   } catch (e) {
     await logE(`[play] 失败: ${(e && e.message) || e}`);
-    return { urls: [], flag, header, parse: 0 };
+    return { urls: [], flag, parse: 0 };
   }
 }
 
