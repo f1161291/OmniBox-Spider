@@ -1,5 +1,5 @@
 // @name porn吃瓜网
-// @version 1.0.1
+// @version 1.0.2
 // @author omnibox-spider
 // @description porncgw.com 采集源：首页/20+ 分类列表、搜索、详情（含多集短剧选集）、播放（POST playback 接口取 m3u8 直链，parse=0）。站点带 Cloudflare，需带浏览器 UA；API 为明文 JSON，无需登录态。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/porn吃瓜网.js
@@ -17,7 +17,7 @@
 //   - 播放：POST /api/videos/{id}/playback 或 /api/videos/{id}/episodes/{ep}/playback，body={}
 //     响应 data.streams.main / preview 为 m3u8 直链（AES-128 HLS，签名 auth_key 已内置），parse=0
 //   - 响应格式：{status:1, data:{...}, msg:"", req_time:...}
-//   - 图片：https://pic.bnghgs.cn/...?auth_key=...（带时效签名，直接展示）
+//   - 图片：https://pic.bnghgs.cn/...?auth_key=...（AES-128-CBC 加密图，需解密内联为 data URI）
 //
 // stdout 纪律：宿主通过 stdout 读 handler 返回的 JSON，本脚本绝不向 stdout 写日志。
 
@@ -31,8 +31,9 @@ catch (_) { runner = { run() {} }; }
 const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
+const crypto = require('crypto');
 
-const SCRIPT_VERSION = '1.0.1';
+const SCRIPT_VERSION = '1.0.2';
 const PREFIX = '[porncgw]';
 const DEBUG = String(process.env.PCGW_DEBUG || '') === '1';
 
@@ -47,6 +48,12 @@ const HOST = normalizeHost(process.env.PCGW_HOST || process.env.SITE_API || 'htt
 const UA = String(process.env.PCGW_UA || '').trim()
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TIMEOUT = Math.max(3000, parseInt(process.env.PCGW_TIMEOUT || '20000', 10) || 20000);
+// 封面 AES-128-CBC（与站内前端一致），加密图解密后内联为 data URI
+const COVER_DISABLE = String(process.env.PCGW_COVER || '').trim() === '0';
+const COVER_CONCURRENCY = Math.max(1, Math.min(16, parseInt(process.env.PCGW_COVER_CONCURRENCY || '8', 10) || 8));
+const COVER_TIMEOUT = Math.max(3000, parseInt(process.env.PCGW_COVER_TIMEOUT || '10000', 10) || 10000);
+const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
+const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
 
 const CATEGORIES = [
   { type_id: 'home', type_name: '首页最新' },
@@ -107,6 +114,24 @@ function readBodyOf(res) {
   });
 }
 
+function readBufferOf(res) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    res.on('data', c => chunks.push(c));
+    res.on('end', () => {
+      let buf = Buffer.concat(chunks);
+      const enc = String((res.headers && res.headers['content-encoding']) || '').toLowerCase();
+      try {
+        if (enc === 'gzip') buf = zlib.gunzipSync(buf);
+        else if (enc === 'deflate') buf = zlib.inflateSync(buf);
+        else if (enc === 'br') buf = zlib.brotliDecompressSync(buf);
+      } catch (_) {}
+      resolve(buf);
+    });
+    res.on('error', reject);
+  });
+}
+
 function requestRaw(url, options) {
   options = options || {};
   const method = String(options.method || 'GET').toUpperCase();
@@ -149,6 +174,44 @@ function requestRaw(url, options) {
   });
 }
 
+/** 二进制抓取（用于封面），跟随 3xx，超时/失败返回 null */
+function requestBinary(url, redirectCount) {
+  const depth = redirectCount || 0;
+  if (depth > 4) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch (_) { return resolve(null); }
+    const mod = u.protocol === 'http:' ? http : https;
+    const req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || undefined,
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': UA,
+        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Referer': HOST + '/',
+        'Connection': 'close',
+      },
+      timeout: COVER_TIMEOUT,
+    }, async res => {
+      try {
+        const status = Number(res.statusCode) || 0;
+        if (status >= 300 && status < 400 && res.headers && res.headers.location) {
+          res.resume();
+          return resolve(requestBinary(new URL(res.headers.location, u).href, depth + 1));
+        }
+        const buf = await readBufferOf(res);
+        resolve(status === 200 ? buf : null);
+      } catch (_) { resolve(null); }
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
 function api(path, params, method) {
   const m = String(method || 'GET').toUpperCase();
   const clean = {};
@@ -185,6 +248,56 @@ function absUrl(u, base) {
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith('//')) return 'https:' + s;
   try { return new URL(s, base || HOST).href; } catch (_) { return s; }
+}
+function sniffImageType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return '';
+}
+function decryptCoverBytes(raw) {
+  const plain = sniffImageType(raw);
+  if (plain) return { mime: plain, body: raw };
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
+    decipher.setAutoPadding(false);
+    const out = Buffer.concat([decipher.update(raw), decipher.final()]);
+    const mime = sniffImageType(out);
+    if (mime) return { mime, body: out };
+  } catch (_) {}
+  return null;
+}
+const coverCache = new Map();
+async function resolveCover(url) {
+  if (!url || COVER_DISABLE || !/^https?:\/\//i.test(url)) return url || '';
+  if (coverCache.has(url)) return coverCache.get(url);
+  const raw = await requestBinary(url);
+  if (!raw) { coverCache.set(url, url); return url; }
+  const decoded = decryptCoverBytes(raw);
+  if (!decoded) { coverCache.set(url, url); return url; }
+  const dataUri = `data:${decoded.mime};base64,${decoded.body.toString('base64')}`;
+  coverCache.set(url, dataUri);
+  return dataUri;
+}
+async function resolveCovers(list, method) {
+  if (COVER_DISABLE || !Array.isArray(list) || !list.length) return list;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const idx = cursor++;
+      const item = list[idx];
+      if (item && item.vod_pic) {
+        try { item.vod_pic = await resolveCover(item.vod_pic); } catch (_) {}
+      }
+    }
+  };
+  const n = Math.min(COVER_CONCURRENCY, list.length);
+  await Promise.all(Array.from({ length: n }, () => worker()));
+  const ok = list.filter(x => x.vod_pic && x.vod_pic.startsWith('data:')).length;
+  await logI(`[${method}] 封面解密 ok=${ok}/${list.length}`);
+  return list;
 }
 function formatDuration(v) {
   const n = Number(v);
@@ -282,6 +395,7 @@ async function home(params, context) {
         await logW(`[home] ${source} 失败: ${(e && e.message) || e}`);
       }
     }
+    await resolveCovers(list, 'home');
     await logI(`[home] 返回 list=${list.length} total=${((res && res.pagination) || {}).total || 0}`);
     return { class: CATEGORIES, filters: {}, list };
   } catch (e) {
@@ -299,6 +413,7 @@ async function category(params, context) {
     await logI(`[category] id=${catId} page=${page} source=${source}`);
     const data = await api(`/api/${source}`, { page, size });
     const list = mapList(data.items);
+    await resolveCovers(list, 'category');
     await logI(`[category] 返回 list=${list.length} total=${((data.pagination) || {}).total || 0}`);
     return pageResult(list, page, data.pagination);
   } catch (e) {
@@ -318,6 +433,7 @@ async function search(params, context) {
     await logI(`[search] kw=${kw} page=${page}`);
     const data = await api('/api/search', { q: kw, type: 'video', page });
     const list = mapList(data.items);
+    await resolveCovers(list, 'search');
     await logI(`[search] 返回 list=${list.length} total=${((data.pagination) || {}).total || 0}`);
     return pageResult(list, page, data.pagination);
   } catch (e) {
@@ -338,7 +454,7 @@ async function detail(params, context) {
     await logI(`[detail] id=${id}`);
     const d = await api(`/api/videos/${id}`);
     const title = cleanText(d.title) || cleanText(params && params.vod_name);
-    const cover = absUrl(d.cover);
+    const cover = await resolveCover(absUrl(d.cover));
     const desc = cleanText(d.description);
     const author = cleanText(d.author && d.author.name);
     const remarks = cleanText(d.episode_badge) || formatDuration(d.duration) || '高清';
