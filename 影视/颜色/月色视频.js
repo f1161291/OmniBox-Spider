@@ -1,5 +1,5 @@
 // @name 月色视频
-// @version 1.0.0
+// @version 1.0.1
 // @author omnibox-spider
 // @description 月色视频（ys.xys27kw8.icu）OmniBox 采集源：Flutter Web 客户端 AES-128-CBC 加密接口逆向（响应 key=IV=LqzCOd16vnYhOHTz，封面 .jpg.aes key=yuese!niubia!666 + 前置 IV），首页/分类/搜索/详情/播放五方法；封面解密内联 data:image 并限并发缓存，播放直出签名 m3u8（parse=0）。
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/月色视频.js
@@ -36,6 +36,17 @@ const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
+/**
+ * OmniBox 宿主注入 omnibox_sdk / spider_runner（NODE_PATH 解析）；
+ * 本地直接 require 调试时 fallback 为空实现，不往 stdout 写任何内容。
+ */
+let OmniBox;
+try { OmniBox = require('omnibox_sdk'); }
+catch (_) { OmniBox = { log() {} }; }
+let runner;
+try { runner = require('spider_runner'); }
+catch (_) { runner = { run() {} }; }
+
 const PREFIX = '[月色视频]';
 const DEFAULT_HOST = 'https://ys.xys27kw8.icu';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -69,22 +80,19 @@ const PAGE_SIZE = envInt('YUESE_PAGE_SIZE', 24, 4, 60);
 const DEBUG = envBool('YUESE_DEBUG', false);
 const COOKIE = (process.env.YUESE_COOKIE || '').trim();
 
-/* ---------------- 日志：stdout 严禁输出 ---------------- */
-function logI(msg) {
+/* ---------------- 日志：stdout 严禁输出，宿主面板只收 OmniBox.log ---------------- */
+function logL(level, msg) {
   const line = `${PREFIX} ${msg}`;
-  try { if (typeof OmniBox !== 'undefined' && OmniBox.log) OmniBox.log('info', line); } catch (_) {}
   try { process.stderr.write(line + '\n'); } catch (_) {}
+  try {
+    if (OmniBox && typeof OmniBox.log === 'function') {
+      Promise.resolve(OmniBox.log(level, line)).catch(() => {});
+    }
+  } catch (_) {}
 }
-function logW(msg) {
-  const line = `${PREFIX} ${msg}`;
-  try { if (typeof OmniBox !== 'undefined' && OmniBox.log) OmniBox.log('warn', line); } catch (_) {}
-  try { process.stderr.write(line + '\n'); } catch (_) {}
-}
-function logE(msg) {
-  const line = `${PREFIX} ${msg}`;
-  try { if (typeof OmniBox !== 'undefined' && OmniBox.log) OmniBox.log('error', line); } catch (_) {}
-  try { process.stderr.write(line + '\n'); } catch (_) {}
-}
+function logI(msg) { logL('info', msg); }
+function logW(msg) { logL('warn', msg); }
+function logE(msg) { logL('error', msg); }
 
 function cacheGet(key) {
   try {
@@ -534,5 +542,4 @@ async function play(params, context) {
 }
 
 module.exports = { home, category, detail, search, play };
-if (typeof runner !== 'undefined' && runner && typeof runner.run === 'function') runner.run(module.exports);
-else if (typeof OmniBox !== 'undefined' && OmniBox && typeof OmniBox.run === 'function') OmniBox.run(module.exports);
+runner.run(module.exports);
