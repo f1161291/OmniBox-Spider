@@ -1,7 +1,7 @@
 // @name porn吃瓜网
-// @version 1.0.3
+// @version 1.0.4
 // @author omnibox-spider
-// @description porncgw.com 采集源：首页/20+ 分类列表、搜索、详情（含多集短剧选集）、播放（POST playback 接口取 m3u8 直链，parse=0）。站点带 Cloudflare，需带浏览器 UA；API 为明文 JSON，无需登录态。
+// @description porncgw.com 采集源：首页/20+ 分类列表、搜索、详情（含多集短剧选集）、播放（POST playback 取 m3u8）。站点带 Cloudflare，需带浏览器 UA；API 为明文 JSON，无需登录态。v1.0.4：CDN(y(d)-*-hls.bustvg.cn) 的 m3u8/key/ts 要求 Referer=https://porncgw.com/，OmniBox 网页端带自身 Origin/Referer 会 567/403，新增内置本地流代理带正确 Referer 转发并改写清单，彻底解决视频加载不出来
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/porn吃瓜网.js
 //
 // 环境变量（全部可选）：
@@ -9,6 +9,10 @@
 //   PCGW_UA        User-Agent
 //   PCGW_TIMEOUT   单请求超时毫秒，默认 20000
 //   PCGW_DEBUG     1 打印详细日志
+//   PCGW_PROXY_PORT  本地流代理端口，默认 10028（避开 18sht=10018 / 红果=10008）
+//   PCGW_PROXY_HOST  本地流代理监听地址，默认 0.0.0.0
+//   PCGW_PROXY_BASE  外部可访问的代理基址（跨机部署时填）
+//   PCGW_NO_PROXY    设为 1 关闭本地流代理
 //
 // 站点协议（2026-12-24 真网实测）：
 //   - 列表：GET /api/videos/category/{slug}?page=N&size=20；另有 /api/feed/recommend、/api/feed/today、/api/videos/long
@@ -32,8 +36,9 @@ const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 
-const SCRIPT_VERSION = '1.0.3';
+const SCRIPT_VERSION = '1.0.4';
 const PREFIX = '[porncgw]';
 const DEBUG = String(process.env.PCGW_DEBUG || '') === '1';
 
@@ -54,6 +59,13 @@ const COVER_CONCURRENCY = Math.max(1, Math.min(16, parseInt(process.env.PCGW_COV
 const COVER_TIMEOUT = Math.max(3000, parseInt(process.env.PCGW_COVER_TIMEOUT || '10000', 10) || 10000);
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
+// 本地流代理配置：m3u8/key/ts 全链要求 Referer=HOST
+const PROXY_PORT = Number(process.env.PCGW_PROXY_PORT || 10028);
+const PROXY_HOST = String(process.env.PCGW_PROXY_HOST || '0.0.0.0').trim();
+const PROXY_BASE = String(process.env.PCGW_PROXY_BASE || '').trim().replace(/\/+$/, '');
+const NO_PROXY = String(process.env.PCGW_NO_PROXY || '') === '1';
+const IS_PROXY_PROCESS = process.argv.includes('--pcgw-stream');
+let _proxySpawn = null;
 
 const CATEGORIES = [
   { type_id: 'home', type_name: '首页最新' },
@@ -533,13 +545,156 @@ async function play(params, context) {
       await logW(`[play] id=${id} 无可用流`);
       return { urls: [], flag, parse: 0 };
     }
-    await logI(`[play] 返回 m3u8=${url.slice(0, 120)}...`);
-    return { url, urls: [{ name: '正片', url }], flag, parse: 0 };
+    let finalUrl = url;
+    if (!NO_PROXY && /\.m3u8(?:[?#]|$)/i.test(url)) {
+      const ok = await ensureProxy();
+      if (ok) {
+        finalUrl = `${detectProxyHost()}/m3u8?u=${encodeURIComponent(url)}`;
+        await logI(`[play] 本地代理 ${finalUrl.slice(0, 120)}`);
+      } else {
+        await logW(`[play] 本地代理未就绪，回退直链`);
+      }
+    }
+    await logI(`[play] 返回 m3u8=${finalUrl.slice(0, 120)}`);
+    return { url: finalUrl, urls: [{ name: '正片', url: finalUrl }], flag, parse: 0 };
   } catch (e) {
     await logE(`[play] 失败: ${(e && e.message) || e}`);
     return { urls: [], flag, parse: 0 };
   }
 }
 
+
+/* ==================== 本地流代理（绕过浏览器 Origin/Referer 限制） ====================
+ * CDN(yd-*-hls.bustvg.cn) 实测：m3u8/key/ts 要求 Referer=https://porncgw.com/；
+ * 带 OmniBox 网页端 Origin/Referer 时主清单 567、key/ts 403，不带 Referer 时 key/ts 403。
+ * OmniBox 网页端 play() 的 header 不可靠，hls.js 拉 key/ts 也不会带 play header，
+ * 故由 Node 起本地代理带正确 Referer 转发并改写清单里的 key/ts 为本地地址。
+ * 所有日志只写 stderr，绝不污染 stdout 的 handler JSON。
+ */
+function fetchUpstream(urlStr, extraHeaders = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const req = client.request({
+      protocol: u.protocol, hostname: u.hostname, port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search, method: 'GET',
+      headers: {
+        'User-Agent': UA,
+        'Referer': HOST + '/',
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity',
+        ...extraHeaders,
+      },
+      timeout: 20000,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('上游超时')));
+    req.end();
+  });
+}
+function proxyUrl(target, base) {
+  return `${base}/seg?u=${encodeURIComponent(target)}`;
+}
+function rewriteManifestSafe(text, origin, base) {
+  return String(text)
+    .replace(/URI="([^"]+)"/g, (_, u) => {
+      try { return `URI="${proxyUrl(new URL(u, origin).href, base)}"`; } catch (_) { return `URI="${u}"`; }
+    })
+    .split('\n').map((line) => {
+      const t = line.trim();
+      if (!t || t.startsWith('#')) return line;
+      try { return proxyUrl(new URL(t, origin).href, base); } catch (_) { return line; }
+    }).join('\n');
+}
+async function serveProxy(req, res) {
+  const cors = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
+    'Access-Control-Allow-Headers': '*',
+  };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  let u;
+  try { u = new URL(req.url || '/', 'http://localhost'); } catch (_) { res.writeHead(400, cors); return res.end('bad url'); }
+  if (u.pathname === '/__health') { res.writeHead(200, cors); return res.end('ok'); }
+  const target = u.searchParams.get('u') || '';
+  const isManifestRoute = u.pathname === '/m3u8';
+  if (!/^https?:\/\//i.test(target) || (!isManifestRoute && !/\.(?:m3u8|ts|key|m4s)(?:[?#]|$)/i.test(target))) {
+    res.writeHead(400, cors); return res.end('invalid target');
+  }
+  const base = `${u.protocol}//${req.headers.host || '127.0.0.1:' + PROXY_PORT}`;
+  try {
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    const r = await fetchUpstream(target, headers);
+    const ok = r.status >= 200 && r.status < 400;
+    if (!ok) { res.writeHead(r.status, cors); return res.end(r.body); }
+    const ct = String(r.headers['content-type'] || 'application/octet-stream');
+    if (isManifestRoute || /\.m3u8(?:[?#]|$)/i.test(target) || ct.includes('mpegurl') || r.body.subarray(0, 7).toString() === '#EXTM3U') {
+      const out = rewriteManifestSafe(r.body.toString('utf8'), target, base);
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return res.end(out);
+    }
+    const outHeaders = { ...cors, 'Content-Type': ct, 'Accept-Ranges': 'bytes' };
+    if (r.headers['content-range']) outHeaders['Content-Range'] = r.headers['content-range'];
+    res.writeHead(r.status, outHeaders);
+    return res.end(r.body);
+  } catch (e) {
+    res.writeHead(502, cors);
+    return res.end(`proxy error: ${e.message}`);
+  }
+}
+async function startProxyServer() {
+  const server = http.createServer(serveProxy);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(PROXY_PORT, PROXY_HOST, resolve);
+  });
+  console.error(`[${PREFIX}-proxy] listening ${PROXY_HOST}:${PROXY_PORT}`);
+}
+function pingProxy() {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: PROXY_PORT, path: '/__health', timeout: 800 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+async function ensureProxy() {
+  if (await pingProxy()) return true;
+  if (_proxySpawn) return _proxySpawn;
+  if (!PROXY_BASE && typeof __filename === 'string' && __filename) {
+    _proxySpawn = (async () => {
+      try {
+        const child = spawn(process.execPath, [__filename, '--pcgw-stream', String(PROXY_PORT)], {
+          detached: true, stdio: 'ignore', env: process.env,
+        });
+        child.unref();
+        for (let i = 0; i < 12; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (await pingProxy()) return true;
+        }
+      } catch (e) { await logW(`独立代理进程拉起失败: ${e.message}`); }
+      try { await startProxyServer(); return true; } catch (e) { await logW(`同进程代理监听失败: ${e.message}`); return false; }
+    })().finally(() => { _proxySpawn = null; });
+    return _proxySpawn;
+  }
+  try { await startProxyServer(); return true; } catch (e) { await logW(`代理监听失败: ${e.message}`); return false; }
+}
+function detectProxyHost() {
+  if (PROXY_BASE) return PROXY_BASE;
+  const explicit = String(process.env.HOST_IP || '').trim();
+  if (explicit) return `http://${explicit}:${PROXY_PORT}`;
+  return `http://127.0.0.1:${PROXY_PORT}`;
+}
+
 module.exports = { home, category, detail, search, play };
-runner.run(module.exports);
+if (IS_PROXY_PROCESS) { startProxyServer().catch((e) => { console.error(e.message); process.exit(1); }); }
+else { runner.run(module.exports); }
