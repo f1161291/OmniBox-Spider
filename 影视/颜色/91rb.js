@@ -1,7 +1,7 @@
 // @name 91热爆
 // @author 宝宝巴士
 // @description 91rb.com（91热爆）采集源 + 91rb.me 容灾：两域共用 api.yunpp.org/h5/v1 API（API 仅接受 Origin=https://91rb.me）；首页/分类(全部导航分类+排序)/搜索/详情/播放(m3u8直链)五方法；封面明文 JPEG；API 偶发空体自动重试
-// @version 1.0.0
+// @version 1.1.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/91rb.js
 // @dependencies axios
 
@@ -37,6 +37,12 @@
  *   RB_UA             自定义 User-Agent
  *   RB_TIMEOUT        请求超时毫秒，默认 15000
  *   RB_PAGE_SIZE      每页条数，默认 20
+ *   RB_DEVICE_ID      指定固定 X-Device-Id（默认每次运行生成随机 UUID）
+ *   RB_QUOTA_RETRY    游客配额(40301)时轮换 device-id 的最大重试次数，默认 2
+ *   RB_AUTH           登录后的 Bearer Token（Authorization: Bearer），登录后不受游客配额限制
+ *   RB_PROXY          上游 HTTP 代理，如 http://127.0.0.1:7890（用于更换出口 IP 重置游客配额）
+ *   说明：/play-url 有「游客每日 3 部免费」配额，**实测配额按 IP 计算**（换 device-id 无效），
+ *         返回 40301 时：有 RB_AUTH 用登录态、有 RB_PROXY 可换 IP；否则只能等次日或登录。
  */
 
 const axios = require('axios');
@@ -57,9 +63,26 @@ const UA = String(process.env.RB_UA || '').trim()
 const TIMEOUT = Math.max(5000, Number(process.env.RB_TIMEOUT || 15000) || 15000);
 const PAGE_SIZE = Math.max(1, Math.min(60, Number(process.env.RB_PAGE_SIZE || 20) || 20));
 
-// 固定匿名设备 ID（API 仅用于统计，无需注册）
-const DEVICE_ID = '91rb0000000000000000000000000001';
+// 游客身份：X-Device-Id 绑定每日 3 部免费配额；配额耗尽(40301)时轮换随机 UUID 重试。
+// 与前端一致：newDevice() 生成 "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" 格式。
+function newDeviceId() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    return (c === 'x' ? r : ((r & 3) | 8)).toString(16);
+  });
+}
+let DEVICE_ID = String(process.env.RB_DEVICE_ID || '').trim() || newDeviceId();
 const MAX_ATTEMPTS = 3;
+const QUOTA_RETRY = Math.max(0, Math.min(10, Number(process.env.RB_QUOTA_RETRY || 2) || 0));
+const AUTH_TOKEN = String(process.env.RB_AUTH || '').trim();
+const PROXY_URL = String(process.env.RB_PROXY || '').trim();
+function proxyConfig() {
+  if (!PROXY_URL) return {};
+  try {
+    const u = new URL(PROXY_URL);
+    return { proxy: { protocol: u.protocol.replace(':', ''), host: u.hostname, port: Number(u.port) || 8080 } };
+  } catch (_) { return {}; }
+}
 
 module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
@@ -78,6 +101,7 @@ function headers(host) {
     'X-Device-Id': DEVICE_ID,
     'Accept': 'application/json, text/plain, */*',
     'Accept-Language': 'zh-CN,zh;q=0.9',
+    ...(AUTH_TOKEN ? { 'Authorization': `Bearer ${AUTH_TOKEN}` } : {}),
   };
 }
 
@@ -128,10 +152,24 @@ async function apiGet(path, params = {}, extra = {}) {
           timeout: TIMEOUT, validateStatus: () => true,
           responseType: 'text', transformResponse: [(d) => d],
           headers: headers(cfg.hostUsed),
+          ...proxyConfig(),
         });
+        // 先解析 body：403 状态 + body code=40301 就是游客配额耗尽，必须先于状态判断
+        let json = null;
+        try { json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data; } catch (_) {}
+        if (json && json.code === 40301) {
+          const err = new Error(`API code=40301 ${json.message || '游客配额耗尽'}`);
+          err.code = 40301; err.data = json.data;
+          throw err; // 立即上抛交给 play() 轮换 device-id
+        }
         if (res.status !== 200) { lastErr = new Error(`HTTP ${res.status}`); continue; }
-        const json = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
-        if (!json || json.code !== 0) { lastErr = new Error(`API code=${json && json.code} ${json && json.error || ''}`); continue; }
+        if (!json || json.code !== 0) {
+          const code = json && json.code;
+          const err = new Error(`API code=${code} ${json && (json.error || json.message) || ''}`);
+          err.code = code; err.data = json && json.data;
+          if (code === 40301) throw err;
+          lastErr = err; continue;
+        }
         return json.data;
       } catch (e) { lastErr = e; }
     }
@@ -281,7 +319,23 @@ async function play(params, context) {
     return { url: raw, urls: [{ name: '正片', url: raw }], flag: '默认', header: {}, parse: 0, danmaku: '' };
   }
   try {
-    const data = await apiGet('/play-url', { ref: raw });
+    let data = null;
+    for (let attempt = 0; attempt <= QUOTA_RETRY; attempt++) {
+      try {
+        data = await apiGet('/play-url', { ref: raw });
+        break;
+      } catch (e) {
+        if (e && e.code === 40301 && attempt < QUOTA_RETRY) {
+          log('info', `play ${raw} 游客配额用完(40301，按 IP 计每日 3 部)，轮换 device-id 重试 ${attempt + 1}/${QUOTA_RETRY}`);
+          DEVICE_ID = newDeviceId();
+          continue;
+        }
+        if (e && e.code === 40301) {
+          log('warn', `play ${raw} 游客配额已用完（每日 3 部，按 IP 计）。解决：配 RB_AUTH=登录 Bearer Token（登录后不限）或 RB_PROXY=换出口 IP，或次日重置`);
+        }
+        throw e;
+      }
+    }
     const url = text(data && data.play_url);
     if (!url) {
       log('error', `play ${raw} 无 play_url`);
