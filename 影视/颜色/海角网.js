@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
 // @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.2
+// @version 1.2.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -199,6 +199,8 @@ function advanceIp(host) {
 /* 封面图床 AES 密钥（与 51吃瓜 / 每日大赛 同一图床方案） */
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
+// 搜索接口 .bnc 图片：AES-128-ECB + PKCS7（站点 bnc-decoder.js）
+const BNC_AES_KEY = Buffer.from('525202f9149e061d', 'latin1');
 const COVER_INLINE = process.env.HJW_COVER_INLINE !== '0';
 const COVER_CONCURRENCY = (() => {
   const n = Number(String(process.env.HJW_COVER_CONCURRENCY || '').trim() || 6);
@@ -303,9 +305,10 @@ async function requestOnce(url, host) {
  * 抓页面：先试当前 HOST，失败轮换池内其它域名；
  * 全部失败时不再拉发布页，直接轮换报错并给出网络诊断。
  */
-async function fetchHtml(url) {
+async function fetchHtml(url, minLen) {
   await restoreHostCache();
   const target = url;
+  const threshold = Number.isFinite(Number(minLen)) && Number(minLen) > 0 ? Number(minLen) : 200;
 
   const tryHosts = async (hosts) => {
     let lastErr = null;
@@ -313,7 +316,7 @@ async function fetchHtml(url) {
       const u = swapHost(target, HOST, host);
       try {
         const body = await requestOnce(u, host);
-        if (body && body.length >= 200) {
+        if (body && body.length >= threshold) {
           markHostAlive(host);
           return body;
         }
@@ -540,12 +543,17 @@ function fetchBinary(urlStr, referer, redirects = 0) {
 function decryptCover(raw) {
   const plain = sniffImageMime(raw);
   if (plain) return { mime: plain, body: raw };
-  try {
-    const d = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
-    const out = Buffer.concat([d.update(raw), d.final()]);
-    const mime = sniffImageMime(out);
-    if (mime) return { mime, body: out };
-  } catch (_) {}
+  for (const [mode, key, iv] of [
+    ['aes-128-cbc', COVER_AES_KEY, COVER_AES_IV],
+    ['aes-128-ecb', BNC_AES_KEY, null],
+  ]) {
+    try {
+      const d = crypto.createDecipheriv(mode, key, iv);
+      const out = Buffer.concat([d.update(raw), d.final()]);
+      const mime = sniffImageMime(out);
+      if (mime) return { mime, body: out };
+    } catch (_) {}
+  }
   return null;
 }
 const coverCache = new Map();
@@ -889,19 +897,43 @@ async function search(params, context) {
   const p = params || {};
   const wd = String(p.wd || p.keyword || p.k || '').trim();
   const page = Math.max(1, Number(p.page || 1));
+  const limit = 20;
   logI(`search wd=${wd} page=${page}`);
   if (!wd) return { page: 1, pagecount: 0, total: 0, limit: 0, list: [] };
   try {
-    let url = `${HOST}/search/${encodeURIComponent(wd)}/`;
-    if (page > 1) url = `${HOST}/search/${encodeURIComponent(wd)}/page/${page}/`;
-    const html = await fetchHtml(url);
-    let list = parseList(html);
-    list = await fillMissingCovers(list);
-    list = await resolveCovers(list);
-    // 搜索结果页若有 /page/N/ 链接才认多页，否则单页
-    const pagecount = parsePageCount(html, 1);
-    logI(`search 返回 ${list.length} 条，pagecount=${pagecount}`);
-    return { page, pagecount, total: pagecount * list.length, limit: list.length, list };
+    // 搜索页 HTML 只是 Vue 模板，里面的 /archives/ 链接是「热门搜索」等推荐位，
+    // 直接 parseList 会把不相关视频当成搜索结果；真实搜索走前端 /Searchs/searchpagination/ 接口。
+    const apiUrl = `${HOST}/Searchs/searchpagination/?keyword=${encodeURIComponent(wd)}&type=posts&page=${page}&limit=${limit}`;
+    const text = await fetchHtml(apiUrl, 20);
+    let json;
+    try { json = JSON.parse(text); } catch (_) { throw new Error('搜索接口返回非 JSON'); }
+    const rawList = Array.isArray(json && json.list) ? json.list
+      : (json && json.list && Array.isArray(json.list.posts) ? json.list.posts : []);
+    const list = [];
+    const seen = new Set();
+    rawList.forEach((it) => {
+      if (!it || typeof it !== 'object') return;
+      const id = String(it.cid || '').trim()
+        || String((String(it.url || '').match(/\/archives\/(\d+)/) || [])[1] || '').trim();
+      const title = cleanText(it.title);
+      if (!id || !title || seen.has(id)) return;
+      seen.add(id);
+      const pic = cleanText(it.imageUrl)
+        || cleanText(it.thumbnails && it.thumbnails[0] && it.thumbnails[0].url);
+      list.push({
+        vod_id: id,
+        vod_name: title,
+        vod_pic: pic ? fixUrl(pic) : '',
+        vod_remarks: cleanText(it.created) || cleanText(it.category_name),
+        vod_tag: 'video',
+        vod_url: `${HOST}${cleanText(it.url) || `/archives/${id}/`}`,
+      });
+    });
+    await resolveCovers(list);
+    const total = Math.max(0, Number(json && json.total) || 0);
+    const pagecount = total > 0 ? Math.ceil(total / limit) : (list.length ? page : 0);
+    logI(`search 返回 ${list.length} 条，total=${total} pagecount=${pagecount}`);
+    return { page, pagecount, total, limit, list };
   } catch (e) {
     logE(`search 失败: ${e.message}`);
     return { page, pagecount: 0, total: 0, limit: 0, list: [] };
