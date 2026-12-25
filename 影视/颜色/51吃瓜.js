@@ -1,6 +1,6 @@
 /**
  * @name 吃瓜
- * @version 1.8.1
+ * @version 1.8.2
  * @description 吃瓜 (51cg1.com)：二级分类（6 分组 26 子分类，与官网 sidebar 一致）+ 首页/分类/搜索/详情/播放；封面 CDN 为 AES-128-CBC 密文，脚本内解密；主域被 SNI 阻断时从序号域名 51cgN.com 自动发现当前动态源站，防失联。v1.8.1：封面图床 pic.ksfwni.cn DNS 失效，自动回退到同路径备用图床 pic.bnghgs.cn
 
  *
@@ -66,6 +66,17 @@ const USER_AGENT =
 // 参数来自前端混淆字符码：key=f5d965df75336270, iv=97b60394abc2fbe1（CBC + Pkcs7）。
 // v1.8.1：封面图床 pic.ksfwni.cn 的 DNS 已失效（CNAME 目标无 A 记录，NXDOMAIN）。
 // 同路径同密文图在备用图床 pic.bnghgs.cn 上仍可访问（实测 /upload_01/xiao/... 可解密为 JPEG）。
+// v1.8.2：视频 CDN hls.ksfwni.cn 的 DNS 同样失效（与封面同根域）。
+// 如站点公布新的视频 CDN 域名，可用 CHIGUA_HLS_HOST 覆盖（仅替换 host，路径/auth_key 不变）。
+const HLS_HOST_OVERRIDE = String(process.env.CHIGUA_HLS_HOST || '').trim();
+function fixHlsHost(url) {
+  if (!HLS_HOST_OVERRIDE || typeof url !== 'string' || !/ksfwni\.cn/i.test(url)) return url;
+  try {
+    const u = new URL(url);
+    u.hostname = HLS_HOST_OVERRIDE;
+    return u.href;
+  } catch (_) { return url; }
+}
 const COVER_HOST_FALLBACKS = String(process.env.CHIGUA_COVER_HOSTS || '')
   .split(',').map((x) => x.trim()).filter(Boolean)
   .concat(['pic.bnghgs.cn', 'new2.hfdqcn.cn']);
@@ -819,14 +830,14 @@ async function detail(params, context) {
         if (videoUrl) {
           defaultEpisodes.push({
             name: `片段 ${epIndex}`,
-            playId: videoUrl,
+            playId: fixHlsHost(videoUrl),
           });
         }
 
         if (h265Url) {
           h265Episodes.push({
             name: `片段 ${epIndex} (高清)`,
-            playId: h265Url,
+            playId: fixHlsHost(h265Url),
           });
         }
 
@@ -847,7 +858,7 @@ async function detail(params, context) {
           seenUrls.add(cleanUrl);
           defaultEpisodes.push({
             name: `视频 ${defaultEpisodes.length + 1}`,
-            playId: cleanUrl,
+            playId: fixHlsHost(cleanUrl),
           });
         }
       }
