@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description [回退至 1.2.2 逻辑] hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.6
+// @description [回退至 1.2.2 逻辑+防质询页] hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
+// @version 1.2.7
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -259,6 +259,16 @@ function nodeRequest(urlStr, options = {}, redirects = 0) {
     req.end();
   });
 }
+/** 判断响应是不是拦截/质询页（Cloudflare JS 挑战、PoW 壳等），这类页面长度够但不是正文 */
+function isChallengePage(body) {
+  const s = String(body || '');
+  if (!s) return true;
+  const head = s.slice(0, 4000);
+  if (/<title>\s*Loading\s*<\/title>/i.test(head)) return true;
+  if (/_cf_chl|cf-browser-verification|challenge-platform|Just a moment\.\.\.|Attention Required!|cf-error-details|Error code \d{3}/i.test(head)) return true;
+  if (/请开启\s*JavaScript|enable JavaScript and cookies to continue|请允许 Cookie 后刷新/i.test(head)) return true;
+  return false;
+}
 /** 单次请求（不轮换）：SDK 优先，失败回落 Node 直连，两者都加硬超时 */
 async function requestOnce(url, host) {
   const timeout = REQUEST_HARD_TIMEOUT;
@@ -274,7 +284,8 @@ async function requestOnce(url, host) {
         `sdk ${url}`
       );
       const body = typeof r.body === 'string' ? r.body : JSON.stringify(r.body || '');
-      if (body) return body;
+      if (body && !isChallengePage(body)) return body;
+      if (body) logI(`[request] SDK 返回拦截/质询页(${host})，改走直连`);
     } catch (e) {
       logI(`[request] SDK 失败(${host}): ${e.message}`);
     }
@@ -290,6 +301,9 @@ async function requestOnce(url, host) {
         timeout,
         `node ${url}`
       );
+      const st = Number(r && r.statusCode) || 0;
+      if (st && (st < 200 || st >= 300)) throw new Error(`HTTP ${st}`);
+      if (isChallengePage(r.body)) throw new Error(`拦截/质询页(${String(r.body || '').length}B)`);
       return String(r.body || '');
     } catch (e) {
       lastErr = e;
@@ -303,7 +317,7 @@ async function requestOnce(url, host) {
  * 抓页面：先试当前 HOST，失败轮换池内其它域名；
  * 全部失败时不再拉发布页，直接轮换报错并给出网络诊断。
  */
-async function fetchHtml(url) {
+async function fetchHtml(url, validate) {
   await restoreHostCache();
   const target = url;
 
@@ -313,11 +327,13 @@ async function fetchHtml(url) {
       const u = swapHost(target, HOST, host);
       try {
         const body = await requestOnce(u, host);
-        if (body && body.length >= 200) {
+        const okBody = body && body.length >= 200 && !isChallengePage(body)
+          && (typeof validate === 'function' ? !!validate(body) : true);
+        if (okBody) {
           markHostAlive(host);
           return body;
         }
-        lastErr = new Error(`空响应(${body.length}B)`);
+        lastErr = new Error(isChallengePage(body) ? `拦截/质询页(${body ? body.length : 0}B)` : `空响应(${body ? body.length : 0}B)`);
         markHostDead(host, lastErr.message);
       } catch (e) {
         lastErr = e;
@@ -769,7 +785,7 @@ async function fetchDetail(id) {
     }
   } catch (_) {}
 
-  const html = await fetchHtml(`${HOST}/archives/${id}/`);
+  const html = await fetchHtml(`${HOST}/archives/${id}/`, (b) => /<h1[\s>]/i.test(b) || b.includes(`/archives/${id}`));
   if (!html) return null;
 
   const title = parseTitle(html) || `海角网 ${id}`;
