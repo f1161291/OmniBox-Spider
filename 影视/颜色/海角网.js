@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8（含 H.265 备用线路）+ 上一篇/下一篇相关推荐，构成剧情/选集列表；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.5
+// @description [回退至 1.2.2 逻辑] hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
+// @version 1.2.6
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -199,8 +199,6 @@ function advanceIp(host) {
 /* 封面图床 AES 密钥（与 51吃瓜 / 每日大赛 同一图床方案） */
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
-// 搜索接口 .bnc 图片：AES-128-ECB + PKCS7（站点 bnc-decoder.js）
-const BNC_AES_KEY = Buffer.from('525202f9149e061d', 'latin1');
 const COVER_INLINE = process.env.HJW_COVER_INLINE !== '0';
 const COVER_CONCURRENCY = (() => {
   const n = Number(String(process.env.HJW_COVER_CONCURRENCY || '').trim() || 6);
@@ -305,10 +303,9 @@ async function requestOnce(url, host) {
  * 抓页面：先试当前 HOST，失败轮换池内其它域名；
  * 全部失败时不再拉发布页，直接轮换报错并给出网络诊断。
  */
-async function fetchHtml(url, minLen) {
+async function fetchHtml(url) {
   await restoreHostCache();
   const target = url;
-  const threshold = Number.isFinite(Number(minLen)) && Number(minLen) > 0 ? Number(minLen) : 200;
 
   const tryHosts = async (hosts) => {
     let lastErr = null;
@@ -316,7 +313,7 @@ async function fetchHtml(url, minLen) {
       const u = swapHost(target, HOST, host);
       try {
         const body = await requestOnce(u, host);
-        if (body && body.length >= threshold) {
+        if (body && body.length >= 200) {
           markHostAlive(host);
           return body;
         }
@@ -543,17 +540,12 @@ function fetchBinary(urlStr, referer, redirects = 0) {
 function decryptCover(raw) {
   const plain = sniffImageMime(raw);
   if (plain) return { mime: plain, body: raw };
-  for (const [mode, key, iv] of [
-    ['aes-128-cbc', COVER_AES_KEY, COVER_AES_IV],
-    ['aes-128-ecb', BNC_AES_KEY, null],
-  ]) {
-    try {
-      const d = crypto.createDecipheriv(mode, key, iv);
-      const out = Buffer.concat([d.update(raw), d.final()]);
-      const mime = sniffImageMime(out);
-      if (mime) return { mime, body: out };
-    } catch (_) {}
-  }
+  try {
+    const d = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
+    const out = Buffer.concat([d.update(raw), d.final()]);
+    const mime = sniffImageMime(out);
+    if (mime) return { mime, body: out };
+  } catch (_) {}
   return null;
 }
 const coverCache = new Map();
@@ -741,73 +733,6 @@ function parseVideoUrl(html) {
   if (m8) return fixUrl(m8[1]);
   return '';
 }
-
-/**
- * 解析详情页全部可播片源，构造剧情/选集列表。
- * 站点每篇帖通常只有 1 个 DPlayer，但 data-config.video 同时给出
- * url（H.264 主线路）与 h_265（H.265 备用线路）；两条都是实测可播的 m3u8，
- * 全部作为独立剧集条目输出，详情页即可显示选集列表。
- * 若同一篇帖含多个 DPlayer，则按 第1集/第2集… 分组命名。
- */
-function parseVideoEntries(html) {
-  const s = String(html || '');
-  const entries = [];
-  const seen = new Set();
-  const add = (name, url) => {
-    const u = String(url || '').trim();
-    if (!u || seen.has(u)) return;
-    seen.add(u);
-    entries.push({ name, playId: fixUrl(u) });
-  };
-
-  let at = -1;
-  let playerIdx = 0;
-  while ((at = s.indexOf('data-config=', at + 1)) >= 0) {
-    const q = s.indexOf("'", at);
-    if (q < 0) continue;
-    const end = s.indexOf("'>", q + 1);
-    if (end <= q) continue;
-    const raw = s.slice(q + 1, end);
-    let v = null;
-    try {
-      v = (JSON.parse(raw) || {}).video || {};
-    } catch (_) {
-      const mm = /"url"\s*:\s*"([^"]*\.m3u8[^"]*)"/i.exec(raw);
-      if (mm) v = { url: mm[1] };
-    }
-    const base = playerIdx === 0 ? '正片' : `第${playerIdx + 1}集`;
-    add(base, v.url || v.url2);
-    add(`${base}（H.265）`, v.h_265 || v.h265 || v.url_h265);
-    playerIdx++;
-  }
-
-  if (!entries.length) {
-    const u = parseVideoUrl(s);
-    if (u) add('正片', u);
-  }
-  return entries.map(e => ({ name: String(e.name).replace(/[$#]/g, ' '), playId: e.playId }));
-}
-
-/** 详情页「上一篇 / 下一篇」相关帖，作为独立的相关推荐线路供选集切换 */
-function parseRelatedEntries(html, currentId) {
-  const s = String(html || '');
-  const at = s.indexOf('article-preview-container');
-  if (at < 0) return [];
-  const block = s.slice(at, at + 12000);
-  const re = /<a\s+href="\/archives\/(\d+)\/"[\s\S]*?<div\s+class="text-desc[^"]*"[^>]*>([\s\S]*?)<\/div>/g;
-  const out = [];
-  const seen = new Set([String(currentId)]);
-  let m;
-  while ((m = re.exec(block)) && out.length < 8) {
-    const id = m[1];
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const title = cleanText(m[2]).replace(/[$#]/g, ' ').slice(0, 24);
-    const label = out.length === 0 ? '上一篇' : out.length === 1 ? '下一篇' : '相关';
-    out.push({ name: `${label}｜${title || id}`, playId: id });
-  }
-  return out;
-}
 function parseTitle(html) {
   const s = String(html || '');
   const h1 = /<h1[^>]*>([\s\S]{0,300}?)<\/h1>/i.exec(s);
@@ -851,11 +776,7 @@ async function fetchDetail(id) {
   let pic = parseCover(html);
   if (pic) pic = await resolveCover(pic);
 
-  const episodes = parseVideoEntries(html);
-  const related = parseRelatedEntries(html, id);
-  const sources = [];
-  if (episodes.length) sources.push({ name: '海角网', episodes });
-  if (related.length) sources.push({ name: '相关推荐', episodes: related });
+  const media = parseVideoUrl(html);
   const descM = /<meta[^>]*name="description"[^>]*content="([^"]*)"/i.exec(html);
   const content = cleanText(descM ? descM[1] : '');
 
@@ -864,13 +785,13 @@ async function fetchDetail(id) {
     vod_name: title,
     vod_pic: pic,
     vod_content: content,
-    vod_remarks: episodes.length ? '可播放' : '无视频',
-    vod_play_sources: sources,
+    vod_remarks: media ? '可播放' : '无视频',
+    vod_play_sources: media ? [{ name: '海角网', episodes: [{ name: '正片', playId: media }] }] : [],
     vod_url: `${HOST}/archives/${id}/`,
   };
-  if (sources.length) {
-    vod.vod_play_from = sources.map(s => s.name).join('$$$');
-    vod.vod_play_url = sources.map(s => s.episodes.map(e => `${e.name}$${e.playId}`).join('#')).join('$$$');
+  if (media) {
+    vod.vod_play_from = '海角网';
+    vod.vod_play_url = `正片$${media}`;
   }
   // 签名有时效，缓存 10 分钟
   try { await OmniBox.setCache(cacheKey, vod, 600); } catch (_) {}
@@ -884,11 +805,10 @@ async function play(params, context) {
   logI(`play playId=${raw.slice(0, 110)} from=${(context && context.from) || 'web'}`);
   if (!raw) return { parse: 0, jx: 0, urls: [] };
 
-  // 站点 DPlayer 地址形如 /media/lsj/?f=xxx.m3u8&exp=... 或 /media/m3u8/?url=...，
-  // 只按 \.(m3u8|mp4|ts)(\?|$) 判断会误判成 parse=1，导致前端不显示播放按钮。
-  // 实测 m3u8 / enc.key / .ts 全为 Access-Control-Allow-Origin: *，不返回 header 直连即可。
-  if (/^https?:\/\//i.test(raw)) {
-    return { parse: 0, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }] };
+  const header = { 'User-Agent': UA, Referer: `${HOST}/` };
+
+  if (/\.(m3u8|mp4|ts)(\?|$)/i.test(raw)) {
+    return { parse: 0, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }], header };
   }
   if (/^\d+$/.test(raw)) {
     try {
@@ -898,10 +818,11 @@ async function play(params, context) {
         parse: 0, jx: 0, flag: '海角网',
         url: first.playId,
         urls: [{ name: '正片', url: first.playId }],
+        header,
       };
     } catch (e) { logI(`[play] 解析失败: ${e.message}`); }
   }
-  return { parse: 1, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }] };
+  return { parse: 1, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }], header };
 }
 
 /* ---------------- 五方法 ---------------- */
@@ -968,43 +889,19 @@ async function search(params, context) {
   const p = params || {};
   const wd = String(p.wd || p.keyword || p.k || '').trim();
   const page = Math.max(1, Number(p.page || 1));
-  const limit = 20;
   logI(`search wd=${wd} page=${page}`);
   if (!wd) return { page: 1, pagecount: 0, total: 0, limit: 0, list: [] };
   try {
-    // 搜索页 HTML 只是 Vue 模板，里面的 /archives/ 链接是「热门搜索」等推荐位，
-    // 直接 parseList 会把不相关视频当成搜索结果；真实搜索走前端 /Searchs/searchpagination/ 接口。
-    const apiUrl = `${HOST}/Searchs/searchpagination/?keyword=${encodeURIComponent(wd)}&type=posts&page=${page}&limit=${limit}`;
-    const text = await fetchHtml(apiUrl, 20);
-    let json;
-    try { json = JSON.parse(text); } catch (_) { throw new Error('搜索接口返回非 JSON'); }
-    const rawList = Array.isArray(json && json.list) ? json.list
-      : (json && json.list && Array.isArray(json.list.posts) ? json.list.posts : []);
-    const list = [];
-    const seen = new Set();
-    rawList.forEach((it) => {
-      if (!it || typeof it !== 'object') return;
-      const id = String(it.cid || '').trim()
-        || String((String(it.url || '').match(/\/archives\/(\d+)/) || [])[1] || '').trim();
-      const title = cleanText(it.title);
-      if (!id || !title || seen.has(id)) return;
-      seen.add(id);
-      const pic = cleanText(it.imageUrl)
-        || cleanText(it.thumbnails && it.thumbnails[0] && it.thumbnails[0].url);
-      list.push({
-        vod_id: id,
-        vod_name: title,
-        vod_pic: pic ? fixUrl(pic) : '',
-        vod_remarks: cleanText(it.created) || cleanText(it.category_name),
-        vod_tag: 'video',
-        vod_url: `${HOST}${cleanText(it.url) || `/archives/${id}/`}`,
-      });
-    });
-    await resolveCovers(list);
-    const total = Math.max(0, Number(json && json.total) || 0);
-    const pagecount = total > 0 ? Math.ceil(total / limit) : (list.length ? page : 0);
-    logI(`search 返回 ${list.length} 条，total=${total} pagecount=${pagecount}`);
-    return { page, pagecount, total, limit, list };
+    let url = `${HOST}/search/${encodeURIComponent(wd)}/`;
+    if (page > 1) url = `${HOST}/search/${encodeURIComponent(wd)}/page/${page}/`;
+    const html = await fetchHtml(url);
+    let list = parseList(html);
+    list = await fillMissingCovers(list);
+    list = await resolveCovers(list);
+    // 搜索结果页若有 /page/N/ 链接才认多页，否则单页
+    const pagecount = parsePageCount(html, 1);
+    logI(`search 返回 ${list.length} 条，pagecount=${pagecount}`);
+    return { page, pagecount, total: pagecount * list.length, limit: list.length, list };
   } catch (e) {
     logE(`search 失败: ${e.message}`);
     return { page, pagecount: 0, total: 0, limit: 0, list: [] };
