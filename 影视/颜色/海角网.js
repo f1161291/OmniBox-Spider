@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
 // @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.3
+// @version 1.2.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -813,10 +813,11 @@ async function play(params, context) {
   logI(`play playId=${raw.slice(0, 110)} from=${(context && context.from) || 'web'}`);
   if (!raw) return { parse: 0, jx: 0, urls: [] };
 
-  const header = { 'User-Agent': UA, Referer: `${HOST}/` };
-
-  if (/\.(m3u8|mp4|ts)(\?|$)/i.test(raw)) {
-    return { parse: 0, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }], header };
+  // 站点 DPlayer 地址形如 /media/lsj/?f=xxx.m3u8&exp=... 或 /media/m3u8/?url=...，
+  // 只按 \.(m3u8|mp4|ts)(\?|$) 判断会误判成 parse=1，导致前端不显示播放按钮。
+  // 实测 m3u8 / enc.key / .ts 全为 Access-Control-Allow-Origin: *，不返回 header 直连即可。
+  if (/^https?:\/\//i.test(raw)) {
+    return { parse: 0, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }] };
   }
   if (/^\d+$/.test(raw)) {
     try {
@@ -826,11 +827,10 @@ async function play(params, context) {
         parse: 0, jx: 0, flag: '海角网',
         url: first.playId,
         urls: [{ name: '正片', url: first.playId }],
-        header,
       };
     } catch (e) { logI(`[play] 解析失败: ${e.message}`); }
   }
-  return { parse: 1, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }], header };
+  return { parse: 1, jx: 0, flag: '海角网', url: raw, urls: [{ name: '正片', url: raw }] };
 }
 
 /* ---------------- 五方法 ---------------- */
