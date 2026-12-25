@@ -1,8 +1,8 @@
-// @name 18sht
+// @name 色花堂
 // @author 宝宝巴士
 // @description 18sht.com（色花堂）采集源：Laravel SSR + 详情页 #mse[data-url] 直出 AES-128 HLS；首页/分类(热门/最新/标签/AV专题)/搜索/详情/播放五方法；封面 AES-128-CBC 解密为 data URI。v1.1.0：m3u8/key/ts 全链要求 Referer=https://18sht.com/，OmniBox 网页端无法下发 header 导致 567/403，新增内置本地流代理（Node 带正确 Referer 转发并改写清单）解决播放
 // @version 1.1.0
-// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/18sht.js
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/色花堂.js
 // @dependencies axios,cheerio
 
 /**
