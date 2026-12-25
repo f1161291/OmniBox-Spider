@@ -1,7 +1,7 @@
 /**
  * @name 吃瓜
- * @version 1.8.0
- * @description 吃瓜 (51cg1.com)：二级分类（6 分组 26 子分类，与官网 sidebar 一致）+ 首页/分类/搜索/详情/播放；封面 CDN 为 AES-128-CBC 密文，脚本内解密；主域被 SNI 阻断时从序号域名 51cgN.com 自动发现当前动态源站，防失联
+ * @version 1.8.1
+ * @description 吃瓜 (51cg1.com)：二级分类（6 分组 26 子分类，与官网 sidebar 一致）+ 首页/分类/搜索/详情/播放；封面 CDN 为 AES-128-CBC 密文，脚本内解密；主域被 SNI 阻断时从序号域名 51cgN.com 自动发现当前动态源站，防失联。v1.8.1：封面图床 pic.ksfwni.cn DNS 失效，自动回退到同路径备用图床 pic.bnghgs.cn
 
  *
  * 【环境变量】
@@ -64,6 +64,11 @@ const USER_AGENT =
 // 站点 CDN 图片是 AES-128-CBC 加密后的密文（Content-Type: binary/octet-stream），
 // 前端 image.20261027.002.min.js 的 decryptjs 用固定 key/iv 解密后再渲染。
 // 参数来自前端混淆字符码：key=f5d965df75336270, iv=97b60394abc2fbe1（CBC + Pkcs7）。
+// v1.8.1：封面图床 pic.ksfwni.cn 的 DNS 已失效（CNAME 目标无 A 记录，NXDOMAIN）。
+// 同路径同密文图在备用图床 pic.bnghgs.cn 上仍可访问（实测 /upload_01/xiao/... 可解密为 JPEG）。
+const COVER_HOST_FALLBACKS = String(process.env.CHIGUA_COVER_HOSTS || '')
+  .split(',').map((x) => x.trim()).filter(Boolean)
+  .concat(['pic.bnghgs.cn', 'new2.hfdqcn.cn']);
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
 const COVER_TIMEOUT = Number(process.env.CHIGUA_COVER_TIMEOUT || 8000);
@@ -341,6 +346,14 @@ function requestViaNode(urlStr, options = {}, redirectCount = 0) {
  * 二进制抓取：保留原始 Buffer，不能 toString('utf-8')，否则 AES 密文会被破坏。
  * 带重定向跟随与 gzip/deflate/br 解压。
  */
+/** 封面 URL 候选：已知失效图床域名替换成备用图床（仅替换 host，路径/参数不变） */
+function coverUrlVariants(url) {
+  const out = [url];
+  if (typeof url === 'string' && /pic\.ksfwni\.cn/i.test(url)) {
+    for (const h of COVER_HOST_FALLBACKS) out.push(url.replace(/pic\.ksfwni\.cn/gi, h));
+  }
+  return out;
+}
 function fetchBinary(urlStr, redirectCount = 0) {
   return new Promise((resolve, reject) => {
     if (redirectCount > 4) return reject(new Error(`封面重定向过多: ${urlStr}`));
@@ -433,8 +446,15 @@ async function resolveCover(url) {
     return url;
   }
   try {
-    const res = await fetchBinary(url);
-    if (res.statusCode !== 200 || !res.body || !res.body.length) {
+    // 先原域，失败（DNS/超时/非200）换备用图床重试
+    let res = null;
+    for (const u of coverUrlVariants(url)) {
+      try {
+        const r = await fetchBinary(u);
+        if (r.statusCode === 200 && r.body && r.body.length) { res = r; break; }
+      } catch (_) {}
+    }
+    if (!res) {
       coverCache.set(url, url);
       return url;
     }
