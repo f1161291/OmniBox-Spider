@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.4
+// @description hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8（含 H.265 备用线路）+ 上一篇/下一篇相关推荐，构成剧情/选集列表；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
+// @version 1.2.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -741,6 +741,73 @@ function parseVideoUrl(html) {
   if (m8) return fixUrl(m8[1]);
   return '';
 }
+
+/**
+ * 解析详情页全部可播片源，构造剧情/选集列表。
+ * 站点每篇帖通常只有 1 个 DPlayer，但 data-config.video 同时给出
+ * url（H.264 主线路）与 h_265（H.265 备用线路）；两条都是实测可播的 m3u8，
+ * 全部作为独立剧集条目输出，详情页即可显示选集列表。
+ * 若同一篇帖含多个 DPlayer，则按 第1集/第2集… 分组命名。
+ */
+function parseVideoEntries(html) {
+  const s = String(html || '');
+  const entries = [];
+  const seen = new Set();
+  const add = (name, url) => {
+    const u = String(url || '').trim();
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    entries.push({ name, playId: fixUrl(u) });
+  };
+
+  let at = -1;
+  let playerIdx = 0;
+  while ((at = s.indexOf('data-config=', at + 1)) >= 0) {
+    const q = s.indexOf("'", at);
+    if (q < 0) continue;
+    const end = s.indexOf("'>", q + 1);
+    if (end <= q) continue;
+    const raw = s.slice(q + 1, end);
+    let v = null;
+    try {
+      v = (JSON.parse(raw) || {}).video || {};
+    } catch (_) {
+      const mm = /"url"\s*:\s*"([^"]*\.m3u8[^"]*)"/i.exec(raw);
+      if (mm) v = { url: mm[1] };
+    }
+    const base = playerIdx === 0 ? '正片' : `第${playerIdx + 1}集`;
+    add(base, v.url || v.url2);
+    add(`${base}（H.265）`, v.h_265 || v.h265 || v.url_h265);
+    playerIdx++;
+  }
+
+  if (!entries.length) {
+    const u = parseVideoUrl(s);
+    if (u) add('正片', u);
+  }
+  return entries.map(e => ({ name: String(e.name).replace(/[$#]/g, ' '), playId: e.playId }));
+}
+
+/** 详情页「上一篇 / 下一篇」相关帖，作为独立的相关推荐线路供选集切换 */
+function parseRelatedEntries(html, currentId) {
+  const s = String(html || '');
+  const at = s.indexOf('article-preview-container');
+  if (at < 0) return [];
+  const block = s.slice(at, at + 12000);
+  const re = /<a\s+href="\/archives\/(\d+)\/"[\s\S]*?<div\s+class="text-desc[^"]*"[^>]*>([\s\S]*?)<\/div>/g;
+  const out = [];
+  const seen = new Set([String(currentId)]);
+  let m;
+  while ((m = re.exec(block)) && out.length < 8) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const title = cleanText(m[2]).replace(/[$#]/g, ' ').slice(0, 24);
+    const label = out.length === 0 ? '上一篇' : out.length === 1 ? '下一篇' : '相关';
+    out.push({ name: `${label}｜${title || id}`, playId: id });
+  }
+  return out;
+}
 function parseTitle(html) {
   const s = String(html || '');
   const h1 = /<h1[^>]*>([\s\S]{0,300}?)<\/h1>/i.exec(s);
@@ -784,7 +851,11 @@ async function fetchDetail(id) {
   let pic = parseCover(html);
   if (pic) pic = await resolveCover(pic);
 
-  const media = parseVideoUrl(html);
+  const episodes = parseVideoEntries(html);
+  const related = parseRelatedEntries(html, id);
+  const sources = [];
+  if (episodes.length) sources.push({ name: '海角网', episodes });
+  if (related.length) sources.push({ name: '相关推荐', episodes: related });
   const descM = /<meta[^>]*name="description"[^>]*content="([^"]*)"/i.exec(html);
   const content = cleanText(descM ? descM[1] : '');
 
@@ -793,13 +864,13 @@ async function fetchDetail(id) {
     vod_name: title,
     vod_pic: pic,
     vod_content: content,
-    vod_remarks: media ? '可播放' : '无视频',
-    vod_play_sources: media ? [{ name: '海角网', episodes: [{ name: '正片', playId: media }] }] : [],
+    vod_remarks: episodes.length ? '可播放' : '无视频',
+    vod_play_sources: sources,
     vod_url: `${HOST}/archives/${id}/`,
   };
-  if (media) {
-    vod.vod_play_from = '海角网';
-    vod.vod_play_url = `正片$${media}`;
+  if (sources.length) {
+    vod.vod_play_from = sources.map(s => s.name).join('$$$');
+    vod.vod_play_url = sources.map(s => s.episodes.map(e => `${e.name}$${e.playId}`).join('#')).join('$$$');
   }
   // 签名有时效，缓存 10 分钟
   try { await OmniBox.setCache(cacheKey, vod, 600); } catch (_) {}
