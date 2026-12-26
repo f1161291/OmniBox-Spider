@@ -2,7 +2,7 @@
 // @author 梦
 // @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面原图床 vres.jzxjlj.com 域名失效，改为自动发现可用图床并解密/内联 data:image 保证封面显示
 // @dependencies cheerio
-// @version 1.1.2
+// @version 1.1.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/毒舌03.js
 
 const OmniBox = require("omnibox_sdk");
@@ -573,9 +573,11 @@ function parseDetailSources($) {
       if (!href || !name) return;
       episodes.push({ name, playId: absUrl(href) });
     });
+    const srcName = sourceNames[index] || `线路${index + 1}`;
+    if (srcName === "4K") return; // 4K 为 APP 专用线路，网页播放页 src 为空，直接过滤
     if (episodes.length) {
       sources.push({
-        name: sourceNames[index] || `线路${index + 1}`,
+        name: srcName,
         episodes: dedupeEpisodes(episodes),
       });
     }
