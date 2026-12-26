@@ -1,8 +1,8 @@
 /**
  * @name 网飞猫
- * @version 1.1.9
+ * @version 1.2.0
  * @author omnibox-spider
- * @description 网飞猫（ncat22.com / ncat1.app）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面改用 RDUL 资源域名（主站 /vod1 图片 403）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token + live 筛选 href + playSource 直链解析 + 三段式播放兜底 + 页面级缓存
+ * @description 网飞猫（ncat22.com / ncat1.app）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面改用 RDUL 资源域名（主站 /vod1 图片 403）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token + live 筛选 href + playSource 直链解析 + 三段式播放兜底 + 页面级缓存 + 自动优选线路（过滤 APP 专用 4K 空源，默认精简为「自动优选 + 大陆专用」，播放时并发解析并实测各线路 m3u8 可用性跳最快者，WFM_AUTO_LINE=0 恢复全部原始线路）
 
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/网飞猫.js
@@ -20,6 +20,9 @@
 //  WFM_IMG_HOST        封面资源域名，默认从站点 rdul.js 动态读取并自动测速选活（可手动覆盖）
 //  WFM_IMG_HOSTS       逗号分隔的封面资源域名候选（优先于自动发现）
 //  WFM_IMG_PROXY       可选：封面代理前缀，最终 URL = 前缀 + 原始图片 URL（兜底用）
+//  WFM_AUTO_LINE      自动优选线路，默认 1（精简为「自动优选 + 大陆专用」并自动跳最快可用线路；设 0 恢复全部原始线路）
+//  WFM_RACE_TIMEOUT   自动优选竞速总超时毫秒，默认 12000（超时自动回退大陆专用等备选线路）
+//  WFM_KEEP_BACKUP    是否在「自动优选」后保留 1 条备选线路，默认 1
 //  FLARESOLVERR_URL / SITE_FLARESOLVERR_URL  可选：850 挑战解算失败时的 FlareSolverr 兜底（有值才启用）
 //  SITE_FLARE_TTL      FlareSolverr 页面缓存秒数，默认 3600
 
@@ -881,6 +884,138 @@ function buildSourcesForHost(videoId, sources) {
     }),
   }));
 }
+// ============================== 自动优选线路 ==============================
+const AUTO_LINE_ON = String(process.env.WFM_AUTO_LINE || '1').trim() !== '0';
+const AUTO_RACE_TIMEOUT = Number(process.env.WFM_RACE_TIMEOUT || 12000);
+const bestLineMem = new Map(); // sid -> { label, at }（30 分钟记忆最快线路）
+const playMediaMem = new Map(); // playPageUrl -> { url, acao, at }
+
+function pickBackupLineName(sources) {
+  const names = (sources || []).map((x) => x.name);
+  if (names.includes('大陆专用')) return '大陆专用';
+  return names.find((n) => n && !/^4k$/i.test(n)) || names[0] || '';
+}
+
+// 精简为「自动优选 + 大陆专用（或首条非 4K 线路）」；auto 集 playId 携带兜底 playId f 供超时兜底。
+function compactAutoSources(videoId, detailPath, playSources) {
+  if (!AUTO_LINE_ON || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
+  const clean = playSources.filter((l) => !/^4k$/i.test(String(l.name || '').trim()));
+  const pool = clean.length ? clean : playSources;
+  if (pool.length <= 1) return pool;
+  const backupName = pickBackupLineName(pool);
+  const backupLine = pool.find((l) => l.name === backupName) || pool[0];
+  const autoEps = (pool[0].episodes || []).map((ep, ei) => {
+    const fb = (backupLine.episodes || [])[ei] || (backupLine.episodes || [])[0] || ep;
+    const meta = { a: 1, sid: String(videoId), p: detailPath, ei, e: ep.name, f: fb.playId };
+    const item = {
+      name: ep.name,
+      playId: `wfm_auto|||${encodePlayMeta(meta)}`,
+      _fid: ep._fid,
+      _rawName: ep.name,
+      _rawUrl: fb._rawUrl || ep._rawUrl,
+    };
+    for (const k of ['episodeOverview', 'episodeAirDate', 'episodeStillPath']) {
+      if (fb[k]) item[k] = fb[k];
+    }
+    return item;
+  });
+  const keepBackup = String(process.env.WFM_KEEP_BACKUP || '1').trim() !== '0';
+  const out = [{ name: '自动优选', episodes: autoEps }];
+  if (keepBackup) out.push({ name: backupLine.name, episodes: backupLine.episodes });
+  return out;
+}
+
+// 实测 m3u8 可播（跟随 302 取最终 URL，并读 ACAO 决定播放器能否直连）
+async function checkM3u8Url(url, timeoutMs) {
+  if (!isDirectMedia(url)) return null;
+  try {
+    const r = await httpRequestRaw(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Accept': '*/*',
+        'Origin': SITE_API,
+        'Referer': SITE_API + '/',
+        'Cookie': '',
+      },
+      timeout: timeoutMs || 6000,
+    });
+    const body = String((r && r.body) || '');
+    if (!r || r.statusCode !== 200 || body.indexOf('#EXTM3U') < 0) return null;
+    const acao = String((r.headers && (r.headers['access-control-allow-origin'] || r.headers['Access-Control-Allow-Origin'])) || '');
+    return { url: (r && r.finalUrl) || url, acao };
+  } catch (_) { return null; }
+}
+
+async function resolveAndCheckLine(epUrl, epName, lineName, timeoutMs) {
+  const cached = memGet(playMediaMem, epUrl, 5 * 60 * 1000);
+  if (cached) {
+    const ok = await checkM3u8Url(cached.url, 4000);
+    if (ok) return { url: ok.url, acao: ok.acao || cached.acao, label: lineName };
+  }
+  const resolved = await resolvePlayPage(epUrl, `auto:${lineName}:${epName}`);
+  if (!resolved || !resolved.media) return null; // 无 src（APP 专属等）直接跳过
+  const chk = await checkM3u8Url(resolved.media, timeoutMs || 6000);
+  if (!chk) return null;
+  memSet(playMediaMem, epUrl, { url: chk.url, acao: chk.acao });
+  return { url: chk.url, acao: chk.acao, label: lineName };
+}
+
+async function pickAutoBestLine(meta) {
+  const sid = String(meta.sid || '');
+  const ei = Number(meta.ei || 0);
+  const dpath = meta.p || `/detail/${encodeURIComponent(sid)}.html`;
+  const detRes = await fetchHtml(dpath, `detail:${sid}:auto`, CACHE_TTL);
+  const html = detRes.body || '';
+  const baseUrl = detRes.finalUrl || SITE_API;
+  const parsed = parseDetailSources(html, baseUrl);
+  const non4k = parsed.filter((l) => !/^4k$/i.test(String(l.name || '').trim()));
+  const lines = non4k.length ? non4k : parsed;
+  if (!lines.length) return null;
+
+  const mem = memGet(bestLineMem, sid, 30 * 60 * 1000);
+  const remembered = mem ? mem.label : (lines.some((l) => l.name === '大陆专用') ? '大陆专用' : lines[0].name);
+  const ordered = lines.slice().sort((a, b) => {
+    const sa = a.name === remembered ? 0 : 1;
+    const sb = b.name === remembered ? 0 : 1;
+    return sa - sb;
+  });
+
+  logI(`[play] 自动优选 sid=${sid} 第${ei + 1}集 候选=${ordered.length} 首选=${remembered}`);
+  return await new Promise((resolve) => {
+    let idx = 0, active = 0, done = false;
+    const timer = setTimeout(() => { done = true; resolve(null); }, AUTO_RACE_TIMEOUT);
+    const finish = (val) => { if (done) return; done = true; clearTimeout(timer); resolve(val); };
+    const pump = () => {
+      if (done) return;
+      if (idx >= ordered.length && active === 0) { finish(null); return; }
+      while (!done && active < 12 && idx < ordered.length) {
+        const lineIdx = idx;
+        const cand = ordered[idx++];
+        const epObj = (cand.episodes || [])[ei] || (cand.episodes || [])[0];
+        if (!epObj || !epObj.url) continue;
+        active++;
+        const delay = lineIdx === 0 ? 0 : 250;
+        setTimeout(() => {
+          if (done) { active--; return; }
+          resolveAndCheckLine(epObj.url, epObj.name, cand.name, 6000)
+            .then((r) => {
+              active--;
+              if (done) return;
+              if (r) {
+                memSet(bestLineMem, sid, { label: cand.name });
+                logI(`[play] 自动优选命中线路=${cand.name} url=${r.url.slice(0, 100)}`);
+                finish(r);
+              } else pump();
+            })
+            .catch(() => { active--; pump(); });
+        }, delay);
+      }
+    };
+    pump();
+  });
+}
+
 function buildScrapeCandidates(sources) {
   const out = [];
   (sources || []).forEach((line) => {
@@ -1090,7 +1225,8 @@ async function detail(params, context) {
     const vod = parseDetailMeta(res.body, videoId, res.finalUrl || SITE_API);
     const sources = parseDetailSources(res.body, res.finalUrl || SITE_API);
     await enrichDetail(videoId, vod, sources);
-    const playSources = buildSourcesForHost(videoId, sources);
+    const rawPlaySources = buildSourcesForHost(videoId, sources);
+    const playSources = compactAutoSources(videoId, path, rawPlaySources);
     const epTotal = playSources.reduce((n, s) => n + s.episodes.length, 0);
     // 兼容旧展示链路
     const vod_play_from = playSources.map((s) => s.name).join('$$$');
@@ -1170,11 +1306,28 @@ async function play(params, context) {
   try {
     const { raw, meta } = splitPlayId(rawPlayId);
     const header = buildHeaders(SITE_API);
+    // 自动优选：并发解析各线路 m3u8 并实测竞速，最快可用者胜出；超时回退大陆专用等备选线路
+    if (meta && meta.a) {
+      try {
+        const win = await pickAutoBestLine(meta);
+        if (win && win.url) {
+          const h = (win.acao && win.acao !== '*') ? buildHeaders(win.url) : {};
+          logI(`[play] 自动优选返回 parse=0 线路=${win.label} header=${Object.keys(h).length ? '带' : '空(直连)'} url=${win.url.slice(0, 120)}`);
+          return { urls: [{ name: win.label, url: win.url }], flag: win.label || flag, header: h, parse: 0 };
+        }
+      } catch (e) { logE(`[play] 自动优选异常，走兜底线路: ${e.message}`); }
+      if (meta.f && meta.f !== rawPlayId) {
+        logI('[play] 自动优选未命中，回退兜底线路');
+        return play({ playId: meta.f, flag: meta.flag || '大陆专用' }, context);
+      }
+    }
     // 1) 已经是明确媒体直链
     if (isDirectMedia(raw) && !/\/play\//i.test(raw)) {
       const finalRaw = await resolveFinalMediaUrl(raw);
       logI(`[play] 直链直通: ${finalRaw.slice(0, 160)}`);
-      return { urls: [{ name: meta?.e || '播放', url: finalRaw }], flag, header, parse: 0 };
+      const chk = await checkM3u8Url(finalRaw, 5000);
+      const hDirect = chk && (!chk.acao || chk.acao === '*') ? {} : header;
+      return { urls: [{ name: meta?.e || '播放', url: finalRaw }], flag, header: hDirect, parse: 0 };
     }
     // 2) 播放页 / 短 playId -> 拼详情页 URL 并解析 playSource
     let pageUrl = '';
@@ -1191,9 +1344,10 @@ async function play(params, context) {
     // 3) 明确媒体直链 -> parse=0
     if (resolved.media && PLAY_MODE !== 'sniff' && PLAY_MODE !== 'parse') {
       const finalMedia = await resolveFinalMediaUrl(resolved.media);
-      const finalHeader2 = buildHeaders(finalMedia);
       logI(`[play] playSource 直链返回 parse=0: ${finalMedia.slice(0, 160)}`);
-      return { urls: [{ name: meta?.e || '播放', url: finalMedia }], flag, header: finalHeader2, parse: 0 };
+      const chk = await checkM3u8Url(finalMedia, 5000);
+      const hUse = chk && (!chk.acao || chk.acao === '*') ? {} : buildHeaders(finalMedia);
+      return { urls: [{ name: meta?.e || '播放', url: finalMedia }], flag, header: hUse, parse: 0 };
     }
     // 4) 网页型 -> SDK 嗅探
     if (PLAY_MODE !== 'parse' && isWebPage(target)) {
