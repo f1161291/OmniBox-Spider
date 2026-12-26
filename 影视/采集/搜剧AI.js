@@ -1,7 +1,7 @@
 /**
  * @name 搜剧AI
- * @version 1.1.0
- * @description OmniBox Spider for bpzhe.com / souju.ai（搜剧AI，React SPA /v1 JSON API）；修复获取不到数据：原生 https 优先+OmniBox.request 双通道（避免宿主不透传自定义签名头导致 401）、多域名池自动切换（bpzhe.com / souju.ai / souju29.com）与失败记忆首选、自动从线上 movie-card-runtime chunk 刷新 SIGN_KEY/BUILD_VERSION/PROTOCOL_VERSION；home/category/search 走 /v1/browse/catalog，detail 走 /v1/catalog/{id}；默认启用「自动优选」线路：每次播放并发竞速实测各线路 m3u8 最快可用者并跳转，另保留少量备选线路（SOUJIAI_AUTO_LINE=0 恢复全部线路）；跳过 resolve_ticket 等级锁，全锁时回落播放页 parse:1
+ * @version 1.1.1
+ * @description OmniBox Spider for bpzhe.com / souju.ai（搜剧AI，React SPA /v1 JSON API）；修复获取不到数据：优先非 CloudFront 的 souju.ai 镜像池（避开宿主网络到 CloudFront 拦截）+原生 https 与 OmniBox.request 双通道、自动从线上 movie-card-runtime chunk 刷新签名版本；全通道失败时抛出带各通道具体错误码/状态码的 __fatal 异常（不再假报“执行成功 0 条”）；home/category/search 走 /v1/browse/catalog，detail 走 /v1/catalog/{id}；默认启用「自动优选」线路：每次播放并发竞速实测各线路 m3u8 最快可用者并跳转，另保留少量备选线路（SOUJIAI_AUTO_LINE=0 恢复全部线路）；跳过 resolve_ticket 等级锁，全锁时回落播放页 parse:1
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/搜剧AI.js
 
@@ -14,8 +14,8 @@ const https = require('https');
 const zlib = require('zlib');
 
 const SITE = "https://www.bpzhe.com";
-const DEFAULT_HOSTS = ["https://www.bpzhe.com", "https://bpzhe.com", "https://souju.ai", "https://www.souju.ai", "https://souju29.com"];
-const REQ_TIMEOUT = Number(process.env.SOUJIAI_TIMEOUT || 12000);
+const DEFAULT_HOSTS = ["https://souju.ai", "https://www.souju.ai", "https://bpzhe.com", "https://www.bpzhe.com", "https://souju29.com", "https://www.souju29.com"];
+const REQ_TIMEOUT = Number(process.env.SOUJIAI_TIMEOUT || 8000);
 const RACE_TIMEOUT = Number(process.env.SOUJIAI_RACE_TIMEOUT || 10000);
 const RACE_CONCURRENCY = Math.max(2, Number(process.env.SOUJIAI_RACE_CONCURRENCY || 10));
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -102,6 +102,7 @@ function nativeGet(urlStr, headers, timeoutMs, redirects) {
     let u;
     try { u = new URL(urlStr); } catch (e) { reject(e); return; }
     const mod = u.protocol === "https:" ? https : http;
+    if (!mod || typeof mod.request !== "function") { reject(new Error("native " + u.protocol + " 不可用")); return; }
     const h = Object.assign({ "Accept-Encoding": "gzip" }, headers || {});
     const req = mod.request(u, {
       method: "GET",
@@ -199,14 +200,26 @@ function orderedBases() {
 }
 
 // 双通道 apiGet：原生 https 优先（保签名头），失败/非 200 回退 OmniBox.request；401 时刷新线上版本常量重试一次。
+function shortErr(e) {
+  const m = String((e && e.message) || e || "err");
+  return m.slice(0, 70);
+}
+
+// 双通道 apiGet：原生 https 优先（保签名头），失败/非 200 回退 OmniBox.request。
+// 全通道失败时：业务 4xx（400/404/422，服务器可达但参数/单集 token 问题）返回 null；
+// 网络故障/401/403/5xx 则抛出 __fatal（带各通道失败明细），让宿主日志直接显示真因，而非假报“执行成功 0 条”。
 async function apiGet(path, params, label) {
   const full = buildPath(path, params);
-  let refreshed = false;
+  const errs = [];
+  let sawAuthOrServerErr = false;
+  let sawBusiness4xx = false;
+
   for (let round = 0; round < 2; round++) {
     const bases = orderedBases();
     for (const base of bases) {
       const url = base + full;
       const headers = signedHeaders(full, base);
+      const hostLabel = base.replace(/^https?:\/\//i, "");
       const attempts = [
         { name: "native", fn: function () { return nativeGet(url, headers, REQ_TIMEOUT); } },
         { name: "sdk", fn: function () { return sdkGet(url, headers); } }
@@ -216,7 +229,9 @@ async function apiGet(path, params, label) {
         try {
           res = await att.fn();
         } catch (e) {
-          log("warn", (label || path) + " " + att.name + "@" + base + " 异常 " + (e && e.message ? e.message : e));
+          const em = shortErr(e);
+          errs.push(att.name + "@" + hostLabel + ":" + em);
+          log("warn", (label || path) + " " + att.name + "@" + hostLabel + " 异常 " + em);
           continue;
         }
         const st = res && res.statusCode;
@@ -227,23 +242,31 @@ async function apiGet(path, params, label) {
             preferredBase = base;
             return json;
           }
+          errs.push(att.name + "@" + hostLabel + ":非JSON");
           log("error", (label || path) + " " + att.name + " JSON 解析失败 " + String(body || "").slice(0, 120));
-        } else {
-          log("warn", (label || path) + " " + att.name + "@" + base + " HTTP " + st + " " + String(body || "").slice(0, 120));
+          continue;
         }
-        if (st === 401 || st === 403) {
-          // 401/403 多为凭证版本失效或被网关拒绝，无需在同源用另一通道反复重试
-          break;
-        }
+        errs.push(att.name + "@" + hostLabel + ":HTTP" + st + (st === 401 || st === 403 ? "(" + String(body || "").slice(0, 40).replace(/[\r\n{}"]/g, "") + ")" : ""));
+        log("warn", (label || path) + " " + att.name + "@" + hostLabel + " HTTP " + st + " " + String(body || "").slice(0, 120));
+        if (st === 401 || st === 403 || st === 408 || st === 429 || (st >= 500)) sawAuthOrServerErr = true;
+        if (st >= 400 && st < 500 && st !== 401 && st !== 403 && st !== 408 && st !== 429) sawBusiness4xx = true;
+        // 401/403 多为签名头被拒/被网关拦截，跳到下一通道或域名即可
       }
     }
-    if (!refreshed) {
-      refreshed = true;
+    if (!sawAuthOrServerErr) break; // 纯网络连接失败（DNS/超时/RST）刷版本头无用，直接快速失败
+    if (round === 0) {
       await refreshCreds(true);
-      continue;
     }
   }
-  return null;
+
+  if (sawBusiness4xx && !sawAuthOrServerErr) {
+    return null;
+  }
+  const trail = errs.slice(0, 10).join(" | ").slice(0, 680);
+  const fatalErr = new Error("搜剧AI 接口请求失败(" + (label || path) + ")：" + (trail || "无可用通道"));
+  fatalErr.__fatal = true;
+  log("error", fatalErr.message);
+  throw fatalErr;
 }
 
 // ===== 字段映射 =====
@@ -308,9 +331,14 @@ let bootstrapCache = { at: 0, data: null };
 
 async function getBootstrap() {
   const now = Date.now();
-  if (bootstrapCache.data && now - bootstrapCache.at < 10 * 60 * 1000) return bootstrapCache.data;
-  const json = await apiGet("/v1/runtime/bootstrap", null, "bootstrap");
-  if (!json) return bootstrapCache.data || null;
+  const ttl = bootstrapCache.data ? 10 * 60 * 1000 : 60 * 1000;
+  if (bootstrapCache.at && now - bootstrapCache.at < ttl) return bootstrapCache.data;
+  let json = null;
+  try { json = await apiGet("/v1/runtime/bootstrap", null, "bootstrap"); } catch (_) { json = null; }
+  if (!json) {
+    bootstrapCache = { at: now, data: bootstrapCache.data || null };
+    return bootstrapCache.data;
+  }
   bootstrapCache = { at: now, data: json };
   return json;
 }
