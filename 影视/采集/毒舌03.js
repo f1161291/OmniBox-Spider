@@ -2,7 +2,7 @@
 // @author 梦
 // @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面自动发现可用图床并内联 data:image；线路自动优选（自动检测最快可用 m3u8 并跳转，保留大陆专用备选）
 // @dependencies cheerio
-// @version 1.1.4
+// @version 1.1.5
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/毒舌03.js
 
 const OmniBox = require("omnibox_sdk");
@@ -641,8 +641,11 @@ function sleepMs(ms) {
 }
 
 function isAutoLineEnabled() {
-  return String(process.env.DUSHE03_AUTO_LINE || "1") !== "0";
+  const s = process.env.DUSHE03_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
 }
+// 开关优先级：DUSHE03_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1（AUTO_LINE=0 批量关闭全部自动优选）
 
 function buildAutoLineSources(allSources, detailUrl) {
   if (!isAutoLineEnabled() || allSources.length <= 1) return allSources;

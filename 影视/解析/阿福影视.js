@@ -1,6 +1,6 @@
 /**
  * @name 阿福影视
- * @version 1.1.0
+ * @version 1.1.1
  * @description OmniBox Spider for afuys.com（自动优选线路：默认精简为「自动优选 + 备选」两条线路，播放时并发解析实测各线 m3u8 可用性跳最快者；AFUYS_AUTO_LINE=0 恢复全部原始线路）
  */
 
@@ -79,7 +79,12 @@ async function category(params,context){
 
 
 /* ================= 自动优选线路 ================= */
-function isAutoLineOn() { return String(process.env.AFUYS_AUTO_LINE || '1').trim() !== '0'; }
+function isAutoLineOn() {
+  const s = process.env.AFUYS_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：AFUYS_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
 const AUTO_RACE_TIMEOUT = Number(process.env.AFUYS_RACE_TIMEOUT || 9000) || 9000;
 const afuBestMem = new Map();
 

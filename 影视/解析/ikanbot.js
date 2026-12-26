@@ -1,5 +1,5 @@
 // @name 爱看机器人
-// @version 1.1.0
+// @version 1.1.1
 // @description 爱看机器人 ikanbot.com 采集源（OmniBox Spider）：首页/分类/榜单/搜索 + /api/getResN 线路接口 + get_tks 令牌还原 + 电影/剧集分集 + 页面级缓存 + 多基址容灾 + 自动优选线路（精简为自动优选+备选，跨线按集号对齐并发实测 m3u8 跳最快可用者，死链自动跳过）
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/ikanbot.js
 //
@@ -619,7 +619,12 @@ async function search(params, context) {
 
 
 /* ================= 自动优选线路（IKANBOT_AUTO_LINE=0 关闭） ================= */
-function isAutoLineOn() { return String(process.env.IKANBOT_AUTO_LINE || '1').trim() !== '0'; }
+function isAutoLineOn() {
+  const s = process.env.IKANBOT_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：IKANBOT_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
 const AUTO_RACE_TIMEOUT = Number(process.env.IKANBOT_RACE_TIMEOUT || 9000) || 9000;
 const ikanBestLineMem = new Map(); // videoId -> { line, at }
 

@@ -1,6 +1,6 @@
 /**
  * @name 网飞猫
- * @version 1.2.0
+ * @version 1.2.1
  * @author omnibox-spider
  * @description 网飞猫（ncat22.com / ncat1.app）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面改用 RDUL 资源域名（主站 /vod1 图片 403）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token + live 筛选 href + playSource 直链解析 + 三段式播放兜底 + 页面级缓存 + 自动优选线路（过滤 APP 专用 4K 空源，默认精简为「自动优选 + 大陆专用」，播放时并发解析并实测各线路 m3u8 可用性跳最快者，WFM_AUTO_LINE=0 恢复全部原始线路）
 
@@ -20,6 +20,7 @@
 //  WFM_IMG_HOST        封面资源域名，默认从站点 rdul.js 动态读取并自动测速选活（可手动覆盖）
 //  WFM_IMG_HOSTS       逗号分隔的封面资源域名候选（优先于自动发现）
 //  WFM_IMG_PROXY       可选：封面代理前缀，最终 URL = 前缀 + 原始图片 URL（兜底用）
+//  AUTO_LINE          全局通用自动优选总开关：设 0 可批量关闭本仓库所有自动优选脚本（WFM_AUTO_LINE 单源设置优先）
 //  WFM_AUTO_LINE      自动优选线路，默认 1（精简为「自动优选 + 大陆专用」并自动跳最快可用线路；设 0 恢复全部原始线路）
 //  WFM_RACE_TIMEOUT   自动优选竞速总超时毫秒，默认 12000（超时自动回退大陆专用等备选线路）
 //  WFM_KEEP_BACKUP    是否在「自动优选」后保留 1 条备选线路，默认 1
@@ -885,7 +886,12 @@ function buildSourcesForHost(videoId, sources) {
   }));
 }
 // ============================== 自动优选线路 ==============================
-const AUTO_LINE_ON = String(process.env.WFM_AUTO_LINE || '1').trim() !== '0';
+function isAutoLineOn() {
+  const s = process.env.WFM_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：WFM_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
 const AUTO_RACE_TIMEOUT = Number(process.env.WFM_RACE_TIMEOUT || 12000);
 const bestLineMem = new Map(); // sid -> { label, at }（30 分钟记忆最快线路）
 const playMediaMem = new Map(); // playPageUrl -> { url, acao, at }
@@ -898,7 +904,7 @@ function pickBackupLineName(sources) {
 
 // 精简为「自动优选 + 大陆专用（或首条非 4K 线路）」；auto 集 playId 携带兜底 playId f 供超时兜底。
 function compactAutoSources(videoId, detailPath, playSources) {
-  if (!AUTO_LINE_ON || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
+  if (!isAutoLineOn() || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
   const clean = playSources.filter((l) => !/^4k$/i.test(String(l.name || '').trim()));
   const pool = clean.length ? clean : playSources;
   if (pool.length <= 1) return pool;

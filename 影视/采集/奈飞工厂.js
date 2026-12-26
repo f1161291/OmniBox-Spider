@@ -2,7 +2,7 @@
 // @author @lucky_TJQ
 // @description 刮削：支持，弹幕：支持，嗅探：支持，自动优选线路：默认精简为「自动优选 + 备选」两条线路，播放时并发解析直链 m3u8 并实测可用性跳最快者（NFGC_AUTO_LINE=0 恢复全部原始线路）
 // @dependencies: axios,cheerio
-// @version 1.1.0
+// @version 1.1.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/奈飞工厂.js
 
 /**
@@ -1343,7 +1343,12 @@ async function search(params, context) {
 }
 
 // ========================= 自动优选线路 =========================
-const AUTO_LINE_ON = String(process.env.NFGC_AUTO_LINE || '1').trim() !== '0';
+function isAutoLineOn() {
+  const s = process.env.NFGC_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：NFGC_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
 const AUTO_RACE_TIMEOUT = Number(process.env.NFGC_RACE_TIMEOUT || 10000);
 const bestLineMem = new Map(); // vodId -> { label, at } 记忆最快线路 30min
 const resolvedLineMem = new Map(); // playPath -> { url, acao, label, at }
@@ -1368,7 +1373,7 @@ function getEpNum(ep, fallbackIndex) {
 
 // 精简线路列表为「自动优选 + 1 条备选」；auto 集的 playId 用备选路径作前缀兼容旧字段
 function compactAutoSources(vodId, playSources) {
-  if (!AUTO_LINE_ON || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
+  if (!isAutoLineOn() || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
   const pool = playSources.filter((l) => (l.episodes || []).length > 0);
   if (pool.length <= 1) return pool;
   const backupName = pickNfgcBackupLine(pool);

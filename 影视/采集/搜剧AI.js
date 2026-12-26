@@ -1,6 +1,6 @@
 /**
  * @name 搜剧AI
- * @version 1.1.2
+ * @version 1.1.3
  * @description OmniBox Spider for bpzhe.com / souju.ai（搜剧AI，React SPA /v1 JSON API）；修复获取不到数据：优先非 CloudFront 的 souju.ai 镜像池（避开宿主网络到 CloudFront 拦截）+原生 https 与 OmniBox.request 双通道、自动从线上 movie-card-runtime chunk 刷新签名版本；全通道失败时抛出带各通道具体错误码/状态码的 __fatal 异常（不再假报“执行成功 0 条”）；home/category/search 走 /v1/browse/catalog，detail 走 /v1/catalog/{id}；默认启用「自动优选」线路：每次播放并发竞速实测各线路 m3u8 最快可用者并跳转，另保留少量备选线路（SOUJIAI_AUTO_LINE=0 恢复全部线路）；跳过 resolve_ticket 等级锁，全锁时回落播放页 parse:1
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/搜剧AI.js
@@ -593,6 +593,13 @@ function buildLineSources(labels, episodes, vid) {
 // ===== detail =====
 // 线路：探测分集拿到可用 line_options，按 label 生成多条播放源；
 // 每条分集的 playId 带该集的 token + 线路 label + 详情 id，play 时再 resolve 该 token 选同名线路。
+function isSoujuAutoLineOn() {
+  const s = process.env.SOUJIAI_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：SOUJIAI_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
+
 async function detail(params, context) {
   const vid = String((params && (params.videoId || params.id || params.vod_id)) || "").trim();
   log("info", "detail 入口 videoId=" + vid.slice(0, 40));
@@ -612,7 +619,7 @@ async function detail(params, context) {
   log("info", "detail 可用线路=" + JSON.stringify(lineLabels));
 
   const useLabels = lineLabels.length ? lineLabels : ["直连"];
-  const autoEnabled = String(process.env.SOUJIAI_AUTO_LINE || "1").trim() !== "0";
+  const autoEnabled = isSoujuAutoLineOn();
   const keepLines = Math.max(0, Number(process.env.SOUJIAI_KEEP_LINES || 2));
   const sources = [];
   if (autoEnabled && useLabels.length > 1) {

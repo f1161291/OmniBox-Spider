@@ -1,6 +1,6 @@
 /**
  * @name 可可影视
- * @version 1.1.0
+ * @version 1.1.1
  * @author omnibox-spider
  * @description 可可影视（kkys14.com / kekedy.tv）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面走 RDUL 资源域名（主站 /vod1 图片 850）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token 二次取词 + live 筛选 href + playSource(xgplayer) 直链解析 + 三段式播放兜底 + 页面级缓存 + 刮削/弹幕/播放记录增强链路
 
@@ -17,6 +17,7 @@
 //  SITE_COOKIE_TTL       JS 挑战 cookie 缓存秒数，默认 1800
 //  SITE_SEARCH_TOKEN_TTL 搜索 t token 缓存秒数，默认 300
 //  SITE_PLAY_MODE        auto | direct | sniff | parse，默认 auto
+//  AUTO_LINE            全局通用自动优选总开关：设 0 批量关闭本仓库所有自动优选脚本（KKYS_AUTO_LINE 单源设置优先）
 //  KKYS_AUTO_LINE        1（默认）精简线路为「自动优选 + 备选」并自动跳最快可用线；0 恢复全部原始线路
 //  KKYS_KEEP_BACKUP      1（默认）保留备选线路，0 只保留「自动优选」
 //  KKYS_RACE_TIMEOUT     自动优选竞速总超时毫秒，默认 10000
@@ -1257,7 +1258,12 @@ function pushPlayHistory(meta, context, playUrl) {
 
 
 /* ================= 自动优选线路（KKYS_AUTO_LINE=0 关闭） ================= */
-function isAutoLineOn() { return String(process.env.KKYS_AUTO_LINE || '1').trim() !== '0'; }
+function isAutoLineOn() {
+  const s = process.env.KKYS_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+// 开关优先级：KKYS_AUTO_LINE > 全局通用 AUTO_LINE > 默认 1
 const AUTO_RACE_TIMEOUT = Number(process.env.KKYS_RACE_TIMEOUT || 10000) || 10000;
 const kkBestLineMem = new Map();
 
