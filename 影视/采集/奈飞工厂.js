@@ -1,8 +1,8 @@
 // @name 奈飞工厂
 // @author @lucky_TJQ
-// @description 刮削：支持，弹幕：支持，嗅探：支持
+// @description 刮削：支持，弹幕：支持，嗅探：支持，自动优选线路：默认精简为「自动优选 + 备选」两条线路，播放时并发解析直链 m3u8 并实测可用性跳最快者（NFGC_AUTO_LINE=0 恢复全部原始线路）
 // @dependencies: axios,cheerio
-// @version 1.0.4
+// @version 1.1.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/奈飞工厂.js
 
 /**
@@ -27,6 +27,7 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 const https = require('https');
+const http = require('http');
 const crypto = require('crypto');
 
 let OmniBox;
@@ -1341,6 +1342,194 @@ async function search(params, context) {
   }
 }
 
+// ========================= 自动优选线路 =========================
+const AUTO_LINE_ON = String(process.env.NFGC_AUTO_LINE || '1').trim() !== '0';
+const AUTO_RACE_TIMEOUT = Number(process.env.NFGC_RACE_TIMEOUT || 10000);
+const bestLineMem = new Map(); // vodId -> { label, at } 记忆最快线路 30min
+const resolvedLineMem = new Map(); // playPath -> { url, acao, label, at }
+
+function pickNfgcBackupLine(sources) {
+  const names = (sources || []).map((x) => x.name);
+  for (const pref of ['大陆专用', '1080P-2', '蓝光-5', '蓝光-4', '1080P-4']) {
+    if (names.includes(pref)) return pref;
+  }
+  // 避开常见的蓝光-1（NBY 解析器 token 线）优先选第二条
+  return names.length > 1 && names[0] === '蓝光-1' ? names[1] : (names[0] || '');
+}
+
+function getEpNum(ep, fallbackIndex) {
+  try {
+    const meta = decodeMeta(String(ep.playId || '').split('|||')[1]);
+    const n = Number(meta && meta.n);
+    if (n > 0) return n;
+  } catch (_) {}
+  return fallbackIndex + 1;
+}
+
+// 精简线路列表为「自动优选 + 1 条备选」；auto 集的 playId 用备选路径作前缀兼容旧字段
+function compactAutoSources(vodId, playSources) {
+  if (!AUTO_LINE_ON || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
+  const pool = playSources.filter((l) => (l.episodes || []).length > 0);
+  if (pool.length <= 1) return pool;
+  const backupName = pickNfgcBackupLine(pool);
+  const backupLine = pool.find((l) => l.name === backupName) || pool[1] || pool[0];
+  const baseEps = pool[0].episodes || [];
+  const autoEps = baseEps.map((ep, ei) => {
+    const n = getEpNum(ep, ei);
+    const fb = (backupLine.episodes || []).find((x, xi) => getEpNum(x, xi) === n) || (backupLine.episodes || [])[ei] || ep;
+    const fbRaw = String(fb.playId || '').split('|||')[0] || `/vodplay/${vodId}-${ei + 1}-1.html`;
+    const meta = { a: 1, sid: String(vodId), ei, n, e: ep.name, f: fb.playId };
+    return { name: ep.name, playId: `${fbRaw}|||${encodeMeta(meta)}` };
+  });
+  const keepBackup = String(process.env.NFGC_KEEP_BACKUP || '1').trim() !== '0';
+  const out = [{ name: '自动优选', episodes: autoEps }];
+  if (keepBackup) out.push({ name: backupLine.name, episodes: backupLine.episodes });
+  return out;
+}
+
+// 原生 GET m3u8（跟随 302，取最终 URL 与 ACAO），校验 200 + #EXTM3U
+function probeM3u8(url, timeoutMs, redirectCount = 0) {
+  return new Promise((resolve) => {
+    if (!/^https?:\/\//i.test(String(url || ''))) return resolve(null);
+    const u = new URL(url);
+    const mod = u.protocol === 'http:' ? http : https;
+    const req = mod.request(u, {
+      method: 'GET',
+      timeout: timeoutMs || 5000,
+      headers: {
+        'User-Agent': UA,
+        'Accept': '*/*',
+        'Origin': ACTIVE_HOST,
+        'Referer': `${ACTIVE_HOST}/`,
+      },
+      rejectUnauthorized: false,
+    }, (res) => {
+      const st = res.statusCode || 0;
+      if (st >= 300 && st < 400 && res.headers.location && redirectCount < 5) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        return resolve(probeM3u8(next, timeoutMs, redirectCount + 1));
+      }
+      const chunks = [];
+      let size = 0;
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (!ok) return resolve(null);
+        const body = Buffer.concat(chunks).toString('utf8');
+        if (st !== 200 || body.indexOf('#EXTM3U') < 0) return resolve(null);
+        resolve({ url: u.toString(), acao: String(res.headers['access-control-allow-origin'] || '') });
+      };
+      res.on('data', (c) => {
+        size += c.length;
+        if (size <= 262144) chunks.push(c);
+        if (size >= 262144) { res.destroy(); done(true); }
+      });
+      res.on('end', () => done(true));
+      res.on('close', () => done(true));
+      res.on('error', () => done(false));
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+// 解析单条候选线的真实直链并实测 m3u8（仅竞速直链型线路；NBY token 等解析器线路跳过）
+async function resolveDirectCandidate(playId, lineName) {
+  const playRef = String(playId || '').split('|||')[0];
+  let playPath = '';
+  if (/^https?:\/\//i.test(playRef)) playPath = toSitePath(playRef);
+  else if (playRef.startsWith('/')) playPath = playRef;
+  if (!playPath) return null;
+
+  const cached = resolvedLineMem.get(playPath);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) {
+    const ok = await probeM3u8(cached.url, 3500);
+    if (ok) return { playId, url: ok.url, acao: ok.acao || cached.acao, label: lineName };
+  }
+
+  try {
+    const res = await requestSite(playPath, { headers: { Referer: `${ACTIVE_HOST}${playPath}` } });
+    const player = extractPlayerConfig(res.body);
+    if (!player || !player.url) return null;
+    const resolved = decodePlayerUrl(player.url, player.encrypt);
+    if (!resolved || !isMediaUrl(resolved)) return null; // 非直链（如 NBY 自有 token）跳过
+    const chk = await probeM3u8(resolved, 5000);
+    if (!chk) return null;
+    resolvedLineMem.set(playPath, { url: chk.url, acao: chk.acao, at: Date.now() });
+    return { playId, url: chk.url, acao: chk.acao, label: lineName };
+  } catch (_) { return null; }
+}
+
+// 跨线路按集号 n 对齐（不同线路集数可能不同，不能只用数组下标）
+function findEpisodeOnLine(line, meta) {
+  const eps = (line && line.episodes) || [];
+  if (!eps.length) return null;
+  const targetN = Number(meta.n) || Number(meta.ei) + 1;
+  for (let i = 0; i < eps.length; i++) {
+    if (getEpNum(eps[i], i) === targetN) return eps[i];
+  }
+  if (meta.e) {
+    const byName = eps.find((x) => x.name === meta.e);
+    if (byName) return byName;
+  }
+  return null; // 该线路没有这一集，不跨集乱跳
+}
+
+async function pickNfgcBestLine(meta, context) {
+  const sid = String(meta.sid || '');
+  if (!sid) return null;
+  const res = await requestSite(`/voddetail/${sid}.html`, { ttl: TTL_DETAIL });
+  const { playSources } = parseDetailPage(res.body, sid);
+  const lines = (playSources || []).filter((l) => (l.episodes || []).length > 0);
+  if (!lines.length) return null;
+
+  const mem = bestLineMem.get(sid);
+  const remembered = mem && Date.now() - mem.at < 30 * 60 * 1000 ? mem.label : null;
+  const ordered = lines.slice().sort((a, b) => {
+    const sa = a.name === remembered ? 0 : 1;
+    const sb = b.name === remembered ? 0 : 1;
+    return sa - sb;
+  });
+
+  logInfo('自动优选竞速开始', { vodId: sid, episode: meta.n || Number(meta.ei) + 1, candidates: ordered.length, first: ordered[0].name });
+
+  return await new Promise((resolve) => {
+    let idx = 0, active = 0, done = false;
+    const timer = setTimeout(() => { done = true; resolve(null); }, AUTO_RACE_TIMEOUT);
+    const finish = (val) => { if (done) return; done = true; clearTimeout(timer); resolve(val); };
+    const pump = () => {
+      if (done) return;
+      if (idx >= ordered.length && active === 0) { finish(null); return; }
+      while (!done && active < 8 && idx < ordered.length) {
+        const cand = ordered[idx++];
+        const lineIdx = ordered.indexOf(cand);
+        const epObj = findEpisodeOnLine(cand, meta);
+        if (!epObj) continue;
+        active++;
+        const delay = lineIdx === 0 ? 0 : 200;
+        setTimeout(() => {
+          if (done) { active--; return; }
+          resolveDirectCandidate(epObj.playId, cand.name)
+            .then((r) => {
+              active--;
+              if (done) return;
+              if (r) {
+                bestLineMem.set(sid, { label: cand.name, at: Date.now() });
+                logInfo('自动优选命中线路', { line: cand.name, url: r.url.slice(0, 100) });
+                finish(r);
+              } else pump();
+            })
+            .catch(() => { active--; pump(); });
+        }, delay);
+      }
+    };
+    pump();
+  });
+}
+
 async function detail(params, context) {
   const rawId = pickParamValue(params?.videoId, params?.video_id, params?.vod_id, params?.id, params?.ids, params);
   const vodId = extractVodId(rawId);
@@ -1366,10 +1555,10 @@ async function detail(params, context) {
 
     await applyScraping(vod, playSources, vodId);
 
-    const finalSources = (playSources || []).map((source) => ({
+    const finalSources = compactAutoSources(vodId, (playSources || []).map((source) => ({
       name: source.name,
       episodes: (source.episodes || []).map((episode) => ({ name: episode.name, playId: episode.playId })),
-    }));
+    })));
 
     const item = {
       ...vod,
@@ -1512,6 +1701,28 @@ async function play(params, context) {
     meta = decodeMeta(parts[1]);
   }
 
+  // 自动优选：并发实测各直链线路 m3u8，跳最快可用者；失败回退该集原兜底线路
+  if (meta && meta.a) {
+    try {
+      const win = await pickNfgcBestLine(meta, context);
+      if (win && win.url) {
+        let baseRes = null;
+        try { baseRes = await play({ playId: win.playId, flag: win.label }, context); } catch (_) {}
+        const directHeader = (win.acao && win.acao !== '*') ? ((baseRes && baseRes.header) || {}) : {};
+        return {
+          urls: [{ name: win.label, url: win.url }],
+          flag: win.label || params?.flag || '自动优选',
+          header: directHeader,
+          parse: 0,
+          danmaku: (baseRes && baseRes.danmaku) || [],
+        };
+      }
+    } catch (error) {
+      logInfo('自动优选异常，走兜底线路', { error: error.message });
+    }
+    if (meta.f) return play({ playId: meta.f, flag: params?.flag || '自动优选' }, context);
+  }
+
   const vodId = String(meta.sid || extractVodId(playRef) || '');
   let playPath = '';
   if (/^https?:\/\//i.test(playRef)) playPath = toSitePath(playRef);
@@ -1603,10 +1814,12 @@ async function play(params, context) {
     }
 
     if (resolved && isMediaUrl(resolved)) {
+      const chk = await probeM3u8(resolved, 4500);
+      const directHeader = chk && (!chk.acao || chk.acao === '*') ? {} : header;
       return {
-        urls: [{ name: meta.l || '默认线路', url: resolved }],
+        urls: [{ name: meta.l || '默认线路', url: (chk && chk.url) || resolved }],
         flag: params?.flag || 'play',
-        header,
+        header: directHeader,
         parse: 0,
         danmaku: result.danmaku,
       };
