@@ -1,7 +1,7 @@
 /**
  * @name 搜剧AI
- * @version 1.0.1
- * @description OmniBox Spider for bpzhe.com（搜剧AI，React SPA /v1 JSON API）；手工实现站点 HMAC-SHA256 请求签名（x-ai-movie-timestamp/nonce/signature，覆盖 method+path+query+ts+nonce）；home/category/search 走 /v1/browse/catalog（分类参数 kind、搜索参数 q），detail 走 /v1/catalog/{id} 分页取全量 token 分集并抽样探测可用线路，play 走 /v1/playback/resolve/{token} 按线路名取 m3u8 直链 parse:0；自动跳过等级锁 resolve_ticket 线路、展开 master m3u8 到媒体列表，全线路被锁时回落播放页 parse:1
+ * @version 1.1.0
+ * @description OmniBox Spider for bpzhe.com / souju.ai（搜剧AI，React SPA /v1 JSON API）；修复获取不到数据：原生 https 优先+OmniBox.request 双通道（避免宿主不透传自定义签名头导致 401）、多域名池自动切换（bpzhe.com / souju.ai / souju29.com）与失败记忆首选、自动从线上 movie-card-runtime chunk 刷新 SIGN_KEY/BUILD_VERSION/PROTOCOL_VERSION；home/category/search 走 /v1/browse/catalog，detail 走 /v1/catalog/{id}；默认启用「自动优选」线路：每次播放并发竞速实测各线路 m3u8 最快可用者并跳转，另保留少量备选线路（SOUJIAI_AUTO_LINE=0 恢复全部线路）；跳过 resolve_ticket 等级锁，全锁时回落播放页 parse:1
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/搜剧AI.js
 
@@ -9,8 +9,15 @@ const OmniBox = (function () { try { return require('omnibox_sdk'); } catch (_) 
 const runner = (function () { try { return require('spider_runner'); } catch (_) { return { run() { } }; } })();
 
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 
 const SITE = "https://www.bpzhe.com";
+const DEFAULT_HOSTS = ["https://www.bpzhe.com", "https://bpzhe.com", "https://souju.ai", "https://www.souju.ai", "https://souju29.com"];
+const REQ_TIMEOUT = Number(process.env.SOUJIAI_TIMEOUT || 12000);
+const RACE_TIMEOUT = Number(process.env.SOUJIAI_RACE_TIMEOUT || 10000);
+const RACE_CONCURRENCY = Math.max(2, Number(process.env.SOUJIAI_RACE_CONCURRENCY || 10));
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 // 站点请求签名常量（取自前端 movie-card-runtime chunk 的 yc() 函数）
@@ -36,25 +43,46 @@ function unb64(s) { try { return Buffer.from(String(s), "base64").toString("utf8
 function safeJson(text) { try { return JSON.parse(text); } catch (_) { return null; } }
 
 // ===== 签名与请求 =====
-function signedHeaders(path) {
+function signedHeaders(path, base) {
+  const origin = String(base || SITE).replace(/\/+$/, "");
+  let hostName = origin.replace(/^https?:\/\//i, "");
+  try { hostName = new URL(origin).host; } catch (_) {}
   const ts = String(Date.now());
   const nonce = crypto.randomBytes(16).toString('hex');
   const message = "GET\n" + path + "\n" + ts + "\n" + nonce;
-  const signature = crypto.createHmac('sha256', SIGN_KEY).update(message, 'utf8').digest('hex');
+  const signature = crypto.createHmac('sha256', creds.signKey).update(message, 'utf8').digest('hex');
   return {
     "Accept": "application/json",
     "User-Agent": UA,
-    "Referer": SITE + "/",
+    "Origin": origin,
+    "Referer": origin + "/",
     "x-ai-movie-timestamp": ts,
     "x-ai-movie-nonce": nonce,
     "x-ai-movie-signature": signature,
-    "x-ai-movie-client-name": CLIENT_NAME,
-    "x-ai-movie-client-version": CLIENT_VERSION,
-    "x-ai-movie-build-version": BUILD_VERSION,
-    "x-ai-movie-protocol-version": PROTOCOL_VERSION,
-    "x-ai-movie-site-host": SITE
+    "x-ai-movie-client-name": creds.clientName,
+    "x-ai-movie-client-version": creds.clientVersion,
+    "x-ai-movie-build-version": creds.buildVersion,
+    "x-ai-movie-protocol-version": creds.protocolVersion,
+    "x-ai-movie-site-host": hostName
   };
 }
+
+const creds = {
+  signKey: SIGN_KEY,
+  clientName: CLIENT_NAME,
+  clientVersion: CLIENT_VERSION,
+  buildVersion: BUILD_VERSION,
+  protocolVersion: PROTOCOL_VERSION,
+  at: 0
+};
+
+function getHostPool() {
+  const envList = String(process.env.SOUJIAI_HOSTS || process.env.SOUJIAI_HOST || process.env.SITE_API || "")
+    .split(",").map(function (x) { return x.trim(); }).filter(function (x) { return /^https?:\/\//i.test(x); });
+  const pool = envList.concat(DEFAULT_HOSTS).map(function (x) { return x.replace(/\/+$/, ""); });
+  return pool.filter(function (x, i) { return pool.indexOf(x) === i; });
+}
+let preferredBase = getHostPool()[0] || SITE;
 
 function buildPath(path, params) {
   if (!params) return path;
@@ -67,30 +95,155 @@ function buildPath(path, params) {
   return parts.length ? path + "?" + parts.join("&") : path;
 }
 
-// 兼容两种签名口径：签名覆盖 path+query（站点实际做法）。失败时回落不带签名的裸请求以便观察。
+// 原生 https/http 直连：完整透传自定义签名头、精确保持 query 顺序与编码，并跟随 3xx + 解压。
+function nativeGet(urlStr, headers, timeoutMs, redirects) {
+  const red = redirects || 0;
+  return new Promise(function (resolve, reject) {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { reject(e); return; }
+    const mod = u.protocol === "https:" ? https : http;
+    const h = Object.assign({ "Accept-Encoding": "gzip" }, headers || {});
+    const req = mod.request(u, {
+      method: "GET",
+      headers: h,
+      rejectUnauthorized: false,
+      timeout: timeoutMs || REQ_TIMEOUT
+    }, function (res) {
+      const st = res.statusCode || 0;
+      const loc = res.headers && res.headers.location;
+      if (st >= 300 && st < 400 && loc && red < 5) {
+        res.resume();
+        resolve(nativeGet(new URL(loc, urlStr).href, headers, timeoutMs, red + 1));
+        return;
+      }
+      const chunks = [];
+      res.on("data", function (c) { chunks.push(c); });
+      res.on("end", function () {
+        let buf = Buffer.concat(chunks);
+        try {
+          const enc = String(res.headers["content-encoding"] || "").toLowerCase();
+          if (enc.indexOf("gzip") >= 0) buf = zlib.gunzipSync(buf);
+          else if (enc.indexOf("br") >= 0) buf = zlib.brotliDecompressSync(buf);
+          else if (enc.indexOf("deflate") >= 0) buf = zlib.inflateSync(buf);
+        } catch (_) {}
+        resolve({ statusCode: st, headers: res.headers || {}, body: buf.toString("utf8"), url: urlStr });
+      });
+    });
+    req.on("timeout", function () { req.destroy(new Error("timeout " + (timeoutMs || REQ_TIMEOUT) + "ms")); });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function sdkGet(urlStr, headers, redirectLeft) {
+  const res = await OmniBox.request(urlStr, { method: "GET", headers: headers, timeout: REQ_TIMEOUT });
+  const status = res && (res.statusCode || res.status);
+  const hdrs = (res && res.headers) || {};
+  let body = "";
+  if (res && res.body != null) body = Buffer.isBuffer(res.body) ? res.body.toString("utf8") : String(res.body);
+  else if (res && res.data != null) body = typeof res.data === "string" ? res.data : JSON.stringify(res.data);
+  if (status >= 300 && status < 400 && (hdrs.location || hdrs.Location) && (redirectLeft == null ? 3 : redirectLeft) > 0) {
+    const next = new URL(hdrs.location || hdrs.Location, urlStr).href;
+    return sdkGet(next, headers, (redirectLeft == null ? 3 : redirectLeft) - 1);
+  }
+  return { statusCode: status, headers: hdrs, body: body, url: urlStr };
+}
+
+async function refreshCreds(force) {
+  const now = Date.now();
+  if (!force && creds.at && now - creds.at < 30 * 60 * 1000) return;
+  const pool = getHostPool();
+  for (const base of pool) {
+    try {
+      const homeRes = await nativeGet(base + "/", { "User-Agent": UA, "Accept": "text/html" }, 8000);
+      if (homeRes.statusCode !== 200) continue;
+      const m = homeRes.body.match(/\/assets\/movie-card-runtime-[A-Za-z0-9_-]+\.js/);
+      if (!m) continue;
+      const jsRes = await nativeGet(base + m[0], { "User-Agent": UA, "Referer": base + "/" }, 8000);
+      if (jsRes.statusCode !== 200) continue;
+      const js = jsRes.body;
+      let changed = false;
+      const headM = js.match(/\bic="([^"]+)",\s*sc="([^"]+)",\s*lc="([^"]+)",\s*cc="([^"]+)"/) ||
+        js.match(/"([^"]+)",\s*[a-z]{2}="([^"]+)",\s*lc="([^"]+)",\s*cc="([^"]+)"/);
+      const lcM = js.match(/[,;\s]lc="([^"]+)"/);
+      const ccM = js.match(/[,;\s]cc="([^"]*library-v2[^"]*)"/);
+      const scM = js.match(/[,;\s]sc="([^"]+)"/);
+      const icM = js.match(/[,;\s]ic="([^"]+)"/);
+      const keyM = js.match(/x-ai-movie-signature[\s\S]{0,600}?="([0-9a-f]{64})"/) || js.match(/="([0-9a-f]{64})"/);
+      if (keyM && keyM[1]) { creds.signKey = keyM[1]; changed = true; }
+      if (headM) {
+        creds.clientName = headM[1]; creds.clientVersion = headM[2];
+        creds.buildVersion = headM[3]; creds.protocolVersion = headM[4]; changed = true;
+      } else {
+        if (icM) { creds.clientName = icM[1]; changed = true; }
+        if (scM) { creds.clientVersion = scM[1]; changed = true; }
+        if (lcM) { creds.buildVersion = lcM[1]; changed = true; }
+        if (ccM) { creds.protocolVersion = ccM[1]; changed = true; }
+      }
+      if (changed) {
+        creds.at = now;
+        log("info", "凭证刷新成功 build=" + creds.buildVersion + " proto=" + creds.protocolVersion);
+      }
+      return;
+    } catch (e) {
+      log("warn", "凭证刷新尝试失败 " + base + " " + (e && e.message));
+    }
+  }
+}
+
+function orderedBases() {
+  const pool = getHostPool();
+  const out = [];
+  [preferredBase].concat(pool).forEach(function (b) { if (b && out.indexOf(b) < 0) out.push(b); });
+  return out.slice(0, 4);
+}
+
+// 双通道 apiGet：原生 https 优先（保签名头），失败/非 200 回退 OmniBox.request；401 时刷新线上版本常量重试一次。
 async function apiGet(path, params, label) {
   const full = buildPath(path, params);
-  const headers = signedHeaders(full);
-  const url = SITE + full;
-  let res;
-  try {
-    res = await OmniBox.request(url, { method: "GET", headers: headers });
-  } catch (e) {
-    log("error", (label || path) + " 请求异常 " + (e && e.message ? e.message : e));
-    return null;
+  let refreshed = false;
+  for (let round = 0; round < 2; round++) {
+    const bases = orderedBases();
+    for (const base of bases) {
+      const url = base + full;
+      const headers = signedHeaders(full, base);
+      const attempts = [
+        { name: "native", fn: function () { return nativeGet(url, headers, REQ_TIMEOUT); } },
+        { name: "sdk", fn: function () { return sdkGet(url, headers); } }
+      ];
+      for (const att of attempts) {
+        let res = null;
+        try {
+          res = await att.fn();
+        } catch (e) {
+          log("warn", (label || path) + " " + att.name + "@" + base + " 异常 " + (e && e.message ? e.message : e));
+          continue;
+        }
+        const st = res && res.statusCode;
+        const body = res && res.body;
+        if (st === 200) {
+          const json = safeJson(body);
+          if (json) {
+            preferredBase = base;
+            return json;
+          }
+          log("error", (label || path) + " " + att.name + " JSON 解析失败 " + String(body || "").slice(0, 120));
+        } else {
+          log("warn", (label || path) + " " + att.name + "@" + base + " HTTP " + st + " " + String(body || "").slice(0, 120));
+        }
+        if (st === 401 || st === 403) {
+          // 401/403 多为凭证版本失效或被网关拒绝，无需在同源用另一通道反复重试
+          break;
+        }
+      }
+    }
+    if (!refreshed) {
+      refreshed = true;
+      await refreshCreds(true);
+      continue;
+    }
   }
-  const status = res && (res.statusCode || res.status);
-  const body = res && res.body;
-  if (status !== 200) {
-    log("error", (label || path) + " HTTP " + status + " " + String(body || "").slice(0, 160));
-    return null;
-  }
-  const json = safeJson(body);
-  if (!json) {
-    log("error", (label || path) + " JSON 解析失败 " + String(body || "").slice(0, 160));
-    return null;
-  }
-  return json;
+  return null;
 }
 
 // ===== 字段映射 =====
@@ -390,6 +543,21 @@ async function probeLines(episodes, maxProbe) {
   return labels;
 }
 
+function buildLineSources(labels, episodes, vid) {
+  const sources = [];
+  (labels || []).forEach(function (label) {
+    const eps = [];
+    (episodes || []).forEach(function (e, i) {
+      if (!e) return;
+      const name = String(e.title || e.display_name || ("第" + (i + 1) + "集"));
+      if (!e.token) { eps.push({ name: name, playId: "" }); return; }
+      eps.push({ name: name, playId: b64(JSON.stringify({ t: e.token, l: label, v: vid })) });
+    });
+    if (eps.length) sources.push({ name: String(label), episodes: eps });
+  });
+  return sources;
+}
+
 // ===== detail =====
 // 线路：探测分集拿到可用 line_options，按 label 生成多条播放源；
 // 每条分集的 playId 带该集的 token + 线路 label + 详情 id，play 时再 resolve 该 token 选同名线路。
@@ -412,20 +580,25 @@ async function detail(params, context) {
   log("info", "detail 可用线路=" + JSON.stringify(lineLabels));
 
   const useLabels = lineLabels.length ? lineLabels : ["直连"];
+  const autoEnabled = String(process.env.SOUJIAI_AUTO_LINE || "1").trim() !== "0";
+  const keepLines = Math.max(0, Number(process.env.SOUJIAI_KEEP_LINES || 2));
   const sources = [];
-  useLabels.forEach(function (label) {
-    const eps = [];
+  if (autoEnabled && useLabels.length > 1) {
+    const autoEps = [];
     episodes.forEach(function (e, i) {
       if (!e) return;
       const name = String(e.title || e.display_name || ("第" + (i + 1) + "集"));
-      if (!e.token) {
-        eps.push({ name: name, playId: "" });
-        return;
-      }
-      eps.push({ name: name, playId: b64(JSON.stringify({ t: e.token, l: label, v: vid })) });
+      if (!e.token) { autoEps.push({ name: name, playId: "" }); return; }
+      autoEps.push({ name: name, playId: b64(JSON.stringify({ a: 1, t: e.token, v: vid })) });
     });
-    if (eps.length) sources.push({ name: String(label), episodes: eps });
-  });
+    if (autoEps.length) sources.push({ name: "自动优选", episodes: autoEps });
+    const backupLabels = useLabels.slice(0, Math.max(1, keepLines));
+    log("info", "detail 启用自动优选，备选线路=" + JSON.stringify(backupLabels));
+    sources.push.apply(sources, buildLineSources(backupLabels, episodes, vid));
+  } else {
+    sources.push.apply(sources, buildLineSources(useLabels, episodes, vid));
+  }
+
 
   const vod = {
     vod_id: vid,
@@ -460,6 +633,89 @@ async function detail(params, context) {
 
   log("info", "detail 返回 线路=" + sources.length + " 首线路分集=" + (sources[0] ? sources[0].episodes.length : 0));
   return { list: [vod] };
+}
+
+const bestLineMem = Object.create(null);
+
+// 验证一条 m3u8 是否可用并尽量展开到媒体列表；带 Origin 检测 ACAO 决定是否可免代理直连。
+async function checkLinePlayable(url, timeoutMs) {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  const hdr = { "User-Agent": UA, "Accept": "*/*", "Origin": preferredBase || SITE, "Referer": (preferredBase || SITE) + "/" };
+  let res = null;
+  try {
+    res = await nativeGet(url, hdr, timeoutMs || 6000);
+  } catch (_) {
+    try { res = await sdkGet(url, { "User-Agent": UA }, 2); } catch (__) { return null; }
+  }
+  if (!res || res.statusCode !== 200 || !res.body || res.body.indexOf("#EXTM3U") < 0) return null;
+  const acao = String((res.headers && (res.headers["access-control-allow-origin"] || res.headers["Access-Control-Allow-Origin"])) || "");
+  const finalUrl = res.url || url;
+  const text = String(res.body);
+  if (text.indexOf("#EXTINF") >= 0) return { ok: true, url: finalUrl, acao: acao };
+
+  // master m3u8：取首个子列表验证并展开
+  const lines = text.split("\n").map(function (l) { return l.trim(); });
+  let child = null;
+  for (const l of lines) { if (l && l.charAt(0) !== "#") { child = l; break; } }
+  if (!child) return { ok: true, url: finalUrl, acao: acao };
+  let childUrl = finalUrl;
+  try { childUrl = new URL(child, finalUrl).href; } catch (_) { return null; }
+  try {
+    const sub = await nativeGet(childUrl, hdr, timeoutMs || 6000);
+    if (sub && sub.statusCode === 200 && sub.body && sub.body.indexOf("#EXTM3U") >= 0 && sub.body.indexOf("#EXTINF") >= 0) {
+      const sacao = String((sub.headers && (sub.headers["access-control-allow-origin"] || sub.headers["Access-Control-Allow-Origin"])) || "");
+      return { ok: true, url: sub.url || childUrl, acao: sacao || acao };
+    }
+  } catch (_) {}
+  // 子列表超时但 master 可访问：退回原 master URL 交给播放器自己拉
+  return { ok: true, url: finalUrl, acao: acao };
+}
+
+function raceBestLine(lineOptions, vid) {
+  const seenUrl = Object.create(null);
+  const list = [];
+  (lineOptions || []).forEach(function (lo) {
+    if (!lo || seenUrl[lo.url]) return;
+    seenUrl[lo.url] = 1;
+    list.push({ label: String(lo.label || lo.display_label || "线路"), url: lo.url });
+  });
+  const remembered = bestLineMem[vid] && (Date.now() - bestLineMem[vid].at < 30 * 60 * 1000)
+    ? bestLineMem[vid].label : "";
+  if (remembered) {
+    list.sort(function (a, b) { return (b.label === remembered ? 1 : 0) - (a.label === remembered ? 1 : 0); });
+  }
+  return new Promise(function (resolve) {
+    let idx = 0, active = 0, done = false;
+    const timer = setTimeout(function () { done = true; resolve(null); }, RACE_TIMEOUT);
+    function finish(r) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(r);
+    }
+    function pump() {
+      if (done) return;
+      if (idx >= list.length && active === 0) { finish(null); return; }
+      while (!done && active < RACE_CONCURRENCY && idx < list.length) {
+        const cand = list[idx++];
+        active++;
+        checkLinePlayable(cand.url, 6000).then(function (r) {
+          active--;
+          if (done) return;
+          if (r && r.ok) {
+            bestLineMem[vid] = { label: cand.label, at: Date.now() };
+            finish({ url: r.url, acao: r.acao, label: cand.label });
+          } else {
+            pump();
+          }
+        }).catch(function () {
+          active--;
+          pump();
+        });
+      }
+    }
+    pump();
+  });
 }
 
 // ===== play =====
@@ -508,6 +764,17 @@ async function play(params, context) {
       : SITE + "/";
     log("warn", "play 无可用直链线路（等级锁），回落播放页嗅探 " + pageUrl);
     return { urls: [{ name: "网页播放", url: pageUrl }], flag: flag, header: { "User-Agent": UA, "Referer": SITE + "/" }, parse: 1 };
+  }
+
+  // 自动优选：并发竞速实测最快可用的 m3u8 并跳转（记忆线路优先，避免不同集乱跳）
+  if (meta.a) {
+    const win = await raceBestLine(finalUsable, String(meta.v || ""));
+    if (win) {
+      const h = win.acao === "*" ? {} : { "User-Agent": UA };
+      log("info", "play 自动优选命中线路=" + win.label + " url=" + win.url.slice(0, 90) + " header=" + JSON.stringify(h));
+      return { urls: [{ name: win.label, url: win.url }], flag: flag, header: h, parse: 0 };
+    }
+    log("warn", "play 自动优选竞速超时/全失败，回退首条可用线路");
   }
 
   // 优先命中 detail 时那条线路名
