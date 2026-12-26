@@ -2,7 +2,7 @@
 // @author 梦
 // @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面原图床 vres.jzxjlj.com 域名失效，改为自动发现可用图床并解密/内联 data:image 保证封面显示
 // @dependencies cheerio
-// @version 1.1.1
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/毒舌03.js
 
 const OmniBox = require("omnibox_sdk");
@@ -579,6 +579,11 @@ function parseDetailSources($) {
         episodes: dedupeEpisodes(episodes),
       });
     }
+  });
+  // 将「大陆专用」移到最前面（当前其他线路存在空源或加载异常，大陆专用实测正常）
+  sources.sort((a, b) => {
+    const rank = (n) => (n === "大陆专用" ? 0 : (String(n).includes("大陆专用") ? 1 : 2));
+    return rank(a.name) - rank(b.name);
   });
   return sources;
 }
