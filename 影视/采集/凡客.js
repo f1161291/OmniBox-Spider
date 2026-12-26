@@ -1,14 +1,15 @@
 // @name 凡客
 // @author 梦
-// @description 刮削：已接入，弹幕：未接入，嗅探：官方 playback_v2 直链优先（失败时页面回退）；适配新版 /ysapi 接口
+// @description 刮削：已接入，弹幕：未接入，嗅探：官方 playback_v2 直链优先（失败时页面回退）；适配新版 /ysapi 接口；自动优选：并发实测国内/海外线路 m3u8 速度与可用性，自动跳转最快可用直链（CORS 直连免 header），关闭用 FANKE_AUTO_LINE=0 或全局 AUTO_LINE=0
 // @dependencies crypto-js
-// @version 1.4.2
+// @version 1.4.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/凡客.js
 
 const OmniBox = require("omnibox_sdk");
 const runner = require("spider_runner");
 const CryptoJS = require("crypto-js");
 const https = require("https");
+const http = require("http");
 
 const BASE_URL = "https://fktv.me";
 const API_BASE = `${BASE_URL}/ysapi`;
@@ -315,6 +316,104 @@ function _buildFallback(pageUrl, name = "FKTV 接口未返回可播地址") {
   };
 }
 
+
+/* ================= 自动优选线路（FANKE_AUTO_LINE / 全局 AUTO_LINE） ================= */
+function isFankeAutoLineOn() {
+  const s = process.env.FANKE_AUTO_LINE;
+  const v = (s !== undefined && String(s).trim() !== '') ? String(s).trim() : String(process.env.AUTO_LINE || '1').trim();
+  return ['0', 'false', 'off', 'no'].indexOf(v.toLowerCase()) < 0;
+}
+
+function _probeFkM3u8(url, timeoutMs, redCount) {
+  const red = redCount || 0;
+  return new Promise((resolve) => {
+    try {
+      if (!/^https?:\/\//i.test(String(url || ''))) return resolve(null);
+      const U = new URL(url);
+      const mod = U.protocol === 'http:' ? http : https;
+      let settled = false;
+      const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const req = mod.request(U, {
+        method: 'GET',
+        timeout: timeoutMs || 5000,
+        rejectUnauthorized: false,
+        headers: { 'User-Agent': UA, 'Accept': '*/*' }
+      }, (res) => {
+        const st = res.statusCode || 0;
+        if (st >= 300 && st < 400 && res.headers.location && red < 5) {
+          res.resume();
+          const next = new URL(res.headers.location, url).toString();
+          _probeFkM3u8(next, timeoutMs, red + 1).then(finish, () => finish(null));
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          if (size < 262144) chunks.push(c);
+          size += c.length;
+          if (size >= 262144) { res.destroy(); }
+        });
+        const check = () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          if (st === 200 && body.indexOf('#EXTM3U') >= 0) {
+            finish({ url: url, acao: String(res.headers['access-control-allow-origin'] || '') });
+          } else finish(null);
+        };
+        res.on('end', check);
+        res.on('close', check);
+        res.on('error', () => finish(null));
+      });
+      req.on('timeout', () => { req.destroy(); finish(null); });
+      req.on('error', () => finish(null));
+      req.end();
+    } catch (_) { resolve(null); }
+  });
+}
+
+// 一组候选并发探测 m3u8，最先返回 200 + #EXTM3U 者胜出；超时/全失败返回 null
+function _raceFkGroup(cands, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!Array.isArray(cands) || !cands.length) return resolve(null);
+    let active = 0, done = false;
+    const timer = setTimeout(() => { done = true; resolve(null); }, timeoutMs || 5000);
+    const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v); };
+    cands.forEach((c) => {
+      active++;
+      _probeFkM3u8(c.url, 5000, 0).then((r) => {
+        active--;
+        if (done) return;
+        if (r) { finish({ name: c.name, url: r.url, acao: r.acao }); return; }
+        if (active === 0) finish(null);
+      }).catch(() => {
+        active--;
+        if (!done && active === 0) finish(null);
+      });
+    });
+  });
+}
+
+// 两段式优选：先竞速 playback_v2 官方国内/海外线路，全部失败再竞速 play_links 备用线路
+async function _pickFankeBestUrl(data, result) {
+  const v2 = (result && result.urls) || [];
+  const legacy = _normalizeLegacyLinks(data && data.play_links);
+  let win = null;
+  if (v2.length) win = await _raceFkGroup(v2, 6000);
+  if (!win && legacy.length) win = await _raceFkGroup(legacy, 5000);
+  return win;
+}
+
+function _buildAutoBestResult(win) {
+  const direct = (!win.acao || win.acao === '*');
+  const headers = direct ? {} : { 'User-Agent': UA, 'Referer': win.url };
+  return {
+    parse: 0,
+    url: win.url,
+    urls: [{ name: win.name, url: win.url }],
+    header: headers,
+    headers
+  };
+}
+
 async function home() {
   const payload = { page: 1, page_size: PAGE_SIZE, is_hot: "y", order: "new" };
   let result;
@@ -445,6 +544,20 @@ async function play(params) {
       urls: result.urls
     });
 
+    if (isFankeAutoLineOn()) {
+      try {
+        const t0 = Date.now();
+        const win = await _pickFankeBestUrl(result.data, result);
+        if (win && win.url) {
+          await _log("info", "play 自动优选命中线路", { name: win.name, ms: Date.now() - t0, url: win.url.slice(0, 110) });
+          return _buildAutoBestResult(win);
+        }
+        await _log("warn", "play 自动优选无可用直链，回退原线路列表", { ms: Date.now() - t0 });
+      } catch (e) {
+        await _log("warn", "play 自动优选异常，回退原线路列表", { message: e.message });
+      }
+    }
+
     if (result.urls.length) return _buildDirectResult(result.urls, result.pageUrl);
 
     if (["need_vip", "captcha"].includes(result.data.play_error_type)) {
@@ -486,4 +599,5 @@ async function search(params) {
   return { ..._normalizePagination(result.page, pageSize, result.total, result.pagecount), list: result.list };
 }
 
+module.exports = { home, category, detail, search, play };
 runner.run({ home, category, detail, search, play });

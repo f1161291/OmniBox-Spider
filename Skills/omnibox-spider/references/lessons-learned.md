@@ -3418,3 +3418,10 @@ require(SCRIPT);
 - 统一规则：优先级 `单源专用变量（非空）` > `全局 AUTO_LINE` > 默认 `1`；值 `0`/`false`/`off`/`no`（大小写不敏感）算关闭。原先模块顶层 `const AUTO_LINE_ON = ...` 在 require 时固化（运行中改 env 无效），全部改成函数 `isAutoLineOn()`/`isLxyyAutoLineOn()`/`isSoujuAutoLineOn()` 调用时动态读取。
 - 版本 bump：毒舌03 1.1.5、网飞猫 1.2.1、搜剧AI 1.1.3、奈飞工厂 1.1.1、洛雪 2.4.1、ikanbot/阿福影视/可可影视 1.1.1。
 - 实测：`AUTO_LINE=0` 下 8 个脚本 detail 全部 `auto=N` 恢复原始线路（16/20/22/7/6/4/7/18 条），不设 `AUTO_LINE` 全部恢复 `自动优选`。
+
+
+## #183 凡客.js v1.4.3 自动优选线路（国内/海外 + 全局 AUTO_LINE）
+- 用户 m39000「凡客.js 也需要优选」。目标 `影视/采集/凡客.js`（fktv.me `/ysapi` 接口，AES-128-ECB key `9ed1a661a6ab787a` body 加密，`crypto-js`）。
+- 站点结构：`movie/detail` 返回的 `data.links` 是**分集列表**（`id`=link_id，`name`=集名），原本 detail 只输出单条 `默认线路`；播放时 `_requestPlayDetail(meta)` 返回 `playback_v2.video_lines`（2 条：`国内线路` line=`cn` `/m3c/...` 与 `海外线路` line=`vip` `/m3v/...`，带 `sign`/`time` 参数，实测裸 UA 请求均 200 且 `ACAO: *`，ts 分片 `hd.91wanba.com` 也是 `ACAO:*`），以及 `play_links` 备用 `线路1/线路2`（`/ysapi/m3u8/p/` 旧线，同为全片 238 分片但 m3u8 响应慢）。
+- 实现：保留原 detail 结构与 playId JSON；`play` 在原 `_requestPlayDetail` 之后、若 `isFankeAutoLineOn()` 为真则 `_pickFankeBestUrl` 两段式竞速（第一阶段 `_raceFkGroup` 并发实测 `playback_v2` 国内/海外 m3u8 200+`#EXTM3U`，全失败立即转第二阶段 legacy `play_links`，各组超时 6s/5s 且组内全失败提前结束不等满超时）→ 命中 `_buildAutoBestResult`（`ACAO` 为空或 `*` 时 `header:{}` 直连避免宿主 proxy-play，否则带 `UA`+`Referer:url`），原 `urls` 保持仅 1 个最优直链。竞速失败回退原 `_buildDirectResult`（2 条 urls+headers）与 sniff/`parse:1` 流程。开关 `FANKE_AUTO_LINE` > 全局 `AUTO_LINE` > 默认 1。另补 `module.exports = {home,category,detail,search,play}` 便于测试（保留 `runner.run({...})` 调用不变）。版本 1.4.2→1.4.3。
+- 实测：灵笼 ep0 命中国内(1034ms)、ep1 命中海外(510ms)，均 `parse:0`、`header:{}`；`AUTO_LINE=0` 恢复双线路返回+3 个 header；`AUTO_LINE=0 FANKE_AUTO_LINE=1` 单源覆盖生效。本地测试 NODE_PATH 需 `/tmp/jptest/node_modules`（crypto-js 在这里）。
