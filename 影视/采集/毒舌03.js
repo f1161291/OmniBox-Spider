@@ -1,8 +1,8 @@
 // @name 毒舌03
 // @author 梦
-// @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面原图床 vres.jzxjlj.com 域名失效，改为自动发现可用图床并解密/内联 data:image 保证封面显示
+// @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面自动发现可用图床并内联 data:image；线路自动优选（自动检测最快可用 m3u8 并跳转，保留大陆专用备选）
 // @dependencies cheerio
-// @version 1.1.3
+// @version 1.1.4
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/毒舌03.js
 
 const OmniBox = require("omnibox_sdk");
@@ -612,7 +612,8 @@ function parseDetail(html, detailUrl, options = {}) {
   const meta = parseDetailRows($);
   const desc = cleanText($(".detail-desc").first().text() || $("meta[name='description']").attr("content") || "");
   const remarks = meta["备注"] || meta["状态"] || "";
-  const vod_play_sources = parseDetailSources($);
+  const allSources = parseDetailSources($);
+  const vod_play_sources = buildAutoLineSources(allSources, detailUrl);
   return {
     vod_id: String(detailUrl || ""),
     vod_name: title,
@@ -628,6 +629,177 @@ function parseDetail(html, detailUrl, options = {}) {
     vod_content: desc,
     vod_play_sources,
   };
+}
+
+const AUTO_LINE_PREFIX = "auto|";
+const detailHtmlMem = new Map();
+const detailBestLineMem = new Map();
+const AUTO_LINE_CACHE_MS = 20 * 60 * 1000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isAutoLineEnabled() {
+  return String(process.env.DUSHE03_AUTO_LINE || "1") !== "0";
+}
+
+function buildAutoLineSources(allSources, detailUrl) {
+  if (!isAutoLineEnabled() || allSources.length <= 1) return allSources;
+  const maxCount = Math.max(0, ...allSources.map((s) => (s.episodes || []).length));
+  const ref = allSources[0];
+  const autoEps = [];
+  for (let i = 0; i < maxCount; i++) {
+    const withEp = allSources.find((s) => s.episodes[i]);
+    if (!withEp) continue;
+    const named = ref.episodes[i] || withEp.episodes[i];
+    autoEps.push({
+      name: named.name,
+      playId: `${AUTO_LINE_PREFIX}${detailUrl}|${i}|${named.playId}`,
+    });
+  }
+  if (!autoEps.length) return allSources;
+  const result = [{ name: "自动优选", episodes: autoEps }];
+  const keepExtra = Math.max(0, Number(process.env.DUSHE03_AUTO_KEEP_LINES ?? 1) || 0);
+  if (keepExtra > 0) result.push(...allSources.slice(0, keepExtra));
+  return result;
+}
+
+function fetchTextFollow(url, timeoutMs = 6000, maxBytes = 1500000, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    const mod = u.protocol === "https:" ? require("https") : require("http");
+    const req = mod.request(u, {
+      method: "GET",
+      rejectUnauthorized: false,
+      headers: { "User-Agent": UA, Referer: `${BASE_URL}/`, Accept: "*/*" },
+    }, (res) => {
+      const st = Number(res.statusCode || 0);
+      if (st >= 300 && st < 400 && res.headers.location && redirects < 5) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, url).toString();
+        resolve(fetchTextFollow(nextUrl, timeoutMs, maxBytes, redirects + 1));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        chunks.push(c);
+        if (total >= maxBytes) { res.destroy(); req.destroy(); }
+      });
+      const finish = () => resolve({
+        status: st,
+        url,
+        acao: String(res.headers["access-control-allow-origin"] || ""),
+        text: Buffer.concat(chunks).toString("utf8"),
+      });
+      res.on("end", finish);
+      res.on("close", () => { if (total >= maxBytes) finish(); });
+      res.on("error", reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("m3u8 timeout")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function verifyM3u8Playable(m3u8Url) {
+  const r = await fetchTextFollow(m3u8Url, 6000);
+  if (r.status !== 200 || !r.text.includes("#EXTM3U")) throw new Error(`m3u8 bad ${r.status}`);
+  const lines = r.text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const sub = lines.find((l) => /\.m3u8(\?|$)/i.test(l));
+  if (sub) {
+    const subUrl = new URL(sub, r.url).toString();
+    const sr = await fetchTextFollow(subUrl, 6000, 16384);
+    if (sr.status !== 200 || !sr.text.includes("#EXTM3U")) throw new Error(`sub m3u8 bad ${sr.status}`);
+    return { url: r.url, acao: r.acao };
+  }
+  return { url: r.url, acao: r.acao };
+}
+
+async function getDetailHtmlCached(detailUrl) {
+  const now = Date.now();
+  const hit = detailHtmlMem.get(detailUrl);
+  if (hit && now - hit.at < AUTO_LINE_CACHE_MS) return hit.html;
+  const html = await getCachedText(`dushe03:detail:${detailUrl}`, DETAIL_CACHE_TTL, () => requestText(detailUrl));
+  detailHtmlMem.set(detailUrl, { at: now, html });
+  return html;
+}
+
+async function resolvePlayPageM3u8(playPageUrl, referer, timeoutMs = 8000) {
+  if (/\.(m3u8|mp4)(\?|#|$)/i.test(playPageUrl)) return playPageUrl;
+  const src = await resolvePlayPage(playPageUrl, referer, timeoutMs);
+  if (!src.url) throw new Error("empty playSource.src");
+  return resolvePlayUrl(src.url);
+}
+
+async function pickBestAutoLine(playId) {
+  const rest = playId.slice(AUTO_LINE_PREFIX.length);
+  const parts = rest.split("|");
+  const detailUrl = parts[0];
+  const epIndex = Number(parts[1]) || 0;
+  const fallbackPlayId = parts.slice(2).join("|");
+  const t0 = Date.now();
+
+  const html = await getDetailHtmlCached(detailUrl);
+  const sources = parseDetailSources(cheerio.load(html));
+  const candidates = [];
+  sources.forEach((s) => {
+    const ep = s.episodes[epIndex];
+    if (ep && ep.playId) candidates.push({ sourceName: s.name, playUrl: ep.playId });
+  });
+
+  const bestCache = detailBestLineMem.get(detailUrl);
+  const preferredName = bestCache && Date.now() - bestCache.at < 30 * 60 * 1000 ? bestCache.sourceName : "大陆专用";
+  const orderOf = (c) => {
+    if (c.sourceName === preferredName) return 0;
+    if (c.sourceName === "大陆专用") return 1;
+    return 2;
+  };
+  candidates.sort((a, b) => orderOf(a) - orderOf(b));
+
+  await OmniBox.log("info", `[毒舌03][play] 自动优选 idx=${epIndex} 候选=${candidates.map((c) => c.sourceName).join("/")}`);
+
+  const winner = await new Promise((resolve) => {
+    let settled = false;
+    const timers = [];
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      timers.forEach(clearTimeout);
+      resolve(v);
+    };
+    const hardTimer = setTimeout(() => finish(null), 12000);
+    timers.push(hardTimer);
+    candidates.forEach((cand, i) => {
+      // 首选线路（记忆最优 / 大陆专用）0ms 起跑；其余延迟 300ms 起跑抢线，避免在多个同速线路间乱跳
+      const delay = i === 0 ? 0 : 300;
+      const timer = setTimeout(async () => {
+        try {
+          const rawM3u8 = await resolvePlayPageM3u8(cand.playUrl, `${BASE_URL}/`, 7000);
+          const checked = await verifyM3u8Playable(rawM3u8);
+          finish({ ...cand, url: checked.url });
+        } catch (_) {}
+      }, delay);
+      timers.push(timer);
+    });
+  });
+
+  if (winner) {
+    detailBestLineMem.set(detailUrl, { sourceName: winner.sourceName, at: Date.now() });
+    await OmniBox.log("info", `[毒舌03][play] 自动优选命中线路=${winner.sourceName} 耗时=${Date.now() - t0}ms url=${winner.url}`);
+    return {
+      parse: 0,
+      url: winner.url,
+      urls: [{ name: winner.sourceName, url: winner.url }],
+      header: {},
+    };
+  }
+
+  await OmniBox.log("warn", `[毒舌03][play] 自动优选超时未命中，回退兜底线路 ${fallbackPlayId}`);
+  return null;
 }
 
 function decodeUnicodeEscapes(value) {
@@ -647,16 +819,16 @@ function extractPlaySource(html) {
   const match = text.match(/const\s+playSource\s*=\s*\{([\s\S]*?)\};/i);
   if (!match) return { url: "", type: "" };
   const body = decodeUnicodeEscapes(match[1]);
-  const urlMatch = body.match(/['"]src['"]\s*:\s*['"]([^'"]+)['"]/i);
-  const typeMatch = body.match(/['"]type['"]\s*:\s*['"]([^'"]+)['"]/i);
+  const urlMatch = body.match(/['"]?(?:src|url)['"]?\s*:\s*['"]([^'"]+)['"]/i);
+  const typeMatch = body.match(/['"]?type['"]?\s*:\s*['"]([^'"]+)['"]/i);
   return {
     url: resolvePlayUrl(urlMatch?.[1] || ""),
     type: decodeUnicodeEscapes(typeMatch?.[1] || ""),
   };
 }
 
-async function resolvePlayPage(playPageUrl, referer) {
-  const html = await requestText(playPageUrl, { referer });
+async function resolvePlayPage(playPageUrl, referer, timeoutMs = 8000) {
+  const html = await requestText(playPageUrl, { referer, timeout: timeoutMs });
   const source = extractPlaySource(html);
   if (source.url) return source;
   return { url: "", type: "" };
@@ -825,9 +997,23 @@ async function play(params = {}) {
     const playId = String(params.playId || params.id || "").trim();
     if (!playId) return { parse: 0, url: "", urls: [], header: {} };
 
+    if (playId.startsWith(AUTO_LINE_PREFIX)) {
+      const autoRes = await pickBestAutoLine(playId);
+      if (autoRes) return autoRes;
+      const fallbackUrl = playId.split("|").slice(3).join("|");
+      if (fallbackUrl) return play({ playId: fallbackUrl });
+    }
+
     if (/\.(m3u8|mp4)(\?|#|$)/i.test(playId)) {
       const url = resolvePlayUrl(playId);
-      return { parse: 0, url, urls: [{ name: "播放", url }], header: {} };
+      let finalUrl = url;
+      let h = {};
+      try {
+        const chk = await verifyM3u8Playable(url);
+        finalUrl = chk.url;
+        if (chk.acao && chk.acao !== "*") h = { "User-Agent": UA, Referer: `${BASE_URL}/` };
+      } catch (_) {}
+      return { parse: 0, url: finalUrl, urls: [{ name: "播放", url: finalUrl }], header: h };
     }
 
     const absolutePlayId = absUrl(playId);
@@ -868,7 +1054,14 @@ async function play(params = {}) {
       const directHeaders = /\.(m3u8|mp4)(\?|#|$)/i.test(url) ? { Referer: pageUrl || `${BASE_URL}/`, Origin: BASE_URL, "User-Agent": UA } : {};
       await OmniBox.log("info", `[毒舌03][play] resolved type=${parsed.type || "unknown"} url=${url} pageUrl=${pageUrl}`);
       if (/\.(m3u8|mp4)(\?|#|$)/i.test(url)) {
-        return { parse: 0, url, urls: [{ name: "播放", url }], header: directHeaders };
+        let finalUrl = url;
+        let h = directHeaders;
+        try {
+          const chk = await verifyM3u8Playable(url);
+          finalUrl = chk.url;
+          if (!chk.acao || chk.acao === "*") h = {}; // 跨域全开的线路直连，避免宿主 proxy-play 超时
+        } catch (_) {}
+        return { parse: 0, url: finalUrl, urls: [{ name: "播放", url: finalUrl }], header: h };
       }
       const sniffResult = await trySniffVideo(url, { ...sniffHeaders, Referer: pageUrl || url, Origin: BASE_URL });
       if (sniffResult) return sniffResult;
