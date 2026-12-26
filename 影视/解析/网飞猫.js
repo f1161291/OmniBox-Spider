@@ -1,8 +1,8 @@
 /**
  * @name 网飞猫
- * @version 1.2.1
+ * @version 1.2.2
  * @author omnibox-spider
- * @description 网飞猫（ncat22.com / ncat1.app）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面改用 RDUL 资源域名（主站 /vod1 图片 403）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token + live 筛选 href + playSource 直链解析 + 三段式播放兜底 + 页面级缓存 + 自动优选线路（过滤 APP 专用 4K 空源，默认精简为「自动优选 + 大陆专用」，播放时并发解析并实测各线路 m3u8 可用性跳最快者，WFM_AUTO_LINE=0 恢复全部原始线路）
+ * @description 网飞猫（ncat22.com / ncat1.app）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面资源域名自动测速选活（死域名自动剔除）+ 封面下载内联 data:image 与轮播横幅换海报（解决 https+裸IP 证书/大图导致封面难加载）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token + live 筛选 href + playSource 直链解析 + 三段式播放兜底 + 页面级缓存 + 自动优选线路（过滤 APP 专用 4K 空源，默认精简为「自动优选 + 大陆专用」，播放时并发解析并实测各线路 m3u8 可用性跳最快者，WFM_AUTO_LINE=0 恢复全部原始线路）
 
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/网飞猫.js
@@ -20,6 +20,11 @@
 //  WFM_IMG_HOST        封面资源域名，默认从站点 rdul.js 动态读取并自动测速选活（可手动覆盖）
 //  WFM_IMG_HOSTS       逗号分隔的封面资源域名候选（优先于自动发现）
 //  WFM_IMG_PROXY       可选：封面代理前缀，最终 URL = 前缀 + 原始图片 URL（兜底用）
+//  WFM_COVER_INLINE    封面内联为 data:image，默认 1（内联后宿主无需直连图床，0 关闭）
+//  WFM_COVER_CONCURRENCY 封面并发下载数，默认 10
+//  WFM_COVER_TIMEOUT   单张封面超时毫秒，默认 7000
+//  WFM_COVER_MAX_BYTES 允许内联的单张封面最大字节数，默认 262144（超限时保留原 URL 防返回体过大）
+//  WFM_BANNER_POSTER   轮播横幅图换详情页竖版海报，默认 1（0 关闭）
 //  AUTO_LINE          全局通用自动优选总开关：设 0 可批量关闭本仓库所有自动优选脚本（WFM_AUTO_LINE 单源设置优先）
 //  WFM_AUTO_LINE      自动优选线路，默认 1（精简为「自动优选 + 大陆专用」并自动跳最快可用线路；设 0 恢复全部原始线路）
 //  WFM_RACE_TIMEOUT   自动优选竞速总超时毫秒，默认 12000（超时自动回退大陆专用等备选线路）
@@ -32,7 +37,7 @@ try {
   OmniBox = require('omnibox_sdk');
 } catch (_) {
   OmniBox = {
-    log(l, m) { console.log(`[${l}] ${m}`); },
+    log(l, m) { try { process.stderr.write(`[${l}] ${m}\n`); } catch (_) {} },
     getCache() { return null; },
     setCache() { return Promise.resolve(); },
     deleteCache() { return Promise.resolve(); },
@@ -448,19 +453,19 @@ async function initImgHost() {
       const isIpHost = (h) => { try { return /^\d{1,3}(\.\d{1,3}){3}$/.test(new URL(h).hostname); } catch (_) { return false; } };
       const cachedIsIp = isIpHost(cached.host);
       const domCandidate = (cached.hosts || []).find((h) => h && !isIpHost(h));
-      if (cachedIsIp && domCandidate) {
-        ACTIVE_IMG_HOST = domCandidate;
-        logI(`[img] 缓存为IP图床，改选域名形式=${domCandidate}`);
+      const probeHost = !cachedIsIp ? cached.host : (domCandidate || cached.host);
+      const aliveMs = await headImgHost(probeHost);
+      if (aliveMs > 0) {
+        ACTIVE_IMG_HOST = probeHost;
+        logI(`[img] 命中缓存封面域名=${ACTIVE_IMG_HOST}（实测可达 ${aliveMs}ms）`);
         return ACTIVE_IMG_HOST;
       }
-      ACTIVE_IMG_HOST = cached.host;
-      logI(`[img] 命中缓存封面域名=${ACTIVE_IMG_HOST}`);
-      return ACTIVE_IMG_HOST;
+      logI(`[img] 缓存封面域名不可达，重新探测: ${probeHost}`);
     }
     // rdul.js 在静态域名上，无需 850 cookie
     const res = await httpRequestRaw('https://vf.jzxjlj.com/vod_pc_static_ncat/js/rdul.js?ver=aabdssds', { timeout: 6000 });
     const found = parseRdulHosts(res.body);
-    let hosts = found.length ? found : DEFAULT_IMG_HOSTS.slice();
+    let hosts = Array.from(new Set([...(found.length ? found : []), ...DEFAULT_IMG_HOSTS, ACTIVE_IMG_HOST].filter(Boolean)));
     logI(`[img] rdul.js 解析资源域名=${JSON.stringify(hosts)} status=${res.statusCode}`);
     if (hosts.length > 1) {
       const times = await Promise.all(hosts.map(headImgHost));
@@ -498,7 +503,8 @@ function mapImageUrl(c, base) {
   try {
     const u = new URL(abs);
     const isSiteImg = /^\/vod1\//i.test(u.pathname) && u.hostname === new URL(SITE_API).hostname;
-    if (isSiteImg || (raw.startsWith('/vod1/') && !/^https?:/i.test(raw))) {
+    const isVresImg = /^\/vod1\//i.test(u.pathname) && /^vres\./i.test(u.hostname);
+    if (isSiteImg || isVresImg || (raw.startsWith('/vod1/') && !/^https?:/i.test(raw))) {
       return ACTIVE_IMG_HOST.replace(/\/+$/, '') + u.pathname + u.search;
     }
   } catch (_) {}
@@ -1163,6 +1169,183 @@ async function resolvePlayPage(pageUrl, label) {
   return { media, pageUrl: res.finalUrl || pageUrl, body: res.body };
 }
 
+// ============================== 封面下载与内联 ==============================
+const COVER_INLINE_ON = String(process.env.WFM_COVER_INLINE || '1').trim() !== '0';
+const COVER_CONCURRENCY = Math.max(2, Number(process.env.WFM_COVER_CONCURRENCY || 10) || 10);
+const COVER_TIMEOUT = Math.max(2000, Number(process.env.WFM_COVER_TIMEOUT || 7000) || 7000);
+const COVER_MAX_BYTES = Math.max(32768, Number(process.env.WFM_COVER_MAX_BYTES || 262144) || 262144);
+const BANNER_POSTER_ON = String(process.env.WFM_BANNER_POSTER || '1').trim() !== '0';
+const coverInlineCache = new Map(); // url -> { val, at }（成功 data: URI 缓存 30min）
+const coverInflight = new Map();    // url -> Promise<string|null>（并发去重，同一图只拉一次）
+
+function sniffCoverMime(buf) {
+  if (!buf || buf.length < 16) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf.slice(0, 4).toString('latin1') === 'RIFF' && buf.slice(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return '';
+}
+
+function fetchCoverBinary(urlStr, timeoutMs, maxBytes, redirectCount) {
+  const red = redirectCount || 0;
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(urlStr); } catch (_) { return resolve(null); }
+    const mod = u.protocol === 'http:' ? http : https;
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const req = mod.request({
+      protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search, method: 'GET', timeout: timeoutMs || COVER_TIMEOUT,
+      rejectUnauthorized: false, servername: u.hostname,
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Connection': 'close',
+      },
+    }, (res) => {
+      const st = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(st) && res.headers.location && red < 5) {
+        res.resume();
+        const next = new URL(res.headers.location, urlStr).href;
+        return fetchCoverBinary(next, timeoutMs, maxBytes, red + 1).then(finish, () => finish(null));
+      }
+      const chunks = [];
+      let size = 0;
+      res.on('data', (d) => {
+        size += d.length;
+        if (size > maxBytes) { res.destroy(); finish(null); return; }
+        chunks.push(d);
+      });
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        if (st !== 200) return finish(null);
+        const mime = sniffCoverMime(buf);
+        if (!mime) return finish(null);
+        finish({ buf, mime });
+      });
+      res.on('error', () => finish(null));
+    });
+    req.on('timeout', () => { req.destroy(); finish(null); });
+    req.on('error', () => finish(null));
+    req.end();
+  });
+}
+
+function coverCandidateUrls(rawUrl) {
+  const out = [String(rawUrl)];
+  try {
+    const u = new URL(rawUrl);
+    if (/^\/vod1\//i.test(u.pathname)) {
+      const hosts = [ACTIVE_IMG_HOST, ...DEFAULT_IMG_HOSTS].filter(Boolean);
+      for (const h of hosts) out.push(h.replace(/\/+$/, '') + u.pathname + u.search);
+    }
+  } catch (_) {}
+  return Array.from(new Set(out));
+}
+
+function inlineOneCover(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || raw.indexOf('data:') === 0) return Promise.resolve(raw || null);
+  if (!COVER_INLINE_ON) return Promise.resolve(null);
+  const hit = coverInlineCache.get(raw);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return Promise.resolve(hit.val);
+  if (coverInflight.has(raw)) return coverInflight.get(raw);
+  const p = (async () => {
+    const cands = coverCandidateUrls(raw);
+    for (let i = 0; i < cands.length; i++) {
+      const r = await fetchCoverBinary(cands[i], COVER_TIMEOUT, COVER_MAX_BYTES, 0);
+      if (r && r.buf && r.buf.length) {
+        const dataUri = `data:${r.mime};base64,${r.buf.toString('base64')}`;
+        coverInlineCache.set(raw, { val: dataUri, at: Date.now() });
+        if (coverInlineCache.size > 600) {
+          const firstKey = coverInlineCache.keys().next().value;
+          coverInlineCache.delete(firstKey);
+        }
+        return dataUri;
+      }
+    }
+    return null;
+  })().finally(() => { coverInflight.delete(raw); });
+  coverInflight.set(raw, p);
+  return p;
+}
+
+async function mapLimit(items, limit, worker) {
+  const list = items.slice();
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, list.length || 1) }, async () => {
+    while (idx < list.length) {
+      const cur = list[idx++];
+      await worker(cur);
+    }
+  });
+  await Promise.all(runners);
+}
+
+// 轮播大图（upload/ 常为 3360x1080 1MB 横幅）换用详情页竖版海报（cover/ 通常仅 20KB），
+// 避免内联超大横幅撑爆 home 返回体。详情 HTML 本身有缓存，多次调用几乎零成本。
+async function replaceBannerWithPoster(list, method) {
+  if (!BANNER_POSTER_ON || !Array.isArray(list)) return 0;
+  const targets = list.filter((v) => v && v.vod_pic && /\/vod1\/vod\/upload\//i.test(v.vod_pic) && !v.__posterChecked).slice(0, 24);
+  if (!targets.length) return 0;
+  let replaced = 0;
+  const work = mapLimit(targets, 8, async (v) => {
+    try {
+      const vid = String(v.vod_id || '');
+      if (!vid) { v.__posterChecked = true; return; }
+      const res = await fetchHtml(`/detail/${encodeURIComponent(vid)}.html`, `poster:${vid}`, CACHE_TTL);
+      const t = String(res.body || '');
+      const m = t.match(/<div class="detail-pic"[^>]*>([\s\S]*?)<\/div>/i);
+      const pic = m ? pickImage(m[1], res.finalUrl || SITE_API) : '';
+      if (pic && !/\/vod1\/vod\/upload\//i.test(pic)) { v.vod_pic = pic; replaced++; }
+    } catch (_) {}
+    v.__posterChecked = true;
+  });
+  await Promise.race([work, new Promise((r) => setTimeout(r, 4500))]);
+  targets.forEach((v) => { delete v.__posterChecked; });
+  return replaced;
+}
+
+async function prepareListCovers(list, method) {
+  if (!Array.isArray(list) || !list.length) return list;
+  const t0 = Date.now();
+  try { await initImgHost(); } catch (_) {}
+  if (!COVER_INLINE_ON) return list;
+  await replaceBannerWithPoster(list, method);
+  const uniq = [];
+  const seen = new Set();
+  list.forEach((v) => {
+    const p = v && v.vod_pic;
+    if (p && p.indexOf('data:') !== 0 && !seen.has(p)) { seen.add(p); uniq.push(p); }
+  });
+  const results = new Map();
+  await mapLimit(uniq, COVER_CONCURRENCY, async (url) => {
+    results.set(url, await inlineOneCover(url));
+  });
+  let ok = 0;
+  list.forEach((v) => {
+    if (!v || !v.vod_pic || v.vod_pic.indexOf('data:') === 0) { if (v && v.vod_pic) ok++; return; }
+    const r = results.get(v.vod_pic);
+    if (r) { v.vod_pic = r; ok++; }
+  });
+  logI(`[img] ${method} 封面内联 ok=${ok}/${list.length} 唯一=${uniq.length} 耗时=${Date.now() - t0}ms`);
+  return list;
+}
+
+async function inlineSingleItemCover(vod) {
+  if (!vod) return;
+  if (!COVER_INLINE_ON) return;
+  try { await initImgHost(); } catch (_) {}
+  const t0 = Date.now();
+  const origPic = vod.vod_pic || '';
+  // detail 里若 vod_pic 是轮播横幅则尽量换封面图：先试当前 pic（海报通常很小直接内联成功）
+  const r = await inlineOneCover(origPic);
+  if (r) { vod.vod_pic = r; logI(`[img] detail 封面内联成功 ${Date.now() - t0}ms`); return; }
+  logI(`[img] detail 封面内联未完成，保留原 URL ${origPic.slice(0, 80)}`);
+}
+
 // ============================== 五个 handler ==============================
 async function home(params, context) {
   const from = (context && context.from) || 'web';
@@ -1171,8 +1354,10 @@ async function home(params, context) {
     await initImgHost();
     const res = await fetchHtml('/', 'home', CACHE_TTL);
     const list = parseHomeList(res.body, res.finalUrl || SITE_API);
+    const coverTask = prepareListCovers(list, 'home');
     const filterPromises = CLASS_LIST.map((c) => getFilterRowsCached(c.type_id).catch((e) => { logE(`[home] filters ${c.type_id} 失败: ${e.message}`); return []; }));
     const rows = await Promise.all(filterPromises);
+    await coverTask;
     const filters = {};
     CLASS_LIST.forEach((c, i) => Object.assign(filters, buildFiltersFromRows(rows[i], c.type_id)));
     logI(`[home] 返回 class=${CLASS_LIST.length} list=${list.length} filters分类数=${Object.keys(filters).length} from=${from}`);
@@ -1197,6 +1382,7 @@ async function category(params, context) {
     logI(`[category] 最终 filters=${JSON.stringify(f)} finalUrl=${SITE_API}${path}`);
     const res = await fetchHtml(path, `category:${categoryId}:${page}`, CACHE_TTL);
     const list = parseVodCards(res.body, res.finalUrl || SITE_API, `category:${categoryId}:${page}`);
+    await prepareListCovers(list, 'category');
     const pagecount = parsePageCount(res.body, page);
     logI(`[category] 返回 page=${page} pagecount=${pagecount} total=${list.length} list=${list.length}`);
     return { page, pagecount, total: list.length, list };
@@ -1230,7 +1416,17 @@ async function detail(params, context) {
     if (!res.body) { logE(`[detail] 详情 HTML 为空 videoId=${videoId}`); return { list: [] }; }
     const vod = parseDetailMeta(res.body, videoId, res.finalUrl || SITE_API);
     const sources = parseDetailSources(res.body, res.finalUrl || SITE_API);
+    const sitePic = vod.vod_pic;
     await enrichDetail(videoId, vod, sources);
+    // 优先内联最终封面（含刮削 poster）；若外链刮削图拉不动，回退内联网站自带封面
+    const enrichedPic = vod.vod_pic || '';
+    if (enrichedPic && enrichedPic !== sitePic) {
+      const r = await inlineOneCover(enrichedPic);
+      if (r) vod.vod_pic = r;
+      else if (sitePic) { const r2 = await inlineOneCover(sitePic); vod.vod_pic = r2 || sitePic; }
+    } else {
+      await inlineSingleItemCover(vod);
+    }
     const rawPlaySources = buildSourcesForHost(videoId, sources);
     const playSources = compactAutoSources(videoId, path, rawPlaySources);
     const epTotal = playSources.reduce((n, s) => n + s.episodes.length, 0);
@@ -1294,6 +1490,7 @@ async function search(params, context) {
         total = parseSearchTotal(res.body);
       }
     }
+    await prepareListCovers(list, 'search');
     const pagecount = parseSearchPageCount(res.body, page, total);
     logI(`[search] 返回 keyword=${keyword} servedKeyword=${parseSearchKeyword(res.body) || keyword} page=${page} pagecount=${pagecount} total=${total} list=${list.length} token=${token ? '有' : '无'}`);
     return { page, pagecount, total, list };
