@@ -1,6 +1,6 @@
 /**
  * @name 搜剧AI
- * @version 1.1.1
+ * @version 1.1.2
  * @description OmniBox Spider for bpzhe.com / souju.ai（搜剧AI，React SPA /v1 JSON API）；修复获取不到数据：优先非 CloudFront 的 souju.ai 镜像池（避开宿主网络到 CloudFront 拦截）+原生 https 与 OmniBox.request 双通道、自动从线上 movie-card-runtime chunk 刷新签名版本；全通道失败时抛出带各通道具体错误码/状态码的 __fatal 异常（不再假报“执行成功 0 条”）；home/category/search 走 /v1/browse/catalog，detail 走 /v1/catalog/{id}；默认启用「自动优选」线路：每次播放并发竞速实测各线路 m3u8 最快可用者并跳转，另保留少量备选线路（SOUJIAI_AUTO_LINE=0 恢复全部线路）；跳过 resolve_ticket 等级锁，全锁时回落播放页 parse:1
  */
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/搜剧AI.js
@@ -213,6 +213,7 @@ async function apiGet(path, params, label) {
   const errs = [];
   let sawAuthOrServerErr = false;
   let sawBusiness4xx = false;
+  let sawGeoBlock = false;
 
   for (let round = 0; round < 2; round++) {
     const bases = orderedBases();
@@ -246,7 +247,9 @@ async function apiGet(path, params, label) {
           log("error", (label || path) + " " + att.name + " JSON 解析失败 " + String(body || "").slice(0, 120));
           continue;
         }
-        errs.push(att.name + "@" + hostLabel + ":HTTP" + st + (st === 401 || st === 403 ? "(" + String(body || "").slice(0, 40).replace(/[\r\n{}"]/g, "") + ")" : ""));
+        const geoBlocked = st === 403 && /unavailable from your region|block access from your country/i.test(String(body || ""));
+        if (geoBlocked) sawGeoBlock = true;
+        errs.push(att.name + "@" + hostLabel + ":" + (geoBlocked ? "地区封禁(403)" : "HTTP" + st + (st === 401 || st === 403 ? "(" + String(body || "").slice(0, 40).replace(/[\r\n{}"]/g, "") + ")" : "")));
         log("warn", (label || path) + " " + att.name + "@" + hostLabel + " HTTP " + st + " " + String(body || "").slice(0, 120));
         if (st === 401 || st === 403 || st === 408 || st === 429 || (st >= 500)) sawAuthOrServerErr = true;
         if (st >= 400 && st < 500 && st !== 401 && st !== 403 && st !== 408 && st !== 429) sawBusiness4xx = true;
@@ -263,7 +266,8 @@ async function apiGet(path, params, label) {
     return null;
   }
   const trail = errs.slice(0, 10).join(" | ").slice(0, 680);
-  const fatalErr = new Error("搜剧AI 接口请求失败(" + (label || path) + ")：" + (trail || "无可用通道"));
+  const geoHint = sawGeoBlock ? "【该站封禁境外 IP，请将 souju.ai / bpzhe.com 设为直连（不走国外代理/翻墙节点）】" : "";
+  const fatalErr = new Error(geoHint + "搜剧AI 接口请求失败(" + (label || path) + ")：" + (trail || "无可用通道"));
   fatalErr.__fatal = true;
   log("error", fatalErr.message);
   throw fatalErr;
