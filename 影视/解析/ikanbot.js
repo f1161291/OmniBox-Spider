@@ -1,6 +1,6 @@
 // @name 爱看机器人
-// @version 1.0.7
-// @description 爱看机器人 ikanbot.com 采集源（OmniBox Spider）：首页/分类/榜单/搜索 + /api/getResN 线路接口 + get_tks 令牌还原 + 电影/剧集分集 + 页面级缓存 + 多基址容灾
+// @version 1.1.0
+// @description 爱看机器人 ikanbot.com 采集源（OmniBox Spider）：首页/分类/榜单/搜索 + /api/getResN 线路接口 + get_tks 令牌还原 + 电影/剧集分集 + 页面级缓存 + 多基址容灾 + 自动优选线路（精简为自动优选+备选，跨线按集号对齐并发实测 m3u8 跳最快可用者，死链自动跳过）
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/ikanbot.js
 //
 // 【环境变量】
@@ -617,6 +617,138 @@ async function search(params, context) {
   }
 }
 
+
+/* ================= 自动优选线路（IKANBOT_AUTO_LINE=0 关闭） ================= */
+function isAutoLineOn() { return String(process.env.IKANBOT_AUTO_LINE || '1').trim() !== '0'; }
+const AUTO_RACE_TIMEOUT = Number(process.env.IKANBOT_RACE_TIMEOUT || 9000) || 9000;
+const ikanBestLineMem = new Map(); // videoId -> { line, at }
+
+function ikaEpNum(name, fallbackIndex) {
+  const m = /(\d+)/.exec(String(name || ''));
+  return m ? parseInt(m[1], 10) : -1;
+}
+
+function probeIkaM3u8(url, timeoutMs, redCount) {
+  const red = redCount || 0;
+  return new Promise((resolve) => {
+    try {
+      if (!/^https?:\/\//i.test(String(url || ''))) return resolve(null);
+      const U = new URL(url);
+      const mod = U.protocol === 'http:' ? http : https;
+      let settled = false;
+      const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const req = mod.request(U, {
+        method: 'GET',
+        timeout: timeoutMs || 5000,
+        rejectUnauthorized: false,
+        headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' }
+      }, (res) => {
+        const st = res.statusCode || 0;
+        if (st >= 300 && st < 400 && res.headers.location && red < 5) {
+          res.resume();
+          const next = new URL(res.headers.location, url).toString();
+          probeIkaM3u8(next, timeoutMs, red + 1).then(finish, () => finish(null));
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          if (size < 262144) chunks.push(c);
+          size += c.length;
+          if (size >= 262144) { res.destroy(); }
+        });
+        const check = () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          if (st === 200 && body.indexOf('#EXTM3U') >= 0) {
+            finish({ url: url, acao: String(res.headers['access-control-allow-origin'] || '') });
+          } else finish(null);
+        };
+        res.on('end', check);
+        res.on('close', check);
+        res.on('error', () => finish(null));
+      });
+      req.on('timeout', () => { req.destroy(); finish(null); });
+      req.on('error', () => finish(null));
+      req.end();
+    } catch (_) { resolve(null); }
+  });
+}
+
+function compactIkanbotSources(videoId, sources) {
+  if (!isAutoLineOn() || !Array.isArray(sources) || sources.length <= 1) return sources;
+  const pool = sources.filter((l) => (l.episodes || []).length > 0);
+  if (pool.length <= 1) return pool;
+  const refLine = pool.slice().sort((a, b) => b.episodes.length - a.episodes.length)[0];
+  const mem = ikanBestLineMem.get(String(videoId));
+  const remembered = mem && Date.now() - mem.at < 30 * 60 * 1000 ? mem.line : '';
+  const backupLine = pool.find((l) => l.name === remembered) || pool[0];
+  const keepBackup = String(process.env.IKANBOT_KEEP_BACKUP || '1').trim() !== '0';
+
+  const autoEps = refLine.episodes.map((ep, ei) => {
+    const n = ikaEpNum(ep.name, ei) > 0 ? ikaEpNum(ep.name, ei) : ei + 1;
+    const fbEp = (backupLine.episodes.length === refLine.episodes.length && backupLine.episodes[ei])
+      || (n > 0 && backupLine.episodes.find((x, xi) => { const xn = ikaEpNum(x.name, xi); return xn > 0 && xn === n; }))
+      || ep;
+    const payload = Buffer.from(JSON.stringify({ v: String(videoId), n, ei, f: fbEp.playId })).toString('base64');
+    return { name: ep.name, playId: 'ika:' + payload, _lineId: ep._lineId || '', _flag: ep._flag || '' };
+  });
+  const out = [{ name: '自动优选', episodes: autoEps }];
+  if (keepBackup) out.push({ name: backupLine.name, episodes: backupLine.episodes });
+  return out;
+}
+
+function findIkaEpisodeOnLine(line, n, ei, refCount) {
+  const eps = (line && line.episodes) || [];
+  if (!eps.length) return null;
+  const byNum = eps.find((e, i) => { const v = ikaEpNum(e.name, i); return v > 0 && v === n; });
+  if (byNum) return byNum;
+  if (eps.length === refCount && eps[ei]) return eps[ei];
+  return null;
+}
+
+async function pickIkanbotBestLine(meta) {
+  const videoId = String(meta.v || '');
+  const n = Number(meta.n) || Number(meta.ei) + 1;
+  const ei = Number(meta.ei) || 0;
+  if (!videoId) return null;
+  const { sources } = await fetchLineSources(videoId); // 实时重取 token 与 m3u8（不缓存 getResN）
+  const lines = (sources || []).filter((l) => (l.episodes || []).length > 0);
+  if (!lines.length) return null;
+  const refCount = Math.max(...lines.map((l) => l.episodes.length));
+  const mem = ikanBestLineMem.get(videoId);
+  const remembered = mem && Date.now() - mem.at < 30 * 60 * 1000 ? mem.line : '';
+  const ordered = lines.slice().sort((a, b) => (a.name === remembered ? 0 : 1) - (b.name === remembered ? 0 : 1));
+  logI(`[play] 自动优选竞速 videoId=${videoId} n=${n} ei=${ei} 候选=${ordered.map((l) => l.name).join('/')}`);
+
+  return await new Promise((resolve) => {
+    let idx = 0, active = 0, done = false;
+    const timer = setTimeout(() => { done = true; resolve(null); }, AUTO_RACE_TIMEOUT);
+    const finish = (val) => { if (done) return; done = true; clearTimeout(timer); resolve(val); };
+    const pump = () => {
+      if (done) return;
+      if (idx >= ordered.length && active === 0) { finish(null); return; }
+      while (!done && active < 12 && idx < ordered.length) {
+        const line = ordered[idx++];
+        const epObj = findIkaEpisodeOnLine(line, n, ei, refCount);
+        if (!epObj) continue;
+        active++;
+        probeIkaM3u8(epObj.playId, 5000, 0)
+          .then((r) => {
+            active--;
+            if (done) return;
+            if (r) {
+              ikanBestLineMem.set(videoId, { line: line.name, at: Date.now() });
+              logI(`[play] 自动优选命中 ${line.name} ${r.url.slice(0, 100)}`);
+              finish({ lineName: line.name, url: r.url, acao: r.acao });
+            } else pump();
+          })
+          .catch(() => { active--; pump(); });
+      }
+    };
+    pump();
+  });
+}
+
 async function detail(params, context) {
   const from = (context && context.from) || 'web';
   logI(`[detail] 入口参数=${JSON.stringify(params || {})} from=${from}`);
@@ -646,12 +778,13 @@ async function detail(params, context) {
       vod_actor: meta.actor,
       vod_remarks: sources.length ? `${sources.length}条线路` : '',
       type_name: Number(meta.mtype) === 2 ? '剧集' : '电影',
-      vod_play_sources: sources
+      vod_play_sources: compactIkanbotSources(videoId, sources)
     };
     // 兼容部分宿主仍读旧字段
-    if (sources.length) {
-      vod.vod_play_from = sources.map(s => s.name).join('$$$');
-      vod.vod_play_url = sources.map(s => s.episodes.map(e => `${e.name}$${e.playId}`).join('#')).join('$$$');
+    const outSources = vod.vod_play_sources;
+    if (outSources.length) {
+      vod.vod_play_from = outSources.map(s => s.name).join('$$$');
+      vod.vod_play_url = outSources.map(s => s.episodes.map(e => `${e.name}$${e.playId}`).join('#')).join('$$$');
     }
     logI(`[detail] ${videoId} "${vod.vod_name}" 线路=${sources.length} 分集=${sources.reduce((n, s) => n + s.episodes.length, 0)} apiState=${apiState}`);
     return { list: [vod] };
@@ -674,6 +807,21 @@ async function play(params, context) {
       Origin: HOSTS[PREFERRED],
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
     };
+    // 自动优选：实时拉取所有线路当前有效 m3u8，并发实测返回最快可用直链
+    if (playId.indexOf('ika:') === 0) {
+      let info = null;
+      try { info = JSON.parse(Buffer.from(playId.slice(4), 'base64').toString('utf8')); } catch (_) {}
+      if (info && info.v) {
+        try {
+          const win = await pickIkanbotBestLine(info);
+          if (win && win.url) {
+            const directHeader = (win.acao && win.acao !== '*') ? { 'User-Agent': USER_AGENT, Referer: win.url } : {};
+            return { urls: [{ name: win.lineName, url: win.url }], flag: win.lineName, header: directHeader, parse: 0 };
+          }
+        } catch (e) { logI(`[play] 自动优选异常: ${e.message}`); }
+        if (info.f) playId = String(info.f); // 竞速失败回退该集备选线路直链
+      }
+    }
     // 主链路：detail 传出的 playId 本身就是 m3u8 直链，直接 parse=0 返回。
     if (/^https?:\/\//i.test(playId)) {
       const isMedia = /\.(m3u8|mp4)(\?|$)/i.test(playId);
