@@ -1,8 +1,8 @@
 // @name 毒舌03
 // @author 梦
-// @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放
+// @description 影视站：https://www.dushe03.com/ ，支持首页、分类、详情、搜索与播放；封面原图床 vres.jzxjlj.com 域名失效，改为自动发现可用图床并解密/内联 data:image 保证封面显示
 // @dependencies cheerio
-// @version 1.1.0
+// @version 1.1.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/毒舌03.js
 
 const OmniBox = require("omnibox_sdk");
@@ -28,7 +28,27 @@ const CATEGORY_CONFIG = [
 
 const CLASS_LIST = CATEGORY_CONFIG.map((item) => ({ type_id: item.id, type_name: item.name }));
 const CATEGORY_SHOW_PATH = Object.fromEntries(CATEGORY_CONFIG.map((item) => [item.id, `/show/${item.id}------.html`]));
-const STATIC_HOST = process.env.DUSHE03_STATIC_HOST || "https://vres.jzxjlj.com";
+const DEFAULT_PIC_HOSTS = ["https://103.39.111.180:51050", "https://vres.jzxjlj.com"];
+const RESOURCE_CHECKER_URL = process.env.DUSHE03_RESOURCE_CHECKER || "https://vf.jzxjlj.com/vod_pc_static_dsdy/js/resourceDomainChecker.js";
+let dynamicPicHosts = [];
+let picHostStats = new Map(); // host -> { ok: number, fail: number, score: number }
+function getPicHosts() {
+  const out = [];
+  const add = (u) => {
+    const v = String(u || "").trim().replace(/\/+$/, "");
+    if (v && /^https?:\/\//i.test(v) && !out.includes(v)) out.push(v);
+  };
+  if (process.env.DUSHE03_STATIC_HOST) add(process.env.DUSHE03_STATIC_HOST);
+  String(process.env.DUSHE03_PIC_HOSTS || "").split(",").forEach(add);
+  dynamicPicHosts.forEach(add);
+  DEFAULT_PIC_HOSTS.forEach(add);
+  return out.slice().sort((a, b) => {
+    const sa = (picHostStats.get(a) || { score: 0 }).score;
+    const sb = (picHostStats.get(b) || { score: 0 }).score;
+    return sb - sa;
+  });
+}
+const STATIC_HOST = process.env.DUSHE03_STATIC_HOST || DEFAULT_PIC_HOSTS[0];
 const PIC_HEADERS = {
   Referer: `${BASE_URL}/`,
   Origin: BASE_URL,
@@ -294,6 +314,146 @@ async function getCachedText(cacheKey, ttl, producer) {
   return text;
 }
 
+function fetchImageBuffer(url, timeoutMs = 8000, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    const mod = u.protocol === "https:" ? require("https") : require("http");
+    const req = mod.request(u, {
+      method: "GET",
+      rejectUnauthorized: false,
+      headers: {
+        "User-Agent": UA,
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        Referer: `${BASE_URL}/`,
+      },
+    }, (res) => {
+      const st = Number(res.statusCode || 0);
+      if (st >= 300 && st < 400 && res.headers.location && redirects < 4) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, url).toString();
+        resolve(fetchImageBuffer(nextUrl, timeoutMs, redirects + 1));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total > 6 * 1024 * 1024) { req.destroy(new Error("image too large")); return; }
+        chunks.push(c);
+      });
+      res.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        if (st !== 200) { reject(new Error(`HTTP ${st} (${buf.length}B)`)); return; }
+        resolve({ buf, ct: String(res.headers["content-type"] || "") });
+      });
+      res.on("error", reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("cover timeout")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function sniffPicMime(buf, ct = "") {
+  if (!buf || buf.length < 16) return "";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (buf.slice(0, 4).toString() === "RIFF" && buf.slice(8, 12).toString() === "WEBP") return "image/webp";
+  if (buf.slice(0, 3).toString() === "GIF") return "image/gif";
+  if (/^image\/(jpeg|png|webp|gif)/i.test(ct) && buf.slice(0, 5).toString().trim() !== "<!DOC") {
+    const m = ct.match(/^image\/(jpeg|png|webp|gif)/i);
+    return `image/${m[1].toLowerCase()}`;
+  }
+  return "";
+}
+
+async function discoverPicHosts() {
+  try {
+    const js = await fetchImageBuffer(RESOURCE_CHECKER_URL, 8000);
+    const text = js.buf.toString("utf8");
+    const found = [];
+    for (const m of text.matchAll(/"(https?:\/\/[^"\s]+)"/g)) {
+      const u = m[1].replace(/\/+$/, "");
+      if (/\.js$/i.test(u) || u.includes("vf.jzxjlj.com") || found.includes(u)) continue;
+      found.push(u);
+    }
+    if (found.length) dynamicPicHosts = found;
+  } catch (_) {}
+}
+
+const coverDataCache = new Map();
+
+async function resolveCoverDataUrl(rawPic) {
+  const raw = String(rawPic || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("data:image/")) return raw;
+  let pathWithQuery = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    try { const u = new URL(raw); pathWithQuery = `${u.pathname}${u.search}`; } catch (_) { return raw; }
+  }
+  if (!pathWithQuery.startsWith("/")) return raw;
+  if (!/\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(pathWithQuery)) return raw;
+  if (coverDataCache.has(pathWithQuery)) return coverDataCache.get(pathWithQuery);
+
+  const cacheKey = `dushe03:cover:v1:${crypto.createHash("md5").update(pathWithQuery).digest("hex")}`;
+  try {
+    const cached = await OmniBox.getCache(cacheKey);
+    if (cached && String(cached).startsWith("data:image/")) {
+      coverDataCache.set(pathWithQuery, String(cached));
+      return String(cached);
+    }
+  } catch (_) {}
+
+  const hosts = getPicHosts();
+  const candidates = [];
+  for (const h of hosts) candidates.push(`${h}${pathWithQuery}`);
+  // 兜底：原站直连（有时主站也代理 /vod1/）
+  candidates.push(`${BASE_URL}${pathWithQuery}`);
+
+  for (const u of candidates) {
+    const h = (() => { try { return new URL(u).origin; } catch (_) { return u; } })();
+    try {
+      const { buf, ct } = await fetchImageBuffer(u, 8000);
+      const mime = sniffPicMime(buf, ct);
+      if (mime && buf.length >= 512) {
+        const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
+        const prev = picHostStats.get(h) || { ok: 0, fail: 0, score: 0 };
+        prev.ok += 1;
+        prev.score = prev.ok * 2 - prev.fail;
+        picHostStats.set(h, prev);
+        coverDataCache.set(pathWithQuery, dataUrl);
+        try { await OmniBox.setCache(cacheKey, dataUrl, 86400); } catch (_) {}
+        return dataUrl;
+      }
+    } catch (_) {
+      const prev = picHostStats.get(h) || { ok: 0, fail: 0, score: 0 };
+      prev.fail += 1;
+      prev.score = prev.ok * 2 - prev.fail;
+      picHostStats.set(h, prev);
+    }
+  }
+  return raw;
+}
+
+async function resolveCovers(list, methodTag) {
+  const items = Array.isArray(list) ? list : [];
+  const queue = items.filter((it) => it && it.vod_pic);
+  let idx = 0;
+  let inlined = 0;
+  const worker = async () => {
+    while (idx < queue.length) {
+      const it = queue[idx++];
+      const d = await resolveCoverDataUrl(it.vod_pic);
+      if (d && d.startsWith("data:image/")) inlined += 1;
+      if (d) it.vod_pic = d;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, queue.length) }, () => worker()));
+  await OmniBox.log("info", `[毒舌03][cover][${methodTag || ""}] 内联 ${inlined}/${queue.length}`);
+}
+
 function extractYearFromTitle(title) {
   const match = String(title || "").match(/^(.*?)\s*-\s*.*?(\d{4})年最新/);
   return match?.[2] || "";
@@ -545,6 +705,8 @@ async function home() {
         OmniBox.log("info", `[毒舌03][image][home] title=${title} href=${href} picked=${pic} abs=${absUrl(pic)} headers=${JSON.stringify(PIC_HEADERS)} debug=${JSON.stringify(debug)}`);
       },
     }).slice(0, 24);
+    await discoverPicHosts();
+    await resolveCovers(list, "home");
     await OmniBox.log("info", `[毒舌03][home] count=${list.length}`);
     return { class: CLASS_LIST, filters: FILTERS, list };
   } catch (e) {
@@ -572,6 +734,7 @@ async function category(params = {}) {
       },
     });
     const pagecount = parsePageCount(html, page);
+    await resolveCovers(list, "category");
     await OmniBox.log("info", `[毒舌03][category] tid=${tid} page=${page} filters=${JSON.stringify(extend)} url=${url.replace(BASE_URL, "")} count=${list.length} pagecount=${pagecount}`);
     return {
       page,
@@ -604,7 +767,11 @@ async function detail(params = {}) {
         OmniBox.log("info", `[毒舌03][image][detail] title=${title} href=${href} picked=${pic} abs=${absUrl(pic)} headers=${JSON.stringify(PIC_HEADERS)} debug=${JSON.stringify(debug)}`);
       },
     });
-    await OmniBox.log("info", `[毒舌03][detail] vod=${vod.vod_name || vodId} sources=${vod.vod_play_sources?.length || 0}`);
+    if (vod.vod_pic) {
+      const dPic = await resolveCoverDataUrl(vod.vod_pic);
+      if (dPic) vod.vod_pic = dPic;
+    }
+    await OmniBox.log("info", `[毒舌03][detail] vod=${vod.vod_name || vodId} sources=${vod.vod_play_sources?.length || 0} picData=${String(vod.vod_pic || "").startsWith("data:image/")}`);
     return { list: [vod] };
   } catch (e) {
     await OmniBox.log("error", `[毒舌03][detail] failed: ${e.message || e}`);
@@ -625,6 +792,7 @@ async function search(params = {}) {
     const html = await getCachedText(`dushe03:search:${wd}:${page}`, SEARCH_CACHE_TTL, () => requestText(url, { referer: `${BASE_URL}/` }));
     const list = parseSearchList(html);
     const pagecount = parsePageCount(html, page);
+    await resolveCovers(list, "search");
     await OmniBox.log("info", `[毒舌03][search] wd=${wd} page=${page} count=${list.length}`);
     return {
       page,
