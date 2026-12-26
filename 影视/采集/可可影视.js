@@ -1,6 +1,6 @@
 /**
  * @name 可可影视
- * @version 1.0.7
+ * @version 1.1.0
  * @author omnibox-spider
  * @description 可可影视（kkys14.com / kekedy.tv）OmniBox Spider：cdndefend 850 JS 挑战动态解算 + 封面走 RDUL 资源域名（主站 /vod1 图片 850）+ 前台 /channel /show /detail /play /search 全链路 + 实时搜索 t token 二次取词 + live 筛选 href + playSource(xgplayer) 直链解析 + 三段式播放兜底 + 页面级缓存 + 刮削/弹幕/播放记录增强链路
 
@@ -17,6 +17,9 @@
 //  SITE_COOKIE_TTL       JS 挑战 cookie 缓存秒数，默认 1800
 //  SITE_SEARCH_TOKEN_TTL 搜索 t token 缓存秒数，默认 300
 //  SITE_PLAY_MODE        auto | direct | sniff | parse，默认 auto
+//  KKYS_AUTO_LINE        1（默认）精简线路为「自动优选 + 备选」并自动跳最快可用线；0 恢复全部原始线路
+//  KKYS_KEEP_BACKUP      1（默认）保留备选线路，0 只保留「自动优选」
+//  KKYS_RACE_TIMEOUT     自动优选竞速总超时毫秒，默认 10000
 //  SITE_DANMAKU_WAIT_MS  弹幕匹配最长等待毫秒，默认 1200（超时不阻塞启播）
 //  KKYS_IMG_HOST       封面资源域名，默认从站点 rdul.js 动态读取并自动测速选活（可手动覆盖）
 //  KKYS_IMG_HOSTS      逗号分隔的封面资源域名候选（优先于自动发现）
@@ -1252,6 +1255,180 @@ function pushPlayHistory(meta, context, playUrl) {
   } catch (e) { logI(`[play] 播放记录异常: ${e.message}`); }
 }
 
+
+/* ================= 自动优选线路（KKYS_AUTO_LINE=0 关闭） ================= */
+function isAutoLineOn() { return String(process.env.KKYS_AUTO_LINE || '1').trim() !== '0'; }
+const AUTO_RACE_TIMEOUT = Number(process.env.KKYS_RACE_TIMEOUT || 10000) || 10000;
+const kkBestLineMem = new Map();
+
+function kkEpNum(name, fallbackIndex) {
+  const m = /第\s*(\d+)\s*[集话期]|^(\d+)(?:\D|$)/.exec(String(name || ''));
+  if (m) return Number(m[1] || m[2]);
+  const any = /(\d+)/.exec(String(name || ''));
+  return any ? Number(any[1]) : fallbackIndex + 1;
+}
+
+function probeKkM3u8(url, timeoutMs, redCount) {
+  const red = redCount || 0;
+  return new Promise((resolve) => {
+    try {
+      if (!/^https?:\/\//i.test(String(url || ''))) return resolve(null);
+      const U = new URL(url);
+      const mod = U.protocol === 'http:' ? http : https;
+      let settled = false;
+      const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const req = mod.request(U, {
+        method: 'GET', timeout: timeoutMs || 5000, rejectUnauthorized: false,
+        headers: { 'User-Agent': USER_AGENT, 'Accept': '*/*' }
+      }, (res) => {
+        const st = res.statusCode || 0;
+        if (st >= 300 && st < 400 && res.headers.location && red < 5) {
+          res.resume();
+          return probeKkM3u8(new URL(res.headers.location, url).toString(), timeoutMs, red + 1).then(finish, () => finish(null));
+        }
+        const chunks = []; let size = 0;
+        res.on('data', (c) => { if (size < 262144) chunks.push(c); size += c.length; if (size >= 262144) res.destroy(); });
+        const check = () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          if (st === 200 && body.indexOf('#EXTM3U') >= 0) finish({ url: url, acao: String(res.headers['access-control-allow-origin'] || '') });
+          else finish(null);
+        };
+        res.on('end', check); res.on('close', check); res.on('error', () => finish(null));
+      });
+      req.on('timeout', () => { req.destroy(); finish(null); });
+      req.on('error', () => finish(null));
+      req.end();
+    } catch (_) { resolve(null); }
+  });
+}
+
+function compactKkysSources(videoId, playSources) {
+  if (!isAutoLineOn() || !Array.isArray(playSources) || playSources.length <= 1) return playSources;
+  const pool = playSources.filter((l) => (l.episodes || []).length > 0);
+  if (pool.length <= 1) return pool;
+  const refLine = pool.slice().sort((a, b) => b.episodes.length - a.episodes.length)[0];
+  const prefNames = ['大陆专用', '蓝光1', 'SLL线路', 'FF线路', 'HN线路'];
+  const mem = kkBestLineMem.get(String(videoId));
+  const remembered = mem && Date.now() - mem.at < 30 * 60 * 1000 ? mem.line : '';
+  let backupLine = pool.find((l) => l.name === remembered);
+  for (const pn of prefNames) { if (!backupLine && pool.some((l) => l.name === pn)) backupLine = pool.find((l) => l.name === pn); }
+  if (!backupLine) backupLine = pool[0];
+  const keepBackup = String(process.env.KKYS_KEEP_BACKUP || '1').trim() !== '0';
+  const refCount = refLine.episodes.length;
+
+  const autoEps = refLine.episodes.map((ep, ei) => {
+    const n = Number((ep.playId && splitPlayId(ep.playId).meta && splitPlayId(ep.playId).meta.n)) || kkEpNum(ep.name, ei);
+    const fb = (backupLine.episodes.length === refCount && backupLine.episodes[ei])
+      || backupLine.episodes.find((x, xi) => kkEpNum(x._rawName || x.name, xi) === n)
+      || backupLine.episodes[0];
+    const fbMeta = splitPlayId(fb.playId).meta || {};
+    const autoMeta = {
+      ...fbMeta,
+      a: 1, ei, n: n, refCount,
+      e: ep.name || fbMeta.e,
+      v: fbMeta.v || '',
+      sid: String(videoId),
+      fb: fb.playId,
+    };
+    // raw 前缀用兜底线路路径，保证按 ||| 截断的宿主也能拿到可播地址
+    return {
+      ...ep,
+      name: ep.name,
+      playId: fb.raw + '|||' + encodePlayMeta(autoMeta),
+      _rawUrl: fb._rawUrl || fb.raw,
+      _fid: fb._fid || ep._fid,
+    };
+  });
+  const out = [{ name: '自动优选', episodes: autoEps }];
+  if (keepBackup) out.push({ name: backupLine.name, episodes: backupLine.episodes });
+  logI(`[detail] 自动优选精简线路：原 ${playSources.length} 条 → ${out.map((l) => `${l.name}(${l.episodes.length})`).join('|')}`);
+  return out;
+}
+
+function findKkysEpOnLine(line, meta) {
+  const eps = (line && line.episodes) || [];
+  if (!eps.length) return null;
+  if (meta.refCount && eps.length === meta.refCount && eps[meta.ei]) return eps[meta.ei];
+  const n = Number(meta.n);
+  const byNum = eps.find((x, i) => kkEpNum(x.name, i) === n);
+  if (byNum) return byNum;
+  if (meta.e) { const byName = eps.find((x) => x.name === meta.e); if (byName) return byName; }
+  return null;
+}
+
+async function playKkysAuto(meta, params, context, fallbackFn) {
+  const sid = String(meta.sid || '');
+  const danmakuPromise = Promise.race([
+    fetchDanmaku(meta).catch(() => []),
+    sleep(DANMAKU_WAIT_MS).then(() => []),
+  ]);
+  let win = null;
+  try {
+    const res = await fetchHtml(`/detail/${encodeURIComponent(sid)}.html`, `detail:auto:${sid}`, 120);
+    const rawSources = parseDetailSources(res.body, res.finalUrl || SITE_API).filter((l) => l.episodes.length > 0);
+    const mem = kkBestLineMem.get(sid);
+    const remembered = mem && Date.now() - mem.at < 30 * 60 * 1000 ? mem.line : '';
+    const prefOrder = (l) => {
+      if (remembered && l.name === remembered) return 0;
+      if (l.name === '大陆专用') return 1;
+      const p = ['蓝光1', 'SLL线路', 'FF线路', 'HN线路', '蓝光', '蓝光9'].indexOf(l.name);
+      return p >= 0 ? p + 2 : 50;
+    };
+    const ordered = rawSources.slice().sort((a, b) => prefOrder(a) - prefOrder(b));
+    logI(`[play] 自动优选竞速开始 sid=${sid} 集=${meta.n} 候选=${ordered.map((l) => l.name).join('/')}`);
+
+    win = await new Promise((resolve) => {
+      let idx = 0, active = 0, done = false;
+      const timer = setTimeout(() => { done = true; resolve(null); }, AUTO_RACE_TIMEOUT);
+      const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v); };
+      const pump = () => {
+        if (done) return;
+        if (idx >= ordered.length && active === 0) { finish(null); return; }
+        while (!done && active < 8 && idx < ordered.length) {
+          const line = ordered[idx++];
+          const epObj = findKkysEpOnLine(line, meta);
+          if (!epObj || !epObj.url) continue;
+          active++;
+          resolvePlayPage(epObj.url, `auto:${line.name}`)
+            .then((r) => {
+              if (!r || !r.media || !/\.m3u8/i.test(r.media)) { active--; pump(); return null; }
+              return probeKkM3u8(r.media, 5000, 0).then((chk) => ({ line: line.name, ep: epObj, chk }));
+            })
+            .then((w) => {
+              active--;
+              if (done || !w) return;
+              if (w.chk) {
+                kkBestLineMem.set(sid, { line: w.line, at: Date.now() });
+                logI(`[play] 自动优选命中 ${w.line} ${w.chk.url.slice(0, 110)}`);
+                finish({ lineName: w.line, url: w.chk.url, acao: w.chk.acao, epName: w.ep.name });
+              } else pump();
+            })
+            .catch(() => { active--; pump(); });
+        }
+      };
+      pump();
+    });
+  } catch (e) { logE(`[play] 自动优选异常: ${e.message}`); }
+
+  if (win && win.url) {
+    const histMeta = { ...meta, l: win.lineName, e: win.epName || meta.e };
+    pushPlayHistory(histMeta, context, win.url);
+    const danmaku = await danmakuPromise;
+    const header = (!win.acao || win.acao === '*') ? {} : buildHeaders(win.url);
+    return {
+      urls: [{ name: win.lineName, url: win.url }],
+      flag: win.lineName,
+      header,
+      parse: 0,
+      ...(danmaku.length ? { danmaku } : {}),
+    };
+  }
+  logI(`[play] 自动优选未决出可用线路，回退备选原线路`);
+  if (meta.fb) return fallbackFn(meta.fb);
+  return null;
+}
+
+
 // ============================== 五个 handler ==============================
 async function home(params, context) {
   const from = (context && context.from) || 'web';
@@ -1364,7 +1541,7 @@ async function detail(params, context) {
       ep._vodName = vod.vod_name;
       ep._vodPic = vod.vod_pic;
     }));
-    const playSources = buildSourcesForHost(videoId, sources, vod.vod_name);
+    const playSources = compactKkysSources(videoId, buildSourcesForHost(videoId, sources, vod.vod_name));
     const epTotal = playSources.reduce((n, s) => n + s.episodes.length, 0);
     // 兼容旧展示链路
     const vod_play_from = playSources.map((s) => s.name).join('$$$');
@@ -1449,6 +1626,11 @@ async function play(params, context) {
   try {
     const { raw, meta } = splitPlayId(rawPlayId);
     const header = buildHeaders(SITE_API);
+    // 自动优选线路：按集号对齐各线并实测 m3u8，最快可用者胜出；失败回退 meta.fb 走原 play 链路
+    if (meta && meta.a) {
+      const autoRes = await playKkysAuto(meta, params, context, (fbPlayId) => play({ playId: fbPlayId, flag: flag }, context));
+      if (autoRes) return autoRes;
+    }
     // 弹幕并行跑并加超时上限：绝不能让弹幕匹配拖慢启播
     const danmakuPromise = Promise.race([
       fetchDanmaku(meta).catch(() => []),
