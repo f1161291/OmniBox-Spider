@@ -3412,6 +3412,8 @@ require(SCRIPT);
   - 阿福影视：抽出 `parseAfuLines(html,id)`/`compactAfuLines`/`resolveAfuCandidateUrl`（抓 `/yun/id-line-ep.html` 用 `extractPlayerData` 取 `player_data.url`），`playId` 用 `afu|id|n|encodeURIComponent(fbPlayId)`；顺带把头部 fallback `console.log` 改为 `process.stderr.write`。
   - 可可影视：`compactKkysSources` 在 `detail` 里 `buildSourcesForHost` 之后压缩，auto `playId` 用 `fb.raw + '|||' + encodePlayMeta({...fbMeta,a:1,ei,n,refCount,fb:fb.playId})`（保留 `_rawUrl/_fid`）；`play` 在 `splitPlayId` 后拦 `meta.a` → `playKkysAuto`：并行发起 `fetchDanmaku`（`DANMAKU_WAIT_MS` 超时保护），用脚本自带 `fetchHtml`（走 cdndefend 挑战/cookie 逻辑）重取详情，`resolvePlayPage` 只竞速有 `playSource.src` m3u8 的线路（`4K` APP 专属无 src 自动跳过），按 `eps.length===refCount` 优先按下标否则集号/名称对齐；命中后 `pushPlayHistory` 并 `header` 在 ACAO `*` 时给 `{}`。
 - 实测：ikanbot 793963 4 线（其中 2 条 oag7h/myqqdd ENOTFOUND 死链）→ `自动优选(24)|线路1(13)`，ep3 1735ms 命中 `线路3`；718548 两线全死时 2.1s 快速回退原直链。阿福 441544 7 线 → `自动优选|线路1`（死链线路2被跳过），ep1 516ms / ep6 287ms 命中 `线路3`；`AFUYS_RACE_TIMEOUT=1` 正确回退。可可 431957 18 线 → `自动优选(1)|大陆专用(1)`，254ms 命中 `蓝光1`；160 集短剧第 6 集正确对齐命中 `秒播`；`*=0` 恢复 4/7/18 线。commit：ikanbot 707b826334544df2e600e867030afab1dc978c92、阿福 3af3486e038f0b99688942b073b05c23505c1de3、可可 019fd0699cb720f650852537a03441b06d5af760，回读 equal 全 True。
+
+
 ## #182 八个自动优选脚本统一支持全局环境变量 AUTO_LINE
 - 用户 m38966「我希望刚刚改过线路的这几个脚本都能用同一个AUTO_LINE=0 环境变量，方便批量管理」。
 - 共 8 个脚本：`影视/采集/毒舌03.js`(DUSHE03_AUTO_LINE)、`影视/解析/网飞猫.js`(WFM_AUTO_LINE)、`影视/采集/搜剧AI.js`(SOUJIAI_AUTO_LINE)、`影视/采集/奈飞工厂.js`(NFGC_AUTO_LINE)、`影视/影视库/洛雪.js`(LXYY_AUTO_LINE)、`影视/解析/ikanbot.js`(IKANBOT_AUTO_LINE)、`影视/解析/阿福影视.js`(AFUYS_AUTO_LINE)、`影视/采集/可可影视.js`(KKYS_AUTO_LINE)。
@@ -3433,3 +3435,14 @@ require(SCRIPT);
 - 修复（v1.2.1→1.2.2）：新增 `fetchCoverBinary`（原生 https `rejectUnauthorized:false`、跟 3xx、超 `COVER_MAX_BYTES` 直接断流、magic bytes `FFD8FF/PNG/GIF/WEBP` 识别）+ `inlineOneCover`（`coverInflight` Promise 去重 + `coverInlineCache` 30min 缓存，单图依次尝试原 URL / ACTIVE_IMG_HOST / DEFAULT_IMG_HOSTS 的 `/vod1/` 路径）+ `prepareListCovers`（home 与 filter 并发执行、category/search 直接调用；并发 `WFM_COVER_CONCURRENCY` 默认 10）+ `replaceBannerWithPoster`（对 `/upload/` 项并发拉详情页 `div.detail-pic` 竖版海报替换，整轮最多等 4.5s，详情 HTML 走 `fetchHtml` 缓存）+ `detail` 在 `enrichDetail` 后先内联最终 pic（刮削 poster 拉不到时回退内联网站 pic）；`initImgHost` 缓存命中必须 `headImgHost` 实测可达才用，候选池合并 `DEFAULT_IMG_HOSTS` 确保 IP 兜底总在池内；`mapImageUrl` 把 `/vod1/` 绝对地址里的死 `vres.*` 也改写到 `ACTIVE_IMG_HOST`；fallback `OmniBox.log` 改 stderr 不再 `console.log` 污染 stdout。
 - 环境变量：`WFM_COVER_INLINE=1`（0 关闭内联）、`WFM_BANNER_POSTER=1`、`WFM_COVER_CONCURRENCY=10`、`WFM_COVER_TIMEOUT=7000`、`WFM_COVER_MAX_BYTES=262144`。
 - 实测：home 83/83 全部 `data:image/*`（JPEG `ffd8ff` / WebP `524946` 魔数验证）JSON ~3MB、二次调用 2ms；category 18/18 751ms；search 功夫 `servedKeyword=功夫` 18/18 922ms；detail 386221 海报内联成功、`AUTO_LINE` 优选不受影响（80469 是奈飞工厂 id，网飞猫会 404 回首页属正常，别再用它测网飞猫）。commit 推送+Contents 回读 equal True。
+
+## #186 饭搭子影视.js v1.3.0：源站 522 宕机定位 + 多域名池/发布页自动容灾与故障负缓存（2026-12-28）
+- **现象与根因**：用户报「饭搭子影视 加载不出来」。实测 `fdzys.com`/`fdzys.net`/`fdzys666.xyz` 官方发布页 `fff666.xyz`/`fff666.site` 沙箱 TLS 握手成功但 HTTP 0 字节超时，外部 `web_fetch` 均返回 Cloudflare **HTTP 522**（连不上源站）。第三方 Upptime `gujixiaojie/link-status` issue #502（2026-12-18 起 522）仍 open，`laoma528/awesome-zhuiju-free` 2026-12-20 release 标为 `可访问 -> 无法访问`（11 月也曾宕机 7 天后恢复）。结论：源站全球宕机，非脚本解析问题、非地区封禁。
+- **官方发布页与域名规律**：发布页 `https://fff666.xyz`、`https://fff666.site`、`https://fdzys666.xyz`；正文含 `{ url: 'https://...' }` 与 `var SITES = ['...']` 可正则提取最新内容域名；内置内容域池 `fdzys.com`、`fdzys.net`、`fdzys666.xyz`。抓发布页时必须排除发布页自身 origin（`selfOrigin`），防止把发布页域名当内容站。
+- **v1.3.0 实现要点**：
+  - `getHtml` 对 `isSitePageUrl`（匹配已知域名池 + `/^(www\.)?(fdzys|fff666)\d*\./`）走跨域候选池，非本站 URL（CDN m3u8、外部分享页）原逻辑直连不动。
+  - 双泳道并发消费候选队列；后台并行 `discoverPubDomains`（6s 上限，空结果负缓存 120s），发现的新域名 `splice(cursor,0,o)` **插队**优先尝试，不必等旧域名超时耗尽。`ACTIVE_SITE` 记录当前可用源，`buildHeaders`/`playHeaders` Referer、`absUrl` 默认 base 跟随 `ACTIVE_SITE`。
+  - 坏域冷却 300s（`badHostMem` + SDK `fdzys:badhost:<sha>`）；全池失败写 30s 站点故障负缓存 `fdzys:site:down:v1`，死站期间后续 home/category 0ms 快速返回空列表（home 回退返回静态 `filters` 防前端报错），不再叠多层超时。
+  - 删掉原「SDK 8s 超时 → native 15s 超时 → 整轮再重试一遍」叠加（原死站 home 卡 47.2s）；`httpGet` 支持 `options.deadline` 限制 native 回退剩余预算。
+  - `logI`/`logE` 优先调 `OmniBox.log(level, msg)`（保留文件顶部 `_installStdoutGuard` 把 SDK 序列化字符串日志改走 stderr，防污染 runner JSON 响应）；`detail` 入参兼容 `videoId`/`vod_id`/`id`/`ids`；`play` 判断本站 URL 改 `isSitePageUrl`；页面缓存 key 改为 `site+relPath` 使切换域名后缓存仍可共享。
+- **测试方法**：真实死站测超时与故障负缓存（首屏 10.8s、后续 0~1ms）；本地双 HTTP mock 服务（一个模拟内容 SSR、一个模拟独立发布页）验证坏域池切换、发布页发现新域名恢复、多线路详情与 `自动选线`/`parse:0` 播放。第三方源参考 `Aurecod/Film-TV` 的 Hunter 发布页解析逻辑（GitHub code search `"fdzys"` 找）。

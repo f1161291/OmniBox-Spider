@@ -1,16 +1,17 @@
 // @name 饭搭子影视
-// @version 1.2.0
+// @version 1.3.0
 // @author omnibox-spider
-// @description 饭搭子影视（fdzys.com）OmniBox Spider：官网 SSR 首页/分类/搜索/详情，播放页 player_aaaa 解直链；「自动选线」并发探测各线路按直链+实测延时挑最优（可关），支持官方平台页面嗅探/parse=1 兜底
+// @description 饭搭子影视（fdzys.com）OmniBox Spider：多域名池自动容灾+发布页（fff666.xyz 等）动态发现最新域名与坏域冷却切换（v1.3.0，源站换域名/单域宕机自动跟随）、OmniBox.log 面板日志、首屏超时收敛；官网 SSR 首页/分类/搜索/详情，播放页 player_aaaa 解直链；「自动选线」并发探测各线路按直链+实测延时挑最优（可关），支持官方平台页面嗅探/parse=1 兜底
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/饭搭子影视.js
 
 // 【环境变量】站点是 HTML 前台而非 JSON 采集 API，因此站点地址使用 XXX_HOST 风格的 FDZYS_HOST，
 // 不复用 SITE_API（SITE_API 在仓库语义里是采集站 JSON 接口）。
-//  FDZYS_HOST            站点基址，默认 https://fdzys.com
-//  SITE_UA / FDZYS_UA    请求 UA；优先复用已有 SITE_UA
-//  FDZYS_COOKIE          可选站点 Cookie
-//  FDZYS_HTTP_MODE       请求通道 auto|sdk|native，默认 auto（优先 OmniBox.request，失败回退裸 HTTPS）
-//  FDZYS_TIMEOUT         普通页面请求超时毫秒，默认 15000
+//  FDZYS_HOST            手动指定首选站点基址（优先级最高），默认 https://fdzys.com
+//  FDZYS_HOSTS           逗号分隔的站点域名候选池（排在内置池之前）
+//  FDZYS_PUB_PAGES       逗号分隔官方发布页，默认 https://fff666.xyz,https://fff666.site,https://fdzys666.xyz（直连池失败时自动抓最新域名）
+//  FDZYS_TIMEOUT         普通页面请求超时毫秒，默认 8000
+//  FDZYS_HOST_BUDGET     单次页面跨域名切换总预算毫秒，默认 16000
+//  FDZYS_HOST_BAD_TTL    不可达域名冷却秒数，默认 300（冷却期内直接跳过，死站快速返回不再反复卡超时）
 //  FDZYS_CACHE_TTL       页面缓存秒数，默认 300
 //  FDZYS_DETAIL_TTL      详情/播放页缓存秒数，默认 600
 //  FDZYS_FILTER_TTL      筛选定义缓存秒数，默认 1800
@@ -83,10 +84,20 @@ const zlib = require("zlib");
 
 const PREFIX = "[fdzys]";
 const DEFAULT_HOST = "https://fdzys.com";
-const SITE = normalizeHost(process.env.FDZYS_HOST || DEFAULT_HOST);
+const DEFAULT_HOSTS = [DEFAULT_HOST, "https://fdzys.net", "https://fdzys666.xyz"];
+const DEFAULT_PUB_PAGES = ["https://fff666.xyz", "https://fff666.site", "https://fdzys666.xyz"];
+const SITE = normalizeHost(process.env.FDZYS_HOST || DEFAULT_HOSTS[0]);
+let ACTIVE_SITE = SITE;
 const UA = String(process.env.SITE_UA || process.env.FDZYS_UA || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36").trim();
 const COOKIE = String(process.env.FDZYS_COOKIE || "").trim();
-const TIMEOUT = Math.max(3000, Number(process.env.FDZYS_TIMEOUT || 15000) || 15000);
+const TIMEOUT = Math.max(2000, Number(process.env.FDZYS_TIMEOUT || 8000) || 8000);
+const HOST_BUDGET = Math.max(4000, Number(process.env.FDZYS_HOST_BUDGET || 16000) || 16000);
+const BAD_HOST_TTL = Math.max(60, Number(process.env.FDZYS_HOST_BAD_TTL || 300) || 300);
+const PUB_PAGES = String(process.env.FDZYS_PUB_PAGES || "").split(",").map((x) => x.trim()).filter(Boolean);
+const ENV_HOSTS = [
+  ...(process.env.FDZYS_HOST ? [process.env.FDZYS_HOST] : []),
+  ...String(process.env.FDZYS_HOSTS || "").split(","),
+].map((x) => String(x || "").trim()).filter(Boolean);
 const CACHE_TTL = Math.max(30, Number(process.env.FDZYS_CACHE_TTL || 300) || 300);
 const DETAIL_TTL = Math.max(60, Number(process.env.FDZYS_DETAIL_TTL || 600) || 600);
 const FILTER_TTL = Math.max(300, Number(process.env.FDZYS_FILTER_TTL || 1800) || 1800);
@@ -104,13 +115,20 @@ const PICK_MIN_HITS = Math.max(1, Math.min(8, Number(process.env.FDZYS_PICK_MIN_
 const PICK_GRACE = Math.max(0, Number(process.env.FDZYS_PICK_GRACE || 400) || 0);
 const HTTP_MODE = String(process.env.FDZYS_HTTP_MODE || 'auto').trim().toLowerCase();
 
-// runner 用 stdout 传递 JSON 响应；日志全部写 stderr，避免异步日志污染下一集响应。
-function logI(message) {
-  try { process.stderr.write(`[info] ${PREFIX} ${message}\n`); } catch (_) {}
+// 优先写 OmniBox.log 让宿主调试面板可见（stdout 守卫会把 SDK 序列化字符串改走 stderr，不会污染响应 JSON）；
+// SDK 无 log 时回退 stderr。
+function emitLog(level, message) {
+  const text = `${PREFIX} ${message}`;
+  try {
+    if (OmniBox && typeof OmniBox.log === "function") {
+      OmniBox.log(level, text);
+      return;
+    }
+  } catch (_) {}
+  try { _safeStderr(`[${level}] ${text}\n`); } catch (_) {}
 }
-function logE(message) {
-  try { process.stderr.write(`[error] ${PREFIX} ${message}\n`); } catch (_) {}
-}
+function logI(message) { emitLog("info", message); }
+function logE(message) { emitLog("error", message); }
 
 const CLASS_LIST = [
   { type_id: "movie/all", type_name: "电影", key: "movie" },
@@ -138,7 +156,7 @@ function normalizeHost(value) {
   if (!/^https?:\/\//i.test(s)) s = "https://" + s;
   return s;
 }
-function absUrl(href, base = SITE) {
+function absUrl(href, base = ACTIVE_SITE) {
   try { return new URL(String(href || "").trim(), base).href; } catch (_) { return ""; }
 }
 function withTimeout(promise, ms, fallbackValue) {
@@ -272,7 +290,7 @@ function buildHeaders(extra = {}) {
     "Accept": "text/html,application/xhtml+xml,application/json,application/vnd.apple.mpegurl,*/*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     "Accept-Encoding": "gzip, deflate, br",
-    "Referer": SITE + "/",
+    "Referer": ACTIVE_SITE + "/",
     ...(COOKIE ? { Cookie: COOKIE } : {}),
     ...extra,
   };
@@ -361,29 +379,216 @@ async function httpGet(url, options = {}, redirectLeft = 3) {
     if (HTTP_MODE === "sdk") {
       return { statusCode: 0, headers: {}, body: "", bytes: 0, error: "SDK 请求失败", source: "sdk" };
     }
+    if (options.deadline && Date.now() >= options.deadline - 800) {
+      return { statusCode: 0, headers: {}, body: "", bytes: 0, error: "请求超时（预算耗尽）", source: "sdk" };
+    }
   }
-  const native = await nativeHttpGet(url, options, redirectLeft);
+  const nativeOpts = options.deadline
+    ? { ...options, timeout: Math.max(500, Math.min(Number(options.timeout || TIMEOUT), options.deadline - Date.now())) }
+    : options;
+  const native = await nativeHttpGet(url, nativeOpts, redirectLeft);
   native.source = "native";
   return native;
 }
 
+// ── 多域名池 + 发布页自动发现 + 坏域冷却 ─────────────────────────────────────
+let pubPoolMem = [];
+let pubPoolTs = 0;
+let pubLoading = null;
+let pubLastTryTs = 0;
+const pubTsStarted = 0;
+const badHostMem = new Map();
+
+function safeNormOrigin(x) {
+  try { const u = new URL(/^https?:\/\//i.test(x) ? x : "https://" + x); return u.origin; } catch (_) { return ""; }
+}
+function knownSiteHostnames() {
+  const set = new Set();
+  for (const h of [...DEFAULT_HOSTS, SITE, ACTIVE_SITE, ...ENV_HOSTS, ...pubPoolMem]) {
+    try { set.add(new URL(h).hostname); } catch (_) {}
+  }
+  return set;
+}
+function isSitePageUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (knownSiteHostnames().has(u.hostname)) return true;
+    return /^(?:www\.)?(?:fdzys|fff666)\d*\.[a-z.]+$/i.test(u.hostname);
+  } catch (_) { return false; }
+}
+async function isHostBad(origin) {
+  const now = Date.now();
+  const m = badHostMem.get(origin);
+  if (m && m > now) return true;
+  if (m) badHostMem.delete(origin);
+  const c = await cacheGet("fdzys:badhost:" + sha1(origin).slice(0, 16));
+  if (c && Number(c.until || 0) > now) { badHostMem.set(origin, Number(c.until)); return true; }
+  return false;
+}
+async function clearDownCache() {
+  try { cacheSet("fdzys:site:down:v1", { ts: 0 }, 30); } catch (_) {}
+}
+async function markHostBad(origin, reason) {
+  badHostMem.set(origin, Date.now() + BAD_HOST_TTL * 1000);
+  try { await cacheSet("fdzys:badhost:" + sha1(origin).slice(0, 16), { until: Date.now() + BAD_HOST_TTL * 1000, reason }, Math.min(86400, BAD_HOST_TTL + 60)); } catch (_) {}
+}
+async function clearHostBad(origin) {
+  badHostMem.delete(origin);
+  try { await cacheSet("fdzys:badhost:" + sha1(origin).slice(0, 16), { until: 0 }, 60); } catch (_) {}
+}
+
+function extractDomainsFromPubHtml(text, selfOrigin) {
+  const out = [];
+  const push = (raw) => {
+    const o = safeNormOrigin(str(raw));
+    if (!o || o === selfOrigin) return;
+    if (!/^(?:https?:\/\/)?(?:www\.)?(?:fdzys|fff666)[a-z0-9]*\.[a-z.]+$/i.test(o) && !/127\.0\.0\.1|localhost/i.test(o)) return;
+    if (!out.includes(o)) out.push(o);
+  };
+  const t = String(text || "");
+  for (const m of t.matchAll(/\{\s*url:\s*'([^']+)'/g)) push(m[1]);
+  for (const m of t.matchAll(/"url"\s*:\s*"([^"]+)"/g)) push(m[1]);
+  const sm = t.match(/var\s+SITES\s*=\s*\[([\s\S]*?)\]/);
+  if (sm) for (const m of sm[1].matchAll(/'([^']+)'/g)) push(m[1]);
+  return out;
+}
+
+async function discoverPubDomains(force = false) {
+  if (!force && pubPoolMem.length && Date.now() - pubPoolTs < 1800000) return pubPoolMem.slice();
+  // 空结果负缓存 120s：发布页也打不开时不重复抓，避免每次翻页再白等 6s
+  const cached0 = await cacheGet("fdzys:pubpool:v1");
+  if (cached0 && Number(cached0.emptyTs || 0) && Date.now() - Number(cached0.emptyTs) < 120000) return [];
+  if (!force) {
+    const cached = await cacheGet("fdzys:pubpool:v1");
+    if (cached && Array.isArray(cached.hosts) && cached.hosts.length && Date.now() - Number(cached.ts || 0) < 1800000) {
+      pubPoolMem = cached.hosts.filter((h) => safeNormOrigin(h));
+      pubPoolTs = Date.now();
+      return pubPoolMem.slice();
+    }
+  }
+  if (pubLoading) return await pubLoading;
+  pubLastTryTs = Date.now();
+  pubLoading = (async () => {
+    const pages = (PUB_PAGES.length ? PUB_PAGES : DEFAULT_PUB_PAGES).map((u) => u.replace(/\/+$/, "") + "/");
+    const found = [];
+    await Promise.all(pages.map(async (pageUrl) => {
+      try {
+        const origin = new URL(pageUrl).origin;
+        const r = await withDeadline(nativeHttpGet(pageUrl, { timeout: 5000, maxBytes: 512 * 1024 }), 6000, null);
+        if (!r || r.statusCode !== 200 || !r.body) return;
+        for (const d of extractDomainsFromPubHtml(r.body, origin)) if (!found.includes(d)) found.push(d);
+      } catch (_) {}
+    }));
+    if (found.length) {
+      pubPoolMem = found;
+      pubPoolTs = Date.now();
+      await cacheSet("fdzys:pubpool:v1", { hosts: found, ts: Date.now() }, 1800);
+      logI(`[host] 发布页发现可用候选域名 ${found.length} 个: ${found.join(", ")}`);
+    } else {
+      await cacheSet("fdzys:pubpool:v1", { emptyTs: Date.now() }, 150);
+    }
+    return found;
+  })();
+  try { return await withDeadline(pubLoading, 6500, pubPoolMem.slice()); }
+  finally { pubLoading = null; }
+}
+
+async function getBasePoolOrigins() {
+  const manual = ENV_HOSTS.map(safeNormOrigin).filter(Boolean);
+  const list = [...manual, ACTIVE_SITE, SITE, ...pubPoolMem, ...DEFAULT_HOSTS].map(safeNormOrigin).filter(Boolean);
+  return Array.from(new Set(list));
+}
+
+async function fetchPageOnOrigin(origin, relPath, options, budgetDeadline, key, ttl) {
+  const targetUrl = origin + relPath;
+  const perHostTimeout = Math.max(1000, Math.min(Number(options.timeout || TIMEOUT), budgetDeadline - Date.now()));
+  if (perHostTimeout < 800) return null;
+  const res = await withDeadline(
+    httpGet(targetUrl, { ...options, timeout: perHostTimeout, deadline: budgetDeadline }),
+    perHostTimeout + 400,
+    { statusCode: 0, body: "", bytes: 0, error: "跨域切换单次超时", source: "deadline" },
+  );
+  if (res && res.statusCode === 200 && res.body && !isBlockedHtml(res.body)) {
+    if (origin !== ACTIVE_SITE) logI(`[host] 切换可用域名 ${ACTIVE_SITE} -> ${origin}`);
+    ACTIVE_SITE = origin;
+    clearHostBad(origin).catch(() => {});
+    await cacheSet(key, { body: res.body }, ttl);
+    return res.body;
+  }
+  const reason = res ? `HTTP ${res.statusCode} ${res.error || ""}`.trim() : "无响应";
+  logE(`[host] 域名不可用 ${origin}: ${reason}，加入冷却 ${BAD_HOST_TTL}s`);
+  await markHostBad(origin, reason);
+  return null;
+}
+
 async function getHtml(url, options = {}, ttl = CACHE_TTL) {
-  const key = cacheKey("html", url);
+  // 非本站页面（外部解析/分享页等）保持原直连逻辑，不套域名池
+  if (!isSitePageUrl(url)) {
+    const key0 = cacheKey("html", url);
+    const cached0 = await cacheGet(key0);
+    if (cached0 && typeof cached0.body === "string" && cached0.body) return cached0.body;
+    const res = await httpGet(url, options);
+    if (res.statusCode !== 200 || !res.body || isBlockedHtml(res.body)) {
+      throw new Error(`HTTP ${res.statusCode} ${res.error || ""} bodyLen=${(res.body || "").length} src=${res.source || "?"}`);
+    }
+    await cacheSet(key0, { body: res.body }, ttl);
+    return res.body;
+  }
+
+  const u = new URL(url);
+  const relPath = u.pathname + u.search;
+  const key = cacheKey("html", "site" + relPath);
   const cached = await cacheGet(key);
   if (cached && typeof cached.body === "string" && cached.body) return cached.body;
-  let res = await httpGet(url, options);
-  if ((res.statusCode !== 200 || !res.body || isBlockedHtml(res.body)) && HTTP_MODE !== "sdk") {
-    logI(`[http] 首次响应异常，重试 url=${String(url).slice(0, 110)} status=${res.statusCode} src=${res.source || "?"}`);
-    res = await httpGet(url, {
-      ...options,
-      headers: { ...(options.headers || {}), "Cache-Control": "no-cache", Accept: "text/html,application/xhtml+xml,*/*" },
-    }, 3);
+
+  const pool = await getBasePoolOrigins();
+  const badFlags = await Promise.all(pool.map(isHostBad));
+  const alive = pool.filter((_, i) => !badFlags[i]);
+  // 站点级 30s 故障负缓存：刚确认全站不可达时，30s 内其它页面直接秒失败（不叠超时），过期自动重探
+  const downCache = await cacheGet("fdzys:site:down:v1");
+  if (downCache && Number(downCache.ts || 0) && Date.now() - Number(downCache.ts) < 30000) {
+    throw new Error(`饭搭子源站暂不可达（30s 故障保护中，官网/发布页均超时或 522；可稍后重试或用 FDZYS_HOST 指定新域名）`);
   }
-  if (res.statusCode !== 200 || !res.body || isBlockedHtml(res.body)) {
-    throw new Error(`HTTP ${res.statusCode} ${res.error || ""} bodyLen=${res.body.length} src=${res.source || "?"}`);
-  }
-  await cacheSet(key, { body: res.body }, ttl);
-  return res.body;
+
+  const quickOnly = alive.length === 0;
+  // 发布页发现与主池并行，且新发现的域名插队优先尝试（旧域名还在等超时时即可切换到新站）
+  const candidates = (quickOnly ? pool.slice(0, 1) : alive.slice(0, 6)).slice();
+  const tried = new Set(candidates);
+  let pubDone = false;
+  discoverPubDomains(false).then((hosts) => {
+    const fresh = (hosts || []).filter((o) => !tried.has(o));
+    for (const o of fresh) { tried.add(o); candidates.splice(cursor, 0, o); }
+  }).catch(() => {}).finally(() => { pubDone = true; });
+
+  const budget = quickOnly ? 3500 : HOST_BUDGET;
+  const deadline = Date.now() + budget;
+  let cursor = 0;
+  let foundBody = null;
+  const lane = async () => {
+    for (;;) {
+      if (foundBody || Date.now() >= deadline - 200) return;
+      if (cursor >= candidates.length) {
+        if (pubDone) return;
+        await sleep(80);
+        continue;
+      }
+      const origin = candidates[cursor++];
+      const body = await fetchPageOnOrigin(
+        origin,
+        relPath,
+        { ...options, timeout: Math.min(Number(options.timeout || TIMEOUT), quickOnly ? 2000 : 5000) },
+        deadline,
+        key,
+        ttl,
+      );
+      if (body && !foundBody) { foundBody = body; clearDownCache(); return; }
+    }
+  };
+  await Promise.all([lane(), lane()]);
+  if (foundBody) return foundBody;
+
+  await cacheSet("fdzys:site:down:v1", { ts: Date.now(), hosts: pool }, 45).catch(() => {});
+  throw new Error(`饭搭子源站暂不可达：候选域名 ${pool.join("、")} 均连接超时或异常（官网源站 522 宕机或正在换域名），已自动切换并进入冷却`);
 }
 async function getHtmlCached(url, ttl = CACHE_TTL) {
   return await getHtml(url, { timeout: TIMEOUT }, ttl);
@@ -575,7 +780,7 @@ async function getFiltersMapCached() {
   if (cached && typeof cached === "object") return cached;
   const rows = await mapLimit(CLASS_LIST, 2, async (item) => {
     try {
-      const html = await getHtmlCached(`${SITE}/${item.key}/all`, FILTER_TTL);
+      const html = await getHtmlCached(`${ACTIVE_SITE}/${item.key}/all`, FILTER_TTL);
       const groups = parseFilterGroups(html);
       return [item.type_id, groups.length ? publicFilterGroups(groups) : fallbackFilterGroups()];
     } catch (err) {
@@ -927,7 +1132,7 @@ function findEpisodeInPane(episodes, token) {
 
 // 同一集在每条线路上的播放页 URL，作为探测候选
 async function collectPickCandidates(token) {
-  const detailUrl = `${SITE}/${token.detailPath.replace(/^\/+/, "")}`;
+  const detailUrl = `${ACTIVE_SITE}/${token.detailPath.replace(/^\/+/, "")}`;
   const html = await getHtmlCached(detailUrl, DETAIL_TTL);
   let routes = parseRoutes(html);
   const panes = parsePanes(html, token.detailPath);
@@ -1081,7 +1286,7 @@ async function resolvePlayPageInfo(playUrl, ttl = PLAY_TTL) {
 
 async function resolveCategoryUrl(categoryId, filters, page) {
   let path = normalizeCategoryPath(categoryId);
-  let currentUrl = `${SITE}/${path}`;
+  let currentUrl = `${ACTIVE_SITE}/${path}`;
   const selected = objectOf(filters);
   for (const key of FILTER_ORDER) {
     const raw = str(selected[key] ?? selected[`${key}Id`] ?? "");
@@ -1097,7 +1302,7 @@ async function resolveCategoryUrl(categoryId, filters, page) {
     if (!target || !target._href) { logI(`[category] 筛选值未命中 key=${key} value=${raw}`); continue; }
     currentUrl = target._href;
   }
-  const u = new URL(currentUrl, SITE);
+  const u = new URL(currentUrl, ACTIVE_SITE);
   if (page > 1) u.searchParams.set("page", String(page));
   else u.searchParams.delete("page");
   return u.toString();
@@ -1106,7 +1311,7 @@ async function resolveCategoryUrl(categoryId, filters, page) {
 async function home(params, context) {
   try {
     logI(`[home] from=${context?.from || "web"} 入口 httpMode=${HTTP_MODE}`);
-    const html = await getHtmlCached(`${SITE}/`, CACHE_TTL);
+    const html = await getHtmlCached(`${ACTIVE_SITE}/`, CACHE_TTL);
     const list = extractCards(html, 24);
     // 首屏直接用静态筛选项，避免并发抓 6 个分类页拖垮宿主首屏；
     // 真实筛选 href 在 category() 里按当前页 live chaining 获取。
@@ -1115,8 +1320,8 @@ async function home(params, context) {
     logI(`[home] class=${CLASS_LIST.length} list=${list.length} filters=${Object.keys(filters).length} src=${httpGet.lastSource || "?"}`);
     return { class: CLASS_LIST.map((c) => ({ type_id: c.type_id, type_name: c.type_name })), list, filters };
   } catch (err) {
-    logE(`[home] 失败: ${err.message || err}`);
-    return { class: CLASS_LIST.map((c) => ({ type_id: c.type_id, type_name: c.type_name })), list: [], filters: {} };
+    logE(`[home] 失败: ${err.message || err}（当前活跃域名=${ACTIVE_SITE}，可稍后重试或用 FDZYS_HOST 指定最新域名）`);
+    return { class: CLASS_LIST.map((c) => ({ type_id: c.type_id, type_name: c.type_name })), list: [], filters: staticFiltersMap() };
   }
 }
 
@@ -1146,7 +1351,7 @@ async function search(params, context) {
   const page = Math.max(1, toInt(body.page ?? body.pg, 1));
   if (!keyword) return { page: 1, pagecount: 0, total: 0, list: [] };
   try {
-    let url = `${SITE}/yu-${encodeURIComponent(keyword)}-xianguan-de-yingpian-shippin-zhibo`;
+    let url = `${ACTIVE_SITE}/yu-${encodeURIComponent(keyword)}-xianguan-de-yingpian-shippin-zhibo`;
     if (page > 1) url += `?page=${page}`;
     logI(`[search] keyword=${keyword} page=${page} url=${url}`);
     const html = await getHtmlCached(url, CACHE_TTL);
@@ -1163,11 +1368,11 @@ async function search(params, context) {
 
 async function detail(params, context) {
   const body = objectOf(params);
-  const rawId = str(body.videoId ?? body.id ?? body.ids ?? (Array.isArray(body.ids) ? body.ids[0] : ""));
+  const rawId = str(body.videoId ?? body.vod_id ?? body.id ?? (Array.isArray(body.ids) ? body.ids[0] : body.ids) ?? "");
   const detailPath = normalizeVodPath(rawId);
   if (!detailPath) { logE(`[detail] videoId 为空或非法 raw=${rawId.slice(0, 120)}`); return { list: [] }; }
   try {
-    const url = `${SITE}/${detailPath}`;
+    const url = `${ACTIVE_SITE}/${detailPath}`;
     logI(`[detail] videoId=${rawId} url=${url}`);
     const html = await getHtmlCached(url, DETAIL_TTL);
     const player = extractPlayerData(html) || {};
@@ -1182,7 +1387,7 @@ async function detail(params, context) {
       const eps = panes.get(route.sid) || [];
       if (eps.length > masterEpisodes.length) masterEpisodes = eps;
     }
-    if (!masterEpisodes.length) masterEpisodes = [{ href: `${SITE}/${detailPath}`, name: "立即播放" }];
+    if (!masterEpisodes.length) masterEpisodes = [{ href: `${ACTIVE_SITE}/${detailPath}`, name: "立即播放" }];
 
     const sources = [];
     for (const route of routeList) {
@@ -1245,7 +1450,7 @@ function extractSniffedUrl(result) {
 function playHeaders() {
   return {
     "User-Agent": UA,
-    "Referer": SITE + "/",
+    "Referer": ACTIVE_SITE + "/",
     "Accept": "*/*",
     ...(COOKIE ? { Cookie: COOKIE } : {}),
   };
@@ -1280,12 +1485,12 @@ async function play(params, context) {
   try {
     logI(`[play] 入口 playId=${rawId.slice(0, 180)} flag=${flag} from=${context?.from || "web"}`);
     if (!rawId) throw new Error("playId 缺失");
-    if (/^https?:\/\//i.test(rawId) && !rawId.includes(new URL(SITE).hostname)) {
+    if (/^https?:\/\//i.test(rawId) && !isSitePageUrl(rawId)) {
       return { urls: [{ name: flag, url: rawId }], url: rawId, flag, header: playHeaders(), parse: isDirectMedia(rawId) ? 0 : 1, playUrl: "" };
     }
     const token = parseToken(rawId);
     if (!token) {
-      const pageUrl = /^https?:\/\//i.test(rawId) ? rawId : absUrl(rawId, SITE + "/");
+      const pageUrl = /^https?:\/\//i.test(rawId) ? rawId : absUrl(rawId, ACTIVE_SITE + "/");
       return await playSinglePlayPage(pageUrl, flag);
     }
 
