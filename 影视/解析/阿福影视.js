@@ -1,8 +1,9 @@
 /**
  * @name 阿福影视
- * @version 1.1.1
+ * @version 1.1.2
  * @description OmniBox Spider for afuys.com（自动优选线路：默认精简为「自动优选 + 备选」两条线路，播放时并发解析实测各线 m3u8 可用性跳最快者；AFUYS_AUTO_LINE=0 恢复全部原始线路）
  */
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/解析/阿福影视.js
 
 const OmniBox = (function(){try{return require('omnibox_sdk');}catch(_){return {log(l,m){try{process.stderr.write(`[${l}] ${m}\n`);}catch(__){}}};}})();
 const runner = (function(){try{return require('spider_runner');}catch(_){return {run(){}};}})();
