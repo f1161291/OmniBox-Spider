@@ -3446,3 +3446,14 @@ require(SCRIPT);
   - 删掉原「SDK 8s 超时 → native 15s 超时 → 整轮再重试一遍」叠加（原死站 home 卡 47.2s）；`httpGet` 支持 `options.deadline` 限制 native 回退剩余预算。
   - `logI`/`logE` 优先调 `OmniBox.log(level, msg)`（保留文件顶部 `_installStdoutGuard` 把 SDK 序列化字符串日志改走 stderr，防污染 runner JSON 响应）；`detail` 入参兼容 `videoId`/`vod_id`/`id`/`ids`；`play` 判断本站 URL 改 `isSitePageUrl`；页面缓存 key 改为 `site+relPath` 使切换域名后缓存仍可共享。
 - **测试方法**：真实死站测超时与故障负缓存（首屏 10.8s、后续 0~1ms）；本地双 HTTP mock 服务（一个模拟内容 SSR、一个模拟独立发布页）验证坏域池切换、发布页发现新域名恢复、多线路详情与 `自动选线`/`parse:0` 播放。第三方源参考 `Aurecod/Film-TV` 的 Hunter 发布页解析逻辑（GitHub code search `"fdzys"` 找）。
+
+## #187 51视频网（51sptv.com）新脚本 v1.0.0：国内直连线路池 + AES 封面 + DPlayer 分段（2026-12-28）
+- **新文件**：`影视/颜色/51视频.js`（`@name 51视频`，v1.0.0，零第三方依赖，原生 http/https + zlib + crypto）。
+- **网络特性**：`51sptv.com`（CloudFront）从大陆出口被 GFW TCP 重置（ECONNRESET），`proxy.corsfix.com` 海外代理可访问但非必需。国内直连可用的 Mirages 主题内容源站：`both.hscecwoyj.cc`、`d1mpo7hcskrpu0.cloudfront.net`、`line*.hscecwoyj.cc`（官方落地页 `https://clfsxmniz.cc/` 内直接公布多条 `line<hash>.hscecwoyj.cc` 线路子域名）。跳转域 `https://both.iotenjoz.com` 302 指向当前 `both.*.cc` 源站（用 `maxRedirects:0` 读 Location 秒得，别下载慢落地页正文）。防失联来源：落地页 `clfsxmniz.cc` / `51ship5.com`、跳转域 `both.iotenjoz.com`、GitLab 官方发布库 README API `https://gitlab.com/api/v4/projects/51sp666%2F51/repository/files/README.md/raw?ref=main`。`clfsxmniz.cc` 本身是落地页不是内容源，需用 `isSiteHtml`（检查 `/usr/plugins/tbxw/`、`/usr/themes/Mirages/`、`id="post-card-"`）过滤。
+- **封面加密**：图床 `pic.ljsjlr.cn` 国内直连 84ms、ACAO `*`，返回 AES-128-CBC 密文（key `f5d965df75336270` / iv `97b60394abc2fbe1`），解密后魔数 `FF D8` 验真内联 `data:image/...;base64,...`（非密文直返，失败回退原 URL）。
+- **卡片与详情 DOM**：
+  - 卡片 `<article>` 内 `id="post-card-{id}"`，封面在 `z-image-loader-url`（排除 `post-card-ads`、`/ssp-card-/`、`logo.png`/`51cg.png`）；分页页码在 `<span class="page-info" data-total="250">1/250</span>`（`data-total` 是总页数，页大小 30）；无结果页含 `wishwall-global-empty-title` 且无 `<article>`。
+  - 详情 `og:image` 是默认分享图 `social-default.jpg`（且硬编码 `51sptv.com` 域名）**不可用**；真实正文首图在 `.post-content` 内 `data-xkrkllgl` 属性（兜底非 `xqbj-recommand`/`foot-` 的 `z-image-loader-url`）。
+  - 视频在多个 `<div class="dplayer" data-config='{...}'>`，`data-config` JSON 中 `video.url` 是 m3u8（`hls.wobiuy.cn`）。同标题下连续多个 dplayer 是并列片段而非替代线路 → 归入单线路多集（取 gap 中最后一个 `<h2>/<h3>` 作章节名，重名加 `（2）` 序号；`data-video_title` 尾 3 位是全局视频序号 `003/004` 不能当段号）。`m3u8` / `.ts` / `#EXT-X-KEY` AES key 全部裸请求 200 且 `ACAO:*` → `play` 返回 `parse:0` 且 `header:{}` 直连，避免宿主 proxy-play。
+- **坑**：JSDoc 的 `@description` 里别写 `line*/cloudfront`（`*/` 会提前闭合注释导致 SyntaxError）。
+
