@@ -1,7 +1,7 @@
 /**
  * @name 爱豆 (aida5)
- * @version 1.6.8
- * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）；v1.6.6 修复视频加载不出来：站点按 UA 分流，移动 UA（Android/iOS）请求 /api/m3u8/ 与全站一律 404、curl/okhttp/Java 类 UA 被挂起（tarpit），宿主网页播放器带着浏览器自己的 UA 无法取到清单 → 脚本内起本地 m3u8 中转（服务端用桌面 UA 取清单回发，分片 URL 不做 UA 校验无需中转）；v1.6.7 按用户要求「没必要时不要走中转」：只在确实识别出移动/抓取类 UA 时才启用本地中转，UA 未知或桌面 UA 一律直链（不占端口）；v1.6.8 桌面直链仍加载不出来：站点清单 `#EXT-X-KEY` 是相对 URI（`URI="/api/m3u8/md5/xxx.php"`）且不带 `IV`（复核 71843/72099 均如此），部分宿主播放器不解析相对 KEY、不套用「无 IV 用媒体序号」默认规则 → 解密失败；play 直链前先取一次清单检查（相对 URI / 缺 IV 任一命中才起中转），中转把清单规范化为绝对 URI + 每段显式 `IV=0x<媒体序号>`，分片经中转流式转发（`Content-Type: video/mp2t`、透传 Range）；无命中时仍直链不占端口
+ * @version 1.6.9
+ * @description 爱豆 (w18.aida5.buzz)：AES-CBC+md5 签名接口逆向；修复封面（vodPic 为整段字节反转的 JPEG，脚本内反转并转 data:image/jpeg）与播放（失效的 vodPlayServer 改回主站 /api/m3u8/ 真实 m3u8）；/awsapi 的 POST 走原生 node https；跟随重定向、自动解压 gzip/br、镜像容灾；修复分类/搜索返回 page、limit 为字符串导致宿主 Go 结构体解析失败（改为数值）；v1.6.6 修复视频加载不出来：站点按 UA 分流，移动 UA（Android/iOS）请求 /api/m3u8/ 与全站一律 404、curl/okhttp/Java 类 UA 被挂起（tarpit），宿主网页播放器带着浏览器自己的 UA 无法取到清单 → 脚本内起本地 m3u8 中转（服务端用桌面 UA 取清单回发，分片 URL 不做 UA 校验无需中转）；v1.6.7 按用户要求「没必要时不要走中转」：只在确实识别出移动/抓取类 UA 时才启用本地中转，UA 未知或桌面 UA 一律直链（不占端口）；v1.6.8 桌面直链仍加载不出来：站点清单 `#EXT-X-KEY` 是相对 URI（`URI="/api/m3u8/md5/xxx.php"`）且不带 `IV`（复核 71843/72099 均如此），部分宿主播放器不解析相对 KEY、不套用「无 IV 用媒体序号」默认规则 → 解密失败；play 直链前先取一次清单检查（相对 URI / 缺 IV 任一命中才起中转），中转把清单规范化为绝对 URI + 每段显式 `IV=0x<媒体序号>`，分片经中转流式转发（`Content-Type: video/mp2t`、透传 Range）；无命中时仍直链不占端口；v1.6.9 彻底修复「视频加载不出来」：根因①`play` 给直链/中转都带非空 header 导致宿主前端全部包进 /api/spider-source/proxy-play（30s 超时且 KEY/分片不带 UA 头）→ 改为恒返回 `header:{}` 让播放器直连；②上游对含 iPhone/Android/AppleCoreMedia 的 UA 连 AES KEY 也返回 404，而分片 CDN 全 UA 200 且 CORS * → 本地中转只中转 m3u8 清单和 KEY（/aidou/key 用桌面 UA 拉密钥+缓存），KEY URI 改写为与清单同源的 `/aidou/key?u=` 并补显式 IV，分片保留原始绝对地址直连；桌面/ExoPlayer/VLC/CFNetwork 等上游放行的 UA 直接返回上游 m3u8（无预取清单延迟、无需开端口）
 
  *
  * 【环境变量】
@@ -12,7 +12,8 @@
  *  AIDOU_COVER_TIMEOUT      封面二进制抓取超时，默认 8000
  *  AIDOU_COVER_CONCURRENCY  封面并发数，默认 6
  *  AIDOU_COVER_DISABLE      设为 1 关闭封面反转（回退原始 URL，仅排障用）
- *  AIDOU_RELAY             m3u8 本地中转开关：'' 自动（移动/抓取类 UA，或清单需要规范化（相对 KEY URI / 缺 IV）→ 中转；其余直链）、'0' 关闭（直链）、'1' 强制中转
+ *  AIDOU_RELAY             本地中转开关：'' 自动（上游会 404 的 UA 如 iPhone/Android/AppleCoreMedia → 中转清单+KEY；桌面/ExoPlayer/VLC 等直链不占端口）、'0' 关闭（强制直链）、'1' 强制中转
+ *  AIDOU_RELAY_SEG         设为 1 时分片也经本地中转转发（默认 0：分片 CDN 全 UA 200 且 CORS *，直接连 CDN 更快）
  *  AIDOU_RELAY_PORT        中转监听端口，默认 10010（设为 0 用随机端口）
  *  AIDOU_RELAY_HOST        中转监听地址，默认 0.0.0.0
  *  AIDOU_RELAY_BASE        中转对外基地址（端口映射/反代用），例如 http://relay.lan:10010
@@ -46,7 +47,7 @@ module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
 
 const SITE_API = (process.env.W18_AIDA5_BUZZ_API || 'https://w18.aida5.buzz').replace(/\/+$/, '');
-const SCRIPT_VERSION = '1.6.8';
+const SCRIPT_VERSION = '1.6.9';
 const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 // 站点按 UA 分流：移动 UA 全站 404（含 /api/m3u8/），curl/okhttp/Java 类 UA 被挂起。
 // 宿主网页播放器用浏览器自己的 UA 拉清单，脚本改不了，只能由脚本本地中转（服务端用桌面 UA 取）。
@@ -580,28 +581,29 @@ function relayDecision(context) {
   if (s === '0' || s === 'off' || s === 'false' || s === 'no') return { relay: false, reason: 'env-off' };
   if (s === '1' || s === 'on' || s === 'true' || s === 'yes') return { relay: true, reason: 'env-on' };
   const ua = clientUaOf(context);
-  if (!ua) return { relay: false, reason: 'ua-unknown' };
-  if (/Mobile|Android|iPhone|iPad|iPod|HarmonyOS|Dalvik|Windows Phone|Opera Mini/i.test(ua)) {
-    return { relay: true, reason: 'ua-mobile' };
+  // 上游 /api/m3u8/*.m3u8 与 KEY .php 对含 iPhone/Android/AppleCoreMedia 等移动系统标识的 UA 一律 404，
+  // 这些客户端的播放器又无法自定义 UA（浏览器 UA 不可改，AVPlayer UA 固定）→ 必须走本地中转拉清单与 KEY。
+  if (/iPhone|iPad|iPod|Android|Mobile|HarmonyOS|AppleCoreMedia|stagefright|Dalvik|Windows Phone|Opera Mini/i.test(ua)) {
+    return { relay: true, reason: 'ua-blocked-upstream' };
   }
-  if (/curl|Wget|okhttp|Apache-HttpClient|^Java\/|python-requests|python-urllib|libwww|HTTPie|axios/i.test(ua)) {
-    return { relay: true, reason: 'ua-tarpit' };
-  }
-  if (/Mozilla\/5\.0|AppleWebKit|Gecko\//i.test(ua)) return { relay: false, reason: 'ua-desktop' };
-  return { relay: false, reason: 'ua-other' };
+  // 桌面浏览器 Chrome/Firefox/Safari(Mac)、ExoPlayer、VLC、mpv、CFNetwork、QuickTime 等 UA 上游 m3u8/KEY 均 200，
+  // 且上游对带 Origin 的跨域请求回显 ACAO，直链 + 空 header 即可直连播放（无需本地端口，避开 proxy-play）。
+  return { relay: false, reason: ua ? 'ua-direct-ok' : 'ua-unknown-direct' };
 }
 
 function relayBaseFor(context) {
   if (RELAY_PUBLIC_BASE) return RELAY_PUBLIC_BASE;
-  let host = '';
-  const h = context && context.headers;
-  if (h) host = String(h['x-forwarded-host'] || h.host || h.Host || '').split(',')[0].trim();
-  if (!host && context && context.baseURL) {
-    try { host = new URL(context.baseURL).host; } catch (_) {}
+  let hostname = '';
+  if (context && context.baseURL) {
+    try { hostname = new URL(context.baseURL).hostname; } catch (_) {}
   }
-  let hostname = host.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
-  if (!hostname) hostname = detectLanIp();
-  return `http://${hostname}:${relayPort}`;
+  const h = context && context.headers;
+  if (!hostname && h) {
+    const host = String(h['x-forwarded-host'] || h.host || h.Host || '').split(',')[0].trim();
+    hostname = host.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
+  }
+  if (!hostname || hostname === 'localhost' || hostname === '0.0.0.0') hostname = detectLanIp();
+  return `http://${hostname.includes(':') ? '[' + hostname + ']' : hostname}:${relayPort}`;
 }
 
 function relayUrlFor(m3u8Url, context) {
@@ -663,7 +665,11 @@ function fetchPlaylistText(m3u8Url, redirectCount = 0) {
 //   #EXT-X-KEY:METHOD=AES-128,URI="/api/m3u8/md5/<hash>.php"   ← 相对 URI
 //   且没有 IV=...（规范说默认 IV = 媒体序号，但有的播放器不实现这条）
 // 这里把清单规范化：URI 绝对化、给每个分片补显式 IV、分片改指本地中转（可选）。
-function normalizePlaylist(text, baseUrl, relayBase) {
+const RELAY_SEGMENTS = /^(1|on|true|yes)$/i.test(String(process.env.AIDOU_RELAY_SEG || ''));
+const b64url = (v) => Buffer.from(String(v), 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromB64url = (v) => Buffer.from(String(v).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8').trim();
+
+function normalizePlaylist(text, baseUrl, relayBase, proxySegments) {
   try {
     const rawLines = String(text || '').split(/\r?\n/);
     let seq = 0;
@@ -675,6 +681,12 @@ function normalizePlaylist(text, baseUrl, relayBase) {
       if (/^[a-z][a-z0-9+.-]*:/i.test(uri)) return uri;
       try { return new URL(uri, baseUrl).href; } catch (_) { return uri; }
     };
+    // KEY 一律走中转（中转用桌面 UA 去拉，移动端 UA 拉上游 KEY 必 404）
+    const keyUriFor = (uri) => {
+      const abs = absUri(uri);
+      if (relayBase && /^https?:\/\//i.test(abs)) return `${relayBase}/aidou/key?u=${b64url(abs)}`;
+      return abs;
+    };
     const out = [];
     let pendingKey = null;
     let idx = 0;
@@ -682,30 +694,27 @@ function normalizePlaylist(text, baseUrl, relayBase) {
       const l = line.trim();
       if (!l) continue;
       if (l.startsWith('#EXT-X-KEY')) {
-        const keyLine = l.replace(/URI="([^"]+)"/g, (m, uri) => `URI="${absUri(uri)}"`);
+        const keyLine = l.replace(/URI="([^"]+)"/g, (m, uri) => `URI="${keyUriFor(uri)}"`);
         if (/METHOD=AES-128/i.test(keyLine) && !/\bIV=0x[0-9a-f]/i.test(keyLine)) {
-          pendingKey = keyLine; // 缺 IV → 不直接输出，改到每个分片前带序号 IV 输出
+          pendingKey = keyLine; // 缺 IV → 改到每个分片前带序号 IV 输出
           continue;
         }
         out.push(keyLine);
         continue;
       }
       if (l.startsWith('#')) {
+        // 其余标签（如 EXT-X-MAP）URI 绝对化，指向 CDN 直连（ACAO * 且不校验 UA）
         out.push(l.replace(/URI="([^"]+)"/g, (m, uri) => `URI="${absUri(uri)}"`));
         continue;
       }
-      let abs = l;
-      if (!/^[a-z][a-z0-9+.-]*:/i.test(l)) {
-        try { abs = new URL(l, baseUrl).href; } catch (_) { abs = l; }
-      }
+      const abs = absUri(l);
       if (pendingKey) {
         const ivHex = (seq + idx).toString(16).padStart(32, '0');
         out.push(`${pendingKey},IV=0x${ivHex}`);
       }
       let seg = abs;
-      if (relayBase && /^https?:\/\//i.test(abs)) {
-        const b64 = Buffer.from(abs, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-        seg = `${relayBase}/aidou/seg?u=${b64}`;
+      if (proxySegments && relayBase && /^https?:\/\//i.test(abs)) {
+        seg = `${relayBase}/aidou/seg?u=${b64url(abs)}`;
       }
       out.push(seg);
       idx++;
@@ -807,6 +816,62 @@ function streamSegment(req, res, tu, cors) {
   up.end();
 }
 
+
+// 通用上游二进制抓取（清单/KEY 共用；强制桌面 UA + 身份 Referer，跟随 3xx ≤4，identity 编码避免解压歧义）
+function fetchUpstreamBuffer(urlStr, redirectCount = 0, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 4) return reject(new Error('upstream redirect loop'));
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const isHttps = u.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const req = client.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (isHttps ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity',
+        'Referer': `${u.origin}/`,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      const status = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, u.href).href;
+        return resolve(fetchUpstreamBuffer(next, redirectCount + 1, timeoutMs));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({ status, buf, bytes: buf.length, contentType: String(res.headers['content-type'] || '') });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('upstream timeout')));
+    req.end();
+  });
+}
+
+const relayKeyCache = new Map(); // absKeyUrl -> { buf, ts }
+function isAllowedKeyHost(hostname) {
+  const hn = String(hostname || '').toLowerCase();
+  if (!hn || isPrivateHost(hn)) return false;
+  if (hn === 'aida5.buzz' || hn.endsWith('.aida5.buzz')) return true;
+  const allowed = new Set();
+  try { allowed.add(new URL((process.env.AIDOU_PLAY_HOST || SITE_API).replace(/\/+$/, '')).hostname.toLowerCase()); } catch (_) {}
+  for (const m of activeMirrors) {
+    try { allowed.add(new URL(m).hostname.toLowerCase()); } catch (_) {}
+  }
+  return allowed.has(hn);
+}
+
 async function handleRelayRequest(req, res) {
   // 回显 Origin（含 ACAC）→ 宿主播放器即便带 cookie 模式也能过 CORS；无 Origin 回 *
   const origin = String((req.headers && req.headers.origin) || '');
@@ -815,7 +880,7 @@ async function handleRelayRequest(req, res) {
     : { 'Access-Control-Allow-Origin': '*' };
   Object.assign(cors, {
     'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
-    'Access-Control-Allow-Headers': 'range, content-type, accept, origin',
+    'Access-Control-Allow-Headers': String((req.headers && req.headers['access-control-request-headers']) || 'range, content-type, accept, origin'),
     'Access-Control-Expose-Headers': 'content-type, content-length, accept-ranges, content-range',
   });
   const reply = (status, body, extra) => {
@@ -845,6 +910,36 @@ async function handleRelayRequest(req, res) {
     if (!/^https?:$/.test(tu.protocol) || isPrivateHost(tu.hostname)) return reply(403, 'forbidden');
     return streamSegment(req, res, tu, cors);
   }
+  // AES 密钥转发（/aidou/key?u=base64url(密钥绝对地址)）：移动端 UA 直连上游 KEY 必 404，由中转用桌面 UA 拉取并缓存
+  if (u.pathname === '/aidou/key') {
+    const target = fromB64url(u.searchParams.get('u') || '');
+    if (!target) return reply(400, 'missing u');
+    let tu;
+    try { tu = new URL(target); } catch (_) { return reply(400, 'bad u'); }
+    if (!/^https?:$/.test(tu.protocol) || !isAllowedKeyHost(tu.hostname)) return reply(403, 'forbidden');
+    try {
+      const now = Date.now();
+      let ent = relayKeyCache.get(tu.href);
+      if (!ent || now - ent.ts > 30 * 60 * 1000) {
+        const r = await fetchUpstreamBuffer(tu.href, 0, 10000);
+        if (r.status !== 200 || !r.buf || r.buf.length < 16 || r.buf.length > 64) {
+          logAsync('info', `[relay] key upstream=${r.status} bytes=${r.bytes} url=${tu.href.slice(0, 110)}`);
+          return reply(502, `key upstream ${r.status}`, { 'Cache-Control': 'no-store' });
+        }
+        ent = { buf: r.buf, ts: now };
+        if (relayKeyCache.size > 512) relayKeyCache.clear();
+        relayKeyCache.set(tu.href, ent);
+      }
+      return reply(200, ent.buf, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(ent.buf.length),
+        'Cache-Control': 'public, max-age=3600',
+      });
+    } catch (e) {
+      logAsync('error', `[relay] key failed: ${e.message}`);
+      return reply(502, 'key error', { 'Cache-Control': 'no-store' });
+    }
+  }
   if (u.pathname !== '/aidou/m3u8') return reply(404, 'not found');
   let target = '';
   try {
@@ -856,15 +951,8 @@ async function handleRelayRequest(req, res) {
   try { tu = new URL(target); } catch (_) { return reply(400, 'bad u'); }
 
   // 只中转本站 /api/m3u8/，避免变成开放代理
-  const allowedHosts = new Set();
-  try {
-    allowedHosts.add(new URL((process.env.AIDOU_PLAY_HOST || SITE_API).replace(/\/+$/, '')).hostname.toLowerCase());
-  } catch (_) {}
-  for (const m of activeMirrors) {
-    try { allowedHosts.add(new URL(m).hostname.toLowerCase()); } catch (_) {}
-  }
   const hn = tu.hostname.toLowerCase();
-  if (!/^https?:$/.test(tu.protocol) || !tu.pathname.startsWith('/api/m3u8/') || !allowedHosts.has(hn)) {
+  if (!/^https?:$/.test(tu.protocol) || !tu.pathname.startsWith('/api/m3u8/') || !isAllowedKeyHost(hn)) {
     return reply(403, 'forbidden');
   }
 
@@ -874,15 +962,16 @@ async function handleRelayRequest(req, res) {
       logAsync('info', `[relay] upstream=${r.status} bytes=${r.bytes} url=${tu.href.slice(0, 110)}`);
       return reply(502, `upstream ${r.status}`, { 'Cache-Control': 'no-store' });
     }
-    // 清单里的相对 KEY / 缺 IV 一律规范化为「绝对 URI + 每段显式 IV」，
-    // 分片指向本中转（播放器只和本机端口打交道：不校验 UA、不分域、可带 cookie）。
+    // KEY 统一改指本中转 /aidou/key（避开移动端 UA 拉 KEY 404）并补显式 IV；
+    // 分片默认保留 CDN 绝对地址直连（分片全 UA 200 且 ACAO *，不走中转省带宽、少一层转发），
+    // relayBase 优先取请求自身的 Host（客户端既然能访问到清单，就一定能访问到同 Host 的 KEY 地址）。
     const reqHost = String((req.headers && req.headers.host) || '').trim();
-    const relayBase = reqHost ? `http://${reqHost}` : `http://127.0.0.1:${relayPort}`;
-    const text = normalizePlaylist(r.text, tu.href, relayBase);
+    const relayBase = reqHost ? `http://${reqHost}` : (RELAY_PUBLIC_BASE || `http://127.0.0.1:${relayPort}`);
+    const text = normalizePlaylist(r.text, tu.href, relayBase, RELAY_SEGMENTS);
     const body = Buffer.from(text, 'utf8');
-    const segs = (text.match(/^https?:\/\/[^\n]*\/aidou\/seg\?/gm) || []).length;
-    const keys = (text.match(/IV=0x[0-9a-f]{32}/gi) || []).length;
-    logAsync('info', `[relay] m3u8 ok status=${r.status} bytes=${body.length} segs=${segs} ivKeys=${keys} ct=${r.contentType} base=${relayBase}`);
+    const segs = (text.match(/^[a-z]+:\/\/[^\n]+$/gim) || []).length;
+    const keyUris = (text.match(/\/aidou\/key\?u=/g) || []).length;
+    logAsync('info', `[relay] m3u8 ok status=${r.status} bytes=${body.length} segs=${segs} keyRefs=${keyUris} segRelay=${RELAY_SEGMENTS ? 1 : 0} base=${relayBase}`);
     try {
       res.writeHead(200, Object.assign({
         'Content-Type': 'application/vnd.apple.mpegurl',
@@ -952,21 +1041,17 @@ async function play(params, context) {
       }
     } catch (_) {}
 
-    // 需不需要本地中转：
-    //   1) UA 移动/抓取类（站点按 UA 分流：手机 UA 全站 404，抓取类 UA 挂起）
-    //   2) 清单需要规范化（#EXT-X-KEY 是相对 URI 或没写 IV → 部分宿主播放器解不了密）
+    // 决策原则（v1.6.9）：
+    //   1) header 恒为 {}：OmniBox 前端只在 header 非空时才把 URL 包进 /api/spider-source/proxy-play，
+    //      该代理有 30s 超时、只给主清单带头，导致直链/本地中转都加载失败 → 空 header 让播放器直连。
+    //   2) 上游 /api/m3u8/ 和 AES KEY 对含 iPhone/Android/AppleCoreMedia 的 UA 一律 404：
+    //      这类客户端（手机浏览器/AVPlayer/安卓原生播放器）改不了自己的 UA → 走本地中转拉清单与 KEY，分片直连 CDN。
+    //      桌面浏览器 / ExoPlayer / VLC / mpv / CFNetwork 等 UA 上游直接放行（且回显 Origin ACAO）→ 直接给上游 m3u8，不开端口、无预取延迟。
     let outUrl = playId;
     let mode = 'direct';
     const decision = relayDecision(context);
     let needRelay = decision.relay;
     let reason = decision.reason;
-    if (!needRelay && reason !== 'env-off' && /^https?:\/\//i.test(playId)) {
-      try {
-        const info = await inspectPlaylist(playId);
-        await OmniBox.log('info', `[play] inspect need=${info.need ? 1 : 0} why=${info.why || '-'} segs=${info.segs || 0}`);
-        if (info.need) { needRelay = true; reason = `m3u8-${info.why}`; }
-      } catch (_) {}
-    }
     if (needRelay && /^https?:\/\//i.test(playId)) {
       try {
         const srv = await ensureRelayServer();
@@ -975,18 +1060,16 @@ async function play(params, context) {
           mode = 'relay';
         } else {
           await OmniBox.log('info', `[play] 中转启动失败，回退直链 (${reason})`);
+          reason += '+relay-start-failed';
         }
       } catch (e) {
         await OmniBox.log('info', `[play] 中转异常，回退直链: ${e.message}`);
+        reason += '+relay-err';
       }
     }
     await OmniBox.log('info', `[play] v=${SCRIPT_VERSION} mode=${mode} reason=${reason} ua=${clientUaOf(context).slice(0, 70)} url=${outUrl.slice(0, 160)}`);
 
-    // 中转模式只留 UA：播放器只跟本机中转打交道，多余的 Referer/Origin 反而可能被宿主透传坏 CORS
-    const header = mode === 'relay'
-      ? { 'User-Agent': DESKTOP_UA }
-      : { 'User-Agent': DESKTOP_UA, 'Referer': `${SITE_API}/`, 'Origin': SITE_API };
-
+    const header = {};
     return {
       parse: 0,
       jx: 0,

@@ -3457,3 +3457,22 @@ require(SCRIPT);
   - 视频在多个 `<div class="dplayer" data-config='{...}'>`，`data-config` JSON 中 `video.url` 是 m3u8（`hls.wobiuy.cn`）。同标题下连续多个 dplayer 是并列片段而非替代线路 → 归入单线路多集（取 gap 中最后一个 `<h2>/<h3>` 作章节名，重名加 `（2）` 序号；`data-video_title` 尾 3 位是全局视频序号 `003/004` 不能当段号）。`m3u8` / `.ts` / `#EXT-X-KEY` AES key 全部裸请求 200 且 `ACAO:*` → `play` 返回 `parse:0` 且 `header:{}` 直连，避免宿主 proxy-play。
 - **坑**：JSDoc 的 `@description` 里别写 `line*/cloudfront`（`*/` 会提前闭合注释导致 SyntaxError）。
 
+
+
+## #188 爱豆.js v1.6.9：彻底修复「视频加载不出来」（header 恒空避开 proxy-play + 中转只代理 m3u8 与 KEY）
+- 用户反馈 (m39420)「爱豆.js 视频加载不出来」。原 v1.6.8 逻辑：`play` 无论 direct 还是 relay 都返回非空 `header`（含 `User-Agent`/Referer/Origin），桌面直链且 `inspectPlaylist` 未命中时直接返回原站 m3u8+header。
+- **根因①（宿主 proxy-play）**：OmniBox 前端只在 `header` 非空时把 URL 包成 `/api/spider-source/proxy-play`（30s 硬超时，且 `header` 只作用于主清单请求，后续 KEY/分片不带 UA 头；中转 URL 指向内网/容器 IP 时 Go 代理还可能够不到或桥接回环失败）。v1.6.8 连中转模式也带非空 `header` → 连中转也一并被塞进 `proxy-play`。
+- **根因②（站点 UA 分流实测）**：`w18.aida5.buzz`（所有镜像 w11/w14/w15/w17/w18 规则一致）对 `/api/m3u8/*.m3u8` 与 AES KEY `/api/m3u8/md5/<hash>.php`：
+  - 含 `iPhone` / `Android` / `AppleCoreMedia`（及 `stagefright`）UA → **404**（`Android` 关键字是触发条件；`CFNetwork`、`QuickTime` 不含这些词的 UA 200）。
+  - `curl/*` / `okhttp/*` / `Python-urllib/*` UA → **挂起超时（tarpit）**，不是 TLS 指纹（`curl -A desktopUA` 1s 内 200）。
+  - 桌面 Chrome（含 Mac Safari UA）、`ExoPlayer`、`VLC`、`mpv`、`CFNetwork`、`QuickTime` UA → **200**。
+  - m3u8 和 KEY 的 CORS：请求不带 `Origin` 时无 `ACAO`；带任意 `Origin` 时**回显该 Origin 到 `ACAO`**（预检 OPTIONS 200/204），`Content-Type` 为 `application/octet-stream`（原生 hls.js 直链可读）。
+  - 分片 CDN（`font1.ghjfg.shop`、`v1.passtorch.art` 的 `.pdf`）：**所有 UA（含 iPhone/AppleCoreMedia）全 200 且 `ACAO: *`** → 分片完全不需要中转！
+  - 清单两类：VIP 大片（4343 段，459KB）无 `#EXT-X-KEY` 且段全绝对 URL；免费片（typeId=6）有 `URI="/api/m3u8/md5/<code>.php",IV=0x000...` 显式 IV（也存在缺 IV 老片），KEY 16B 固定。
+- **修法（v1.6.9）**：
+  1. `play` **恒返回 `header: {}`**（`parse:0, jx:0`）→ 前端不包 `proxy-play`，浏览器 hls.js / 原生播放器直连，上游回显 Origin 的 ACAO 天然匹配浏览器源。
+  2. `relayDecision`：仅当 UA 匹配 `iPhone|iPad|iPod|Android|Mobile|HarmonyOS|AppleCoreMedia|stagefright|Dalvik` 等上游必 404 的客户端时走本地中转（`AIDOU_RELAY=0` 强制直链 / `=1` 强制中转）；桌面与 ExoPlayer/VLC/CFNetwork 等直接返回上游 m3u8（**删掉 `inspectPlaylist` 预取**，桌面 play 1ms 返回、不占端口、不预拉 459KB 清单）。
+  3. 本地中转瘦身与 KEY 代理：`normalizePlaylist` 把 `#EXT-X-KEY` 的 URI 改写为 `${relayBase}/aidou/key?u=<b64url(abs)>`（`relayBase` 取请求自身的 `Host` 头，客户端能拉清单就一定能拉 KEY），缺 IV 仍按 `seq+idx` 补显式 IV；**分片默认保留 CDN 绝对地址直连**（`AIDOU_RELAY_SEG=1` 才中转分片）。新增 `/aidou/key` 路由：`fetchUpstreamBuffer`（原生 http/https、强制 `DESKTOP_UA`、Referer 同源、`Accept-Encoding: identity`、跟 3xx ≤4）拉 16B 密钥 + 30min 内存缓存（上限 512 清表）+ CORS 回显 Origin；`isAllowedKeyHost` 白名单放行 `aida5.buzz` 及子域/镜像/SITE_API 并拒绝私网 IP。
+  4. `relayBaseFor`：优先 `context.baseURL` 的 hostname（客户端访问宿主实际用的地址），再 `Host` 头，`localhost/0.0.0.0` 回退 `detectLanIp()`。`ensureRelayServer` 启动失败自动回退直链空 header。
+- **验证**（`/tmp/aidou/test_v169.js` 真网全过）：桌面 VIP 直链 `header:{}`、带 Origin 请求 m3u8 200 且 `ACAO=Origin`、seg0 首字节 `47`；iPhone 中转 VIP 清单 `Content-Type: application/vnd.apple.mpegurl`、分片绝对直连；免费加密片（40957）中转清单 KEY 指向同 relay 端口 `/aidou/key?u=`、带 iPhone UA 拉 KEY 200/16B/ACAO 回显、OPTIONS 204、缓存二次命中 1ms、用该 KEY+IV 解 seg0 首字节 `47401110`（TS 同步字节）；`AppleCoreMedia`→relay、`ExoPlayer`→direct、Mac Safari UA 200、忙端口回退直链、`AIDOU_RELAY=0` 直链、私网 KEY 403 全过。
+- **运维提醒**：移动端/AVPlayer 走本地中转需播放器所在设备能访问中转端口（默认 10010）。Docker bridge 部署须映射 `-p 10010:10010`（或用 host 网络 / 改 `AIDOU_RELAY_PORT` 已映射端口 / `AIDOU_RELAY_BASE` 指定反代后的中转地址）。桌面浏览器直链无需任何端口映射。
