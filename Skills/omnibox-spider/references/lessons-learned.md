@@ -3527,3 +3527,15 @@ require(SCRIPT);
   - `_parse_cards` / `_content_image_urls` 正则改 `(?<![\w:-])z-image-loader-url` 防误抓 Vue `:z-image-loader-url="user.imageUrl"`；详情封面加 `og:image` 回退。
 - 实测：home 20/20 内联（冷 ~9~15s 受 CDN 带宽限制，热磁盘缓存 ~2s）、category 15/15 内联、search 20/20 内联（冷 ~7s、热 ~1.3s）、无命中搜索 0 条、detail 封面内联 + 1 线路 play 正常；强制禁用 libcrypto 时纯 Python AES 解封面正常。
 
+### #193 音乐目录 5 脚本检测与修复（DJ音乐/世纪音乐/枫叶音乐/芸芸音乐/AAZ音乐网）
+- 目录同步：`Silent1566/OmniBox-Spider` 的 `音乐/` 5 个脚本下载到 `f1161291` 同名路径，`@downloadURL` 指向本仓库。真网测试发现并修复：
+  1. `DJ音乐.js` v1.0.8：`play` 页内联 `music.file: ''` 是空字符串（djuu 改版由前端 `$.post('/ajax/playUrl',<built-in function id>)` 动态拉流）。修法：play 在解析不到 `music.file` 时 `POST https://www.djuu.com/ajax/playUrl`（form `id=<数字id>` + `X-Requested-With: XMLHttpRequest` + Referer play 页）取 `res.data.url`（m4a，206 `audio/mp4`）。
+  2. `世纪音乐.js` v1.0.2：源站 `4c44.com` 所有页面套人机验证 HTML（`csrf_token` + `human_check=on`），未过验证时列表为空、detail 标题变成「🎵 人机验证」。修法：维护内存 CookieJar，`getDOM` 检测验证页自动 `POST csrf_token&human_check=on` 后重取（session 45min 缓存）。另外 `data/down.php?ac=music&id=` 是**下载接口**，有每日下载次数限制（超量返回 `<script>alert('您的下载次数已用完！')...`），试听不能靠它；官方网页端试听走 `POST https://www.4c44.com/js/play.php`（form `id=<songId>&type=music`，`X-Requested-With: XMLHttpRequest`），返回 JSON `{msg:1,title,pic,url,lrc}`（url 换 https 后 206 直链，且自带 LRC 歌词）。DOM 注意：列表里 `.pic a` 在 `.name a` 前面，不能 `node.find(".name a, a")` 取第一个；标题去 `<div class="playhimg h1">` / 清洗 `<title>` 的 `MP3免费下载...` 后缀；去掉原脚本写死的 `https://p2.music.126.net/xxx/...` 假封面。
+  3. `枫叶音乐.js` v1.1.0：后端 `fy-musicbox-api.mu-jie.cc`（含主域 `mu-jie.cc`）DNS 失效 NXDOMAIN。整文件改用 `music.163.com` 公开 Web API（13 歌单分类 + 歌单/单曲二级展开 + 搜索 + Meting 多源 HEAD 探测 + enhance 全曲优先 + LRC）。
+  4. `芸芸音乐.js` v1.0.3：播放解析器 `https://music-api.gdstudio.xyz/api.php` 全挂（HTTP 521）。改为 `api.qijieya.cn/meting/` 与 `api.injahow.cn/meting/` HEAD 跟 302 探测（校验最终 URL 是 `music.126.net` 或 `Content-Type` 含 `audio`）+ `music.163.com/api/song/enhance/player/url`（过滤 `<2MB` 试听片段除非无全曲），最多给 4 个音质候选 URL；`music.163.com` 歌词接口正常。
+  5. `AAZ音乐网.py` v1.1.0：源站 `https://www.aaz.cx/` 服务器过载（nginx 502 / 源站 CPU 占满），用 `OmniBox.request`（标准库 urllib + 网易云接口，无第三方依赖）整文件重写，6 分类（推荐歌单/排行榜/热门歌单/热门歌手/新专辑/高清MV），MV 走 `/api/mv/detail` 的 `brs` mp4 直链。
+- 通用经验：
+  - 网易云 `/api/search/get` 返回的 `album` 字段**没有 `picUrl`**（只有 `picId`），而 `/api/song/detail?ids=[id1,id2]` 返回 `album.picUrl`（旧格式，不是 `al.picUrl`）—— 搜索列表封面用 `/api/song/detail` 批量补，一行代码全列表 100% 有图。
+  - `Meting` `type=url` 端点有的实例 HEAD/GET 302 到 `music.126.net`，但若 IP 被网易限制会 302 到 `mp3` 无效或超时；并发多镜像 + 校验最终 host/Content-Type 最稳。Meting `type=search` 在 qijieya 返回 `[]` 不可用。
+  - 4c44 榜单/歌单/歌手详情里的 `.play_list li` 链接（`href`）无封面图，封面可从详情页侧栏 `.play_singer .pic img` 或歌名搜索补。
+

@@ -2,7 +2,8 @@
 // @author 
 // @description 
 // @dependencies: axios, cheerio
-// @version 1.0.1
+// @version 1.0.2
+// @description 自动过 4c44 勾选式人机验证（Cookie 会话保持与自动重验）+ 修复详情标题误取侧栏 h1 + 封面 http 升 https + play 预解析 302 到 126.net https 直链并返回顶层 url + 网易云同步 LRC 歌词
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/音乐/世纪音乐.js
 
 /**
@@ -115,7 +116,7 @@ function cleanSongName(name) {
 function getImage(url, options = {}) {
   const { isSinger = false, isMV = false } = options;
   if (!url) return "";
-  let finalUrl = absUrl(url);
+  let finalUrl = absUrl(url).replace(/^http:\/\//i, "https://");
   if (isSinger) {
     finalUrl = finalUrl.replace("param=200y200", "param=500y500").replace("?param=200y200", "?param=500y500");
   }
@@ -128,18 +129,100 @@ function getImage(url, options = {}) {
 /**
  * 请求 HTML 并返回 cheerio 实例
  */
+const cookieJar = new Map();
+const verifyMeta = { lastAt: 0, inflight: null };
+
+function saveCookies(headers) {
+  const raw = headers && (headers["set-cookie"] || headers["Set-Cookie"]);
+  const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+  for (const line of list) {
+    const first = String(line || "").split(";")[0];
+    const idx = first.indexOf("=");
+    if (idx > 0) cookieJar.set(first.slice(0, idx).trim(), first.slice(idx + 1).trim());
+  }
+}
+
+function cookieHeader() {
+  return Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function isVerifyHtml(text) {
+  const t = String(text || "");
+  if (t.length > 60000) return false;
+  return t.includes('name="human_check"') || t.includes("id=\"verifyForm\"") ||
+    (t.includes("人机验证") && t.includes("csrf_token")) ||
+    (t.includes("安全验证") && t.includes("csrf_token") && !t.includes("/mp3/"));
+}
+
+function requestHeaders(extra = {}) {
+  const h = { ...DEFAULT_HEADERS, ...extra };
+  const ck = cookieHeader();
+  if (ck) h.Cookie = ck;
+  return h;
+}
+
+async function passVerifyPage(targetUrl, pageHtml) {
+  const html = String(pageHtml || "");
+  const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/) || html.match(/name=["']csrf_token["'][^>]*value=["']([^"']+)["']/);
+  if (!csrfMatch) return false;
+  const token = csrfMatch[1];
+  const baseUrl = new URL(targetUrl);
+  const pageUrl = targetUrl;
+  const body = `csrf_token=${encodeURIComponent(token)}&human_check=on`;
+  const res = await httpClient.post(pageUrl, body, {
+    headers: requestHeaders({
+      "Content-Type": "application/x-www-form-urlencoded",
+      Referer: baseUrl.origin + "/",
+      Origin: baseUrl.origin,
+    }),
+    maxRedirects: 5,
+  });
+  saveCookies(res.headers);
+  verifyMeta.lastAt = Date.now();
+  return true;
+}
+
+async function ensureSession(targetUrl) {
+  const now = Date.now();
+  if (cookieJar.size > 0 && now - verifyMeta.lastAt < 45 * 60 * 1000) return;
+  if (!verifyMeta.inflight) {
+    verifyMeta.inflight = (async () => {
+      try {
+        const res = await httpClient.get(`${HOST}/`, { headers: requestHeaders({ Referer: `${HOST}/` }) });
+        saveCookies(res.headers);
+        const txt = typeof res.data === "string" ? res.data : String(res.data || "");
+        if (isVerifyHtml(txt)) await passVerifyPage(`${HOST}/`, txt);
+        else verifyMeta.lastAt = Date.now();
+      } catch (e) {
+        logWarn(`预热会话失败: ${e.message}`);
+      } finally {
+        verifyMeta.inflight = null;
+      }
+    })();
+  }
+  await verifyMeta.inflight;
+}
+
 async function getDOM(pathOrUrl, retry = 2) {
   const targetUrl = absUrl(pathOrUrl);
   for (let i = 0; i <= retry; i += 1) {
     try {
       const response = await httpClient.get(targetUrl, {
-        headers: {
-          ...DEFAULT_HEADERS,
-          Referer: `${HOST}/`,
-        },
+        headers: requestHeaders({ Referer: `${HOST}/` }),
       });
-      if (response.status === 200 && response.data) {
-        return cheerio.load(response.data);
+      saveCookies(response.headers);
+      let html = typeof response.data === "string" ? response.data : String(response.data || "");
+      if (isVerifyHtml(html)) {
+        logInfo(`命中人机验证页，自动提交勾选验证: ${targetUrl}`);
+        const ok = await passVerifyPage(targetUrl, html);
+        if (ok) {
+          const res2 = await httpClient.get(targetUrl, { headers: requestHeaders({ Referer: `${HOST}/` }) });
+          saveCookies(res2.headers);
+          html = typeof res2.data === "string" ? res2.data : String(res2.data || "");
+        }
+      }
+      if (response.status === 200 && html && !isVerifyHtml(html)) {
+        return cheerio.load(html);
       }
       logWarn(`请求失败 status=${response.status}, url=${targetUrl}`);
     } catch (error) {
@@ -299,11 +382,12 @@ async function getHomeRecommendList() {
     seen.add(vodId);
     const songId = (href.split("/").pop() || "").replace(".html", "");
     const playUrl = `music://${HOST}/data/down.php?ac=music&id=${songId}`;
-    const fullName = singer ? `${singer} - ${name}` : name;
+    const cleanSinger = /^\d{1,2}:\d{2}$/.test(singer || "") ? "" : singer;
+    const fullName = (cleanSinger ? `${cleanSinger} - ${name}` : name).replace(/\s*-\s*\d{1,2}:\d{2}\s*$/, "");
     const item = {
       vod_id: vodId,
       vod_name: cleanText(fullName),
-      vod_pic: getImage(pic) || "https://p2.music.126.net/xxx/song.jpg",
+      vod_pic: getImage(pic) || "",
       vod_remarks: remarks,
       _type: "song",
       _song_id: songId,
@@ -329,7 +413,7 @@ async function getHomeRecommendList() {
     const item = {
       vod_id: vodId,
       vod_name: cleanText(name),
-      vod_pic: getImage(pic, { isMV: true }) || "https://p2.music.126.net/xxx/mv_default.jpg",
+      vod_pic: getImage(pic, { isMV: true }) || "",
       vod_remarks: remarks,
       _type: "mv",
       _mv_id: mvId,
@@ -346,27 +430,34 @@ async function getHomeRecommendList() {
 
   $("#datalist li, .lkmusic_list li, .layui-row.lkbj li").each((_, el) => {
     const node = $(el);
-    const a = node.find(".name a.url, .name a, a").first();
+    const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
     const href = a.attr("href") || "";
     if (!href.includes("/mp3/")) return;
-    const name = a.text().trim();
-    const singer = node.find(".singer, p a, .artist a, .author a").first().text().trim();
+    const titleAttr = String(a.attr("title") || "").trim();
+    const rawName = titleAttr || a.text().trim();
+    let singer = String(node.find("a.singer").first().attr("title") || node.find("a.singer").first().text() || "").trim();
+    if (!singer) singer = String(node.find("p a").first().text() || "").trim();
     const pic = node.find(".pic img, img").first().attr("src") || "";
-    pushMusicItem(href, name, singer, pic, "🎵 正在播放");
+    if (titleAttr.includes(" - ")) {
+      const tClean = titleAttr.replace(/\s*-\s*\d{1,2}:\d{2}\s*$/, "").trim();
+      pushMusicItem(href, tClean.split(" - ").slice(1).join(" - ").trim(), tClean.split(" - ")[0].trim(), pic, "🎵 正在播放");
+      return;
+    }
+    pushMusicItem(href, rawName.replace(/\s*-\s*\d{1,2}:\d{2}\s*$/, ""), singer, pic, "🎵 正在播放");
   });
 
   $(".ilingkuplay_list li, .play_list li, .song_list li").each((_, el) => {
     const node = $(el);
-    const a = node.find(".name a, a").first();
+    const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
     const href = a.attr("href") || "";
     if (!href.includes("/mp3/")) return;
     const name = a.text().trim();
-    pushMusicItem(href, name, "", "https://p2.music.126.net/xxx/new.jpg", "✨ 新歌推荐");
+    pushMusicItem(href, name, "", "", "✨ 新歌推荐");
   });
 
   $(".video_list li, .ilingku_list li").each((_, el) => {
     const node = $(el);
-    const a = node.find(".name a, a").first();
+    const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
     const href = a.attr("href") || "";
     if (!href.includes("/mp4/")) return;
     const name = a.text().trim();
@@ -443,7 +534,7 @@ async function category(params) {
         list: pageData.map(([id, name]) => ({
           vod_id: `rank_${id}`,
           vod_name: name,
-          vod_pic: "https://p2.music.126.net/xxx/rank_default.jpg?param=500y500",
+          vod_pic: "",
           vod_remarks: "📊 点击播放完整榜单",
           style: { type: "rect", ratio: 1.33 },
         })),
@@ -465,7 +556,7 @@ async function category(params) {
       const list = [];
       $(".video_list li, .ilingku_list li").each((_, el) => {
         const node = $(el);
-        const a = node.find(".name a, a").first();
+        const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
         const href = a.attr("href") || "";
         if (!href.includes("/playlist/")) return;
         list.push({
@@ -516,7 +607,7 @@ async function category(params) {
       const list = [];
       $(".video_list li, .play_list li, .ilingku_list li").each((_, el) => {
         const node = $(el);
-        const a = node.find(".name a, a.url, a.name, a").first();
+        const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
         const href = a.attr("href") || "";
         if (!href.includes("/mp4/")) return;
         const rawName = a.text().trim();
@@ -526,7 +617,7 @@ async function category(params) {
         list.push({
           vod_id: mixId,
           vod_name: cleanSongName(rawName),
-          vod_pic: getImage(pic, { isMV: true }) || "https://p2.music.126.net/xxx/mv_default.jpg",
+          vod_pic: getImage(pic, { isMV: true }) || "",
           vod_remarks: artist ? `🎬 MV · ${artist}` : "🎬 MV",
           style: { type: "rect", ratio: 1.78 },
         });
@@ -551,7 +642,7 @@ async function search(params) {
     const list = [];
     $(".play_list li, .video_list li").each((_, el) => {
       const node = $(el);
-      const a = node.find(".name a, a").first();
+      const a = node.find(".name a").first().length ? node.find(".name a").first() : node.find("a[title]").first();
       const href = a.attr("href") || "";
       if (!href) return;
       const name = cleanText(a.text().trim());
@@ -608,7 +699,7 @@ async function detail(params) {
           {
             vod_id: rawVideoId,
             vod_name: `📊 ${rankType}`,
-            vod_pic: "https://p2.music.126.net/xxx/rank_default.jpg?param=500y500",
+            vod_pic: "",
             vod_content: `排行榜：${rankType}，共 ${episodes.length} 首`,
             vod_play_sources: [buildPlaySource("📊 排行榜", episodes)],
           },
@@ -643,7 +734,9 @@ async function detail(params) {
 
     // 4) 通用详情页面
     const $ = await getDOM(videoId);
-    const title = cleanText($("h1").first().text().trim() || ($("title").first().text() || "").split("_")[0]);
+    const rawTitleTag = String($("title").first().text() || "").replace(/MP3免费下载.*$/, "").replace(/LRC动态歌词.*$/, "").replace(/[-_]?世纪音乐网.*$/, "").trim();
+    const h1Song = $(".playhimg h1, .djname h1").first().text().trim();
+    const title = cleanText(h1Song || rawTitleTag || "");
     const pic =
       $(".playhimg img, .djpic img, .video_list .pic img, .pic img")
         .first()
@@ -654,6 +747,7 @@ async function detail(params) {
       const songId = (videoId.split("/").pop() || "").replace(".html", "");
       const singer = $(".play_singer .name a, .singer a, .artist a").first().text().trim();
       const displayName = singer ? `${singer} - ${cleanSongName(title)}` : cleanSongName(title);
+      songTitleHintMap.set(songId, displayName);
       return {
         list: [
           {
@@ -801,38 +895,122 @@ function filterLrcAds(lrcText) {
     .join("\n");
 }
 
-async function getLrcBySongId(songId) {
+function extractCleanSongId(val) {
+  const m = String(val || "").match(/[?&]id=([^&]+)/);
+  if (m) return m[1];
+  return "";
+}
+
+const songTitleHintMap = new Map();
+
+async function getNeteaseLrc(keyword) {
+  const kw = String(keyword || "").replace(/[🎵🎬📀📊👤]/g, "").trim();
+  if (!kw || !/[\u4e00-\u9fa5a-zA-Z]/.test(kw)) return "";
+  try {
+    const sr = await httpClient.get(`https://music.163.com/api/search/get?s=${encodeURIComponent(kw)}&type=1&offset=0&limit=3`, {
+      headers: { "User-Agent": DEFAULT_HEADERS["User-Agent"], Referer: "https://music.163.com/" },
+    });
+    const data = typeof sr.data === "string" ? JSON.parse(sr.data) : sr.data;
+    const songs = (data && data.result && data.result.songs) || [];
+    for (const sg of songs) {
+      if (!sg || !sg.id) continue;
+      const lr = await httpClient.get(`https://music.163.com/api/song/lyric?id=${sg.id}&lv=1&kv=1&tv=-1`, {
+        headers: { "User-Agent": DEFAULT_HEADERS["User-Agent"], Referer: "https://music.163.com/" },
+      });
+      const lj = typeof lr.data === "string" ? JSON.parse(lr.data) : lr.data;
+      const lrc = lj && lj.lrc && lj.lrc.lyric ? String(lj.lrc.lyric) : "";
+      if (/\[\d{2}:\d{2}/.test(lrc)) return lrc.trim();
+    }
+  } catch (_) {}
+  return "";
+}
+
+async function getLrcBySongId(songId, titleHint = "") {
   if (!songId) return "";
   const cacheKey = `lrc_${songId}`;
   if (lrcCache.has(cacheKey)) return lrcCache.get(cacheKey);
 
   const tryUrls = [
+    `${HOST}/data/down.php?ac=music&lk=txt&id=${songId}`,
     `${HOST}/down.php?ac=music&lk=txt&id=${songId}`,
     `${HOST}/data/lrc/${songId}.lrc`,
   ];
 
+  let plainFallback = "";
   for (const url of tryUrls) {
     try {
       const res = await httpClient.get(url, {
         responseType: "arraybuffer",
-        headers: { ...DEFAULT_HEADERS, Referer: `${HOST}/` },
+        headers: requestHeaders({ Referer: `${HOST}/mp3/${songId}.html`, "X-Requested-With": "XMLHttpRequest" }),
       });
       if (res.status !== 200 || !res.data) continue;
-      const text = Buffer.from(res.data).toString("utf-8");
-      if (/\[\d{2}:\d{2}/.test(text)) {
-        const finalLrc = filterLrcAds(text);
+      const raw = Buffer.from(res.data).toString("utf-8");
+      if (raw.includes("<title>") || raw.includes("<html")) continue;
+      if (/\[\d{2}:\d{2}/.test(raw)) {
+        const finalLrc = filterLrcAds(raw);
         lrcCache.set(cacheKey, finalLrc);
         return finalLrc;
       }
-    } catch (_) {
-      // 单个源失败不影响继续尝试
-    }
+      // 4c44 纯文本歌词：去掉站点问候广告头
+      const cleanPlain = raw.split(/\r?\n/).filter(line => !/欢迎来访|4c44\.com|世纪音乐网|www\./.test(line)).join("\n").trim();
+      if (cleanPlain.length > 40) plainFallback = cleanPlain;
+    } catch (_) {}
   }
 
-  return "";
+  const lrc = await getNeteaseLrc(titleHint);
+  const result = lrc || plainFallback;
+  if (result) lrcCache.set(cacheKey, result);
+  return result;
 }
 
-// ==================== 播放接口 ====================
+async function resolveSiteMediaUrl(url, refererUrl) {
+  try {
+    const res = await httpClient.get(url, {
+      maxRedirects: 0,
+      validateStatus: (st) => st >= 200 && st < 400,
+      responseType: "arraybuffer",
+      headers: requestHeaders({ Referer: refererUrl || `${HOST}/` }),
+    });
+    const loc = res.headers && (res.headers.location || res.headers.Location);
+    if (loc) {
+      const abs = new URL(String(loc), HOST).href;
+      return abs.replace(/^http:\/\//i, "https://");
+    }
+    return url.replace(/^http:\/\//i, "https://");
+  } catch (e) {
+    logWarn(`解析 302 播放地址异常，回退原地址: ${e.message}`);
+    return url.replace(/^http:\/\//i, "https://");
+  }
+}
+
+async function postPlayApi(songId, type = "music", refererUrl = "") {
+  try {
+    await ensureSession(refererUrl || `${HOST}/`);
+    const res = await httpClient.post(`${HOST}/js/play.php`, `id=${encodeURIComponent(songId)}&type=${encodeURIComponent(type)}`, {
+      headers: requestHeaders({
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        Origin: HOST,
+        Referer: refererUrl || `${HOST}/mp3/${songId}.html`,
+      }),
+      maxRedirects: 3,
+    });
+    saveCookies(res.headers);
+    const txt = typeof res.data === "string" ? res.data : JSON.stringify(res.data || {});
+    const j = JSON.parse(txt || "{}");
+    if (Number(j.msg) === 1 && j.url) {
+      return {
+        url: String(j.url).replace(/^http:\/\//i, "https://"),
+        pic: j.pic ? String(j.pic).replace(/^http:\/\//i, "https://") : "",
+        lrc: typeof j.lrc === "string" && /\[\d{2}:\d{2}/.test(j.lrc) ? j.lrc.trim() : "",
+        title: j.title || "",
+      };
+    }
+  } catch (e) {
+    logWarn(`js/play.php 解析失败(${songId}): ${e.message}`);
+  }
+  return null;
+}
 
 async function play(params) {
   const playId = String(params.playId || "").trim();
@@ -843,42 +1021,51 @@ async function play(params) {
 
     let finalUrl = playId;
     let parse = 0;
+    let lrc = "";
 
-    // 统一处理 music:// 协议
     if (finalUrl.startsWith("music://")) {
       finalUrl = finalUrl.replace("music://", "");
       if (!/^https?:\/\//i.test(finalUrl)) finalUrl = `https://${finalUrl}`;
     }
 
-    // 如果是详情页地址，转换成直链
-    if (finalUrl.includes("/mp3/")) {
-      const songId = (finalUrl.split("/").pop() || "").replace(".html", "");
-      finalUrl = `${HOST}/data/down.php?ac=music&id=${songId}`;
+    const origUrl = finalUrl;
+    const isSong = origUrl.includes("ac=music") || origUrl.includes("/mp3/");
+    const songId = isSong
+      ? (extractCleanSongId(origUrl) || ((origUrl.match(/\/mp3\/([^/.]+)\.html/) || [])[1] || ""))
+      : "";
+
+    if (songId) {
+      // 官方网页端在线试听接口（不限下载次数，自带 LRC 歌词）
+      const pj = await postPlayApi(songId, "music", origUrl.includes("/mp3/") ? origUrl : `${HOST}/mp3/${songId}.html`);
+      if (pj && pj.url) {
+        finalUrl = pj.url;
+        lrc = pj.lrc || "";
+      } else {
+        const downUrl = `${HOST}/data/down.php?ac=music&id=${songId}`;
+        const resolved = await resolveSiteMediaUrl(downUrl, `${HOST}/mp3/${songId}.html`);
+        if (resolved && /\.mp3|\.m4a|music\.126\.net/i.test(resolved)) finalUrl = resolved;
+      }
+      if (!lrc) {
+        let hint = songTitleHintMap.get(songId) || "";
+        lrc = await getLrcBySongId(songId, hint);
+      }
     } else if (finalUrl.includes("/mp4/")) {
       const mvId = (finalUrl.split("/").pop() || "").replace(".html", "");
       finalUrl = `${HOST}/data/down.php?ac=vplay&id=${mvId}&q=1080`;
+      const resolved = await resolveSiteMediaUrl(finalUrl, origUrl);
+      if (resolved) finalUrl = resolved;
+    } else if (origUrl.includes("ac=vplay")) {
+      const resolved = await resolveSiteMediaUrl(origUrl, `${HOST}/`);
+      if (resolved) finalUrl = resolved;
     }
 
-    // 常见直链后缀可直接播放
-    if (/\.(m3u8|mp4|mp3|flv|wav|aac|ogg|m4a)(\?|$)/i.test(finalUrl)) {
-      parse = 0;
-    }
-
-    // 歌词增强：仅歌曲尝试加载
-    let lrc = "";
-    if (/ac=music/i.test(finalUrl)) {
-      const match = /[?&]id=([^&]+)/i.exec(finalUrl);
-      const songId = match ? match[1] : "";
-      lrc = await getLrcBySongId(songId);
-    }
-
+    parse = 0;
+    await logInfo(`播放解析完成: ${finalUrl.slice(0, 90)} hasLrc=${!!lrc}`);
     return {
-      urls: [{ name: "播放", url: finalUrl }],
+      urls: [{ name: flag || "播放", url: finalUrl }],
+      url: finalUrl,
       parse,
-      header: {
-        "User-Agent": DEFAULT_HEADERS["User-Agent"],
-        Referer: `${HOST}/`
-      },
+      header: { "User-Agent": DEFAULT_HEADERS["User-Agent"] },
       ...(lrc ? { lrc } : {})};
   } catch (error) {
     logError("播放失败", error);

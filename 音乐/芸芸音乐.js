@@ -1,5 +1,6 @@
 // @name 芸芸音乐[听]
-// @version 1.0.2
+// @version 1.0.3
+// 修复播放：原 gdstudio 音质接口 521 失效，改为 Meting 302 直链解析（HEAD 零下载体校验）+ 网易云官方 player/url 接口（过滤 30 秒试听片段，全曲优先）
 // @author Silent1566
 // @origin repo.tvshare.cn/api/files/download/[REDACTED]
 // @push 0
@@ -12,7 +13,6 @@ module.exports = { home, category, detail, search, play };
 runner.run(module.exports);
 
 const SOURCE_NAME = "芸芸音乐";
-const GD_API = "https://music-api.gdstudio.xyz/api.php";
 const NETEASE_HOST = "https://music.163.com";
 const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1";
 
@@ -309,7 +309,7 @@ async function getSongDetail(songId) {
 }
 
 async function detail(params, context) {
-  const videoId = String(params?.videoId || "");
+  const videoId = String(params?.videoId || params?.vod_id || params?.id || "");
   try {
     await logInfo("详情入口", { videoId });
     const realVideoId = unwrapDetailVodId(videoId);
@@ -386,7 +386,23 @@ async function search(params, context) {
     if (!keyword) return { page, pagecount: page, total: 0, list: [] };
     const json = await requestJson(`${NETEASE_HOST}/api/search/get?s=${encodeURIComponent(keyword)}&type=1&offset=${(page - 1) * 30}&limit=30`, {});
     const songs = json.result?.songs || json.songs || [];
-    const list = songs.filter(s => s?.id).map(makeSongVod);
+    let picMap = {};
+    const ids = songs.filter(s => s?.id).map(s => s.id).slice(0, 30);
+    if (ids.length) {
+      try {
+        const dj = await requestJson(`${NETEASE_HOST}/api/song/detail?ids=[${ids.join(",")}]`, {});
+        for (const sd of dj.songs || []) {
+          const p = sd.al?.picUrl || sd.album?.picUrl || sd.picUrl || "";
+          if (p) picMap[sd.id] = p;
+        }
+      } catch (_) {}
+    }
+    const list = songs.filter(s => s?.id).map(s => {
+      const item = makeSongVod(s);
+      const realPic = picMap[s.id];
+      if (realPic) item.vod_pic = getPicUrl(realPic, "300y300");
+      return item;
+    });
     await logInfo("搜索完成", { keyword, page, listCount: list.length });
     return {
       page,
@@ -400,9 +416,106 @@ async function search(params, context) {
   }
 }
 
-async function gdGetUrl(songId, br) {
-  const json = await requestJson(`${GD_API}?types=url&id=${encodeURIComponent(songId)}&source=netease&br=${br}`, null);
-  return json;
+const http = require("http");
+const https = require("https");
+
+function headOnce(urlStr, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(urlStr);
+      const mod = u.protocol === "http:" ? http : https;
+      const req = mod.request({
+        protocol: u.protocol, hostname: u.hostname, port: u.port || undefined,
+        path: u.pathname + u.search, method: "HEAD",
+        headers: { "User-Agent": UA, Accept: "*/*" },
+        timeout: timeoutMs, rejectUnauthorized: false,
+      }, (res) => {
+        res.resume();
+        resolve({
+          status: res.statusCode,
+          location: res.headers.location || "",
+          ct: String(res.headers["content-type"] || ""),
+          size: Number(res.headers["content-length"] || 0),
+        });
+      });
+      req.on("timeout", () => { req.destroy(); resolve(null); });
+      req.on("error", () => resolve(null));
+      req.end();
+    } catch (_) { resolve(null); }
+  });
+}
+
+async function resolveMetingHead(startUrl) {
+  let cur = startUrl;
+  for (let hop = 0; hop < 5; hop++) {
+    const r = await headOnce(cur);
+    if (!r) return null;
+    if ([301, 302, 303, 307, 308].includes(r.status) && r.location) {
+      cur = new URL(r.location, cur).href;
+      continue;
+    }
+    const hostOk = /music\.126\.net$/i.test(new URL(cur).hostname);
+    const ctOk = r.ct.includes("audio/");
+    const sizeOk = !r.size || r.size > 1000000;
+    if (r.status >= 200 && r.status < 300 && (hostOk || ctOk) && sizeOk) {
+      return cur.replace(/^http:\/\//i, "https://");
+    }
+    return null;
+  }
+  return null;
+}
+
+async function getEnhanceUrl(songId, br) {
+  try {
+    const json = await requestJson(`${NETEASE_HOST}/api/song/enhance/player/url?ids=[${encodeURIComponent(songId)}]&br=${br}`, {});
+    const d = (json.data || [])[0] || {};
+    if (d.code !== 200 || !d.url) return null;
+    const u = String(d.url).replace(/^http:\/\//i, "https://");
+    const isPreview = /jd-musicrep-ts/i.test(u) || (d.size && d.size < 2000000);
+    return { url: u, size: Number(d.size || 0), preview: isPreview, br };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function resolveNeteaseSongUrls(songId) {
+  const urls = [];
+  const seen = new Set();
+  const previews = [];
+  const push = (label, u) => {
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    urls.push({ name: label, url: u });
+  };
+
+  // 1. 先拉官方接口（快且返回精确字节大小），同时并发解析两个 Meting 302
+  const [eFull, e320, m1, m2] = await Promise.all([
+    getEnhanceUrl(songId, 999000),
+    getEnhanceUrl(songId, 320000),
+    resolveMetingHead(`https://api.qijieya.cn/meting/?server=netease&type=url&id=${encodeURIComponent(songId)}`),
+    resolveMetingHead(`https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(songId)}`),
+  ]);
+
+  // 非试听且体积 >= 2MB 的官方地址优先作为高码率全曲
+  for (const cand of [eFull, e320].filter(Boolean)) {
+    if (!cand.preview && cand.size >= 2000000) {
+      push(cand.br >= 900000 ? "高品质全曲" : "标准全曲", cand.url);
+    }
+  }
+  if (m1) push("音乐专线一", m1);
+  if (m2) push("音乐专线二", m2);
+  for (const cand of [eFull, e320].filter(Boolean)) {
+    if (!cand.preview) push("官方直链", cand.url);
+  }
+
+  // 若全部全曲源均无，回退官方短试听片段（VIP 兜底）
+  if (!urls.length) {
+    for (const cand of [eFull, e320].filter(Boolean)) {
+      if (!previews.some(p => p.url === cand.url)) previews.push(cand);
+    }
+    for (const cand of previews) push("试听片段", cand.url);
+  }
+  return urls;
 }
 
 async function getLyric(songId) {
@@ -425,27 +538,7 @@ async function play(params, context) {
     const songId = String(meta.id || "").trim();
     if (!songId) throw new Error("songId 为空");
 
-    const qualities = [
-      { name: "FLAC无损", br: 2000 },
-      { name: "HQ高品质", br: 320 },
-      { name: "标准品质", br: 192 },
-      { name: "AAC流畅", br: 128 },
-    ];
-
-    const urls = [];
-    const seen = new Set();
-    for (const q of qualities) {
-      try {
-        const res = await gdGetUrl(songId, q.br);
-        const url = res?.url || res?.data?.url || "";
-        if (url && /^https?:\/\//i.test(url) && !seen.has(url)) {
-          seen.add(url);
-          urls.push({ name: q.name, url });
-        }
-      } catch (e) {
-        await logError(`音质地址获取失败 ${q.name}`, e);
-      }
-    }
+    const urls = await resolveNeteaseSongUrls(songId);
 
     if (!urls.length) throw new Error("未获取到可播放地址");
     const [lrc, songInfo] = await Promise.all([

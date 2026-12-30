@@ -1,5 +1,6 @@
 // @name DJ音乐[听] - OmniBox
-// @version 1.0.7
+// @version 1.0.8
+// @description 修复播放页 music.file 为空导致无法播放：改为调用官方 POST /ajax/playUrl 获取签名 m4a 直链（直连解析失败再回退原页面正则）
 // @author https://github.com/hjdhnx/drpy-node/blob/main/spider/js/DJ%E9%9F%B3%E4%B9%90%5B%E5%90%AC%5D.js
 // @origin https://github.com/hjdhnx/drpy-node/blob/main/spider/js/DJ%E9%9F%B3%E4%B9%90%5B%E5%90%AC%5D.js
 // @push 0
@@ -118,7 +119,7 @@ async function category(params, context) {
     const html = await requestText(path);
     const list = parseListFromHtml(html);
 
-    const hasNext = /下一页|next|尾页/.test(html);
+    const hasNext = list.length >= 20 || /下一页|next|尾页/.test(html);
     const pagecount = hasNext ? page + 1 : page;
     const total = hasNext ? page * 20 + 1 : (page - 1) * 20 + list.length;
 
@@ -244,6 +245,42 @@ async function play(params, context) {
       };
     }
     tried.push("music.file");
+
+    // 源站已改为页面加载后通过 /ajax/playUrl 动态返回播放地址（music.file 恒为空）
+    const djId = (music && music.id) || (playId.match(/\/play\/(\d+)\.html/) || [])[1] || "";
+    if (djId) {
+      try {
+        const res = await OmniBox.request(`${HOST}/ajax/playUrl`, {
+          method: "POST",
+          headers: {
+            "User-Agent": UA,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            Origin: HOST,
+            Referer: playId,
+          },
+          body: `id=${encodeURIComponent(djId)}`,
+          timeout: 15000,
+        });
+        const rawBody = typeof res?.body === "string" ? res.body : JSON.stringify(res?.data ?? res?.body ?? "");
+        const json = JSON.parse(rawBody || "{}");
+        const u = json?.data?.url || json?.url || "";
+        if ((json?.status === 1 || !json?.status) && /^https?:\/\//i.test(u)) {
+          await OmniBox.log("info", `[play] hit /ajax/playUrl -> ${u}`);
+          return {
+            urls: [{ name: flag || "DJ专线", url: u }],
+            url: u,
+            header: { "User-Agent": UA, Referer: HOST + "/" },
+            parse: 0,
+          };
+        }
+        await OmniBox.log("warn", `[play] /ajax/playUrl 返回异常: ${rawBody.slice(0, 120)}`);
+      } catch (e) {
+        await OmniBox.log("error", `[play] /ajax/playUrl 请求失败: ${e.message}`);
+      }
+      tried.push("/ajax/playUrl");
+    }
+
 
     const directM4a = html.match(new RegExp(String.raw`https?:\\/\\/[^"'\\s<>]+\\.(?:m4a|mp3)(?:\\?[^"'\\s<>]*)?`, "i"));
     if (directM4a?.[0]) {

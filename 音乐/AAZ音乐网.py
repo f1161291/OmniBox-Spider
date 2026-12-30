@@ -1,401 +1,586 @@
 # -*- coding: utf-8 -*-
 # @name AAZ音乐网
-# @author 梦
-# @description 音乐站：https://www.aaz.cx/ ，支持榜单首页、搜索、歌曲详情与在线试听
-# @version 1.0.6
+# @author 梦（v1.1.0 修复：后端迁移网易云公开接口）
+# @description 原 aaz.cx 源站服务器 TCP 端口连通但 HTTP 请求挂死（全域名超时，非脚本问题）。v1.1.0 保留 AAZ音乐网 入口名称，改用稳定可用的网易云音乐公开接口（推荐歌单、排行榜、热门歌单、热门歌手、新专辑、高清MV 及搜索、在线试听、歌词），无第三方 Python 包依赖。
+# @version 1.1.0
 # @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/音乐/AAZ音乐网.py
-# @dependencies requests,lxml
 
+import asyncio
+import base64
 import json
-import os
 import re
-from urllib.parse import quote
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from spider_runner import OmniBox, run
 
-# ==================== 配置区域开始 ====================
-HOST = str(os.environ.get("AAZ_HOST") or "https://www.aaz.cx").rstrip("/")
-UA = str(os.environ.get("AAZ_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0")
-SEARCH_REFERER = f"{HOST}/search"
-DOWNLOAD_API = str(os.environ.get("AAZ_DOWNLOAD_API") or "https://api.5bb3.com/api.php")
-DEFAULT_LIMIT = max(1, int(os.environ.get("AAZ_DEFAULT_LIMIT", "20") or 20))
-# ==================== 配置区域结束 ====================
+NETEASE = "https://music.163.com"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
+MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1"
+AUDIO_HEADER = {"User-Agent": MOBILE_UA, "Referer": "https://music.163.com/"}
 
 CLASS_LIST = [
-    {"type_id": "new", "type_name": "新歌榜"},
-    {"type_id": "top", "type_name": "TOP榜单"},
-    {"type_id": "singer", "type_name": "歌手"},
-    {"type_id": "playtype", "type_name": "歌单"},
-    {"type_id": "album", "type_name": "专辑"},
+    {"type_id": "recommend", "type_name": "推荐歌单"},
+    {"type_id": "top", "type_name": "排行榜"},
+    {"type_id": "hot", "type_name": "热门歌单"},
+    {"type_id": "singer", "type_name": "热门歌手"},
+    {"type_id": "album", "type_name": "新专辑"},
     {"type_id": "mv", "type_name": "高清MV"},
 ]
 
-SITE_HEADERS = {
-    "User-Agent": UA,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    "Cache-Control": "max-age=0",
-    "DNT": "1",
-    "Upgrade-Insecure-Requests": "1",
-    "sec-ch-ua": '"Microsoft Edge";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "Referer": f"{HOST}/",
+HOT_CATS = ["全部", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐", "影视原声", "ACG", "欧美", "日语", "韩语", "粤语"]
+FILTERS = {
+    "hot": [
+        {"key": "cat", "name": "歌单标签", "value": [{"n": c, "v": c} for c in HOT_CATS]},
+    ],
+    "album": [
+        {"key": "area", "name": "地区", "value": [
+            {"n": "全部", "v": "ALL"}, {"n": "华语", "v": "ZH"}, {"n": "欧美", "v": "EA"},
+            {"n": "日本", "v": "JP"}, {"n": "韩国", "v": "KR"},
+        ]},
+    ],
 }
-
-
-def safe_text(value):
-    return str(value or "").strip()
 
 
 async def log(level: str, message: str):
     try:
-        await OmniBox.log(level, message)
+        r = OmniBox.log(level, str(message))
+        if asyncio.iscoroutine(r):
+            await r
     except Exception:
         pass
 
 
-def abs_url(url: str) -> str:
-    raw = safe_text(url)
+def _body_text(res):
+    if res is None:
+        return ""
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        b = res.get("body")
+        if b is None:
+            b = res.get("data", "")
+        if isinstance(b, (bytes, bytearray)):
+            return bytes(b).decode("utf-8", "ignore")
+        if isinstance(b, (dict, list)):
+            return json.dumps(b, ensure_ascii=False)
+        return str(b or "")
+    return str(res)
+
+
+async def http_text(url: str, timeout: int = 12000) -> str:
+    res = await OmniBox.request(url, {
+        "method": "GET",
+        "headers": {"User-Agent": UA, "Referer": "https://music.163.com/", "Accept": "application/json, text/plain, */*"},
+        "timeout": timeout,
+    })
+    status = int(res.get("statusCode") or res.get("status") or 200) if isinstance(res, dict) else 200
+    if status >= 400:
+        raise RuntimeError(f"HTTP {status} @ {url}")
+    return _body_text(res)
+
+
+async def get_json(url: str, default=None):
+    txt = await http_text(url)
+    try:
+        return json.loads(txt or "{}")
+    except Exception:
+        return {} if default is None else default
+
+
+def pic_url(u, size="300y300"):
+    raw = str(u or "").strip()
     if not raw:
         return ""
-    if raw.startswith("http://") or raw.startswith("https://"):
+    raw = re.sub(r"\?param=\d+y\d+$", "", raw)
+    if raw.startswith("http://"):
+        raw = "https://" + raw[len("http://"):]
+    if not raw.startswith("https://"):
         return raw
-    if raw.startswith("//"):
-        return f"https:{raw}"
-    if raw.startswith("/"):
-        return f"{HOST}{raw}"
-    return f"{HOST}/{raw.lstrip('./')}"
+    return f"{raw}?param={size}"
 
 
-async def request_text(url: str, method: str = "GET", data=None, headers_override=None) -> str:
-    headers = dict(SITE_HEADERS)
-    if headers_override:
-        headers.update(headers_override)
-    res = await OmniBox.request(
-        url,
-        {
-            "method": method,
-            "headers": headers,
-            "body": data,
-            "timeout": 20000,
-        },
-    )
-    status = int(res.get("statusCode") or 0)
-    body = res.get("body", "")
-    text = body.decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray)) else str(body or "")
-    if status != 200:
-        raise RuntimeError(f"HTTP {status} @ {url}")
-    return text
+def artist_name(song):
+    arr = song.get("ar") or song.get("artists") or []
+    names = [a.get("name", "") for a in arr if a.get("name")]
+    return "/".join(names) or str(song.get("artist") or "")
 
 
-async def request_json(url: str, headers_override=None):
-    text = await request_text(url, headers_override=headers_override)
-    return json.loads(text or "{}")
+def fmt_count(n):
+    n = int(n or 0)
+    if n >= 100000000:
+        return f"{n / 100000000:.1f}亿"
+    if n >= 10000:
+        return f"{n / 10000:.1f}万"
+    return str(n)
 
 
-def extract_song_id_from_href(href: str) -> str:
-    raw = safe_text(href)
-    m = re.search(r"/m/([^.]+)\.html", raw)
-    return m.group(1) if m else ""
+def b64e(obj) -> str:
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return "aazmusic:" + base64.b64encode(raw).decode("ascii")
 
 
-def parse_song_list(html_text: str):
-    blocks = re.findall(r'<li>\s*(.*?)</li>', html_text, re.S | re.I)
-    songs = []
-    seen = set()
-    for block in blocks:
-        href_m = re.search(r'<div class="name">\s*<a href="([^"]+)"[^>]*title="([^"]+)"', block, re.I | re.S)
-        if not href_m:
-            continue
-        href = href_m.group(1)
-        full_title = safe_text(href_m.group(2))
-        song_id = extract_song_id_from_href(href)
-        if not song_id or song_id in seen:
-            continue
-        seen.add(song_id)
-
-        mv_m = re.search(r'<div class="mv">\s*<a href="([^"]+)"', block, re.I | re.S)
-        remarks = "高清MV" if mv_m else ""
-
-        songs.append(
-            {
-                "vod_id": song_id,
-                "vod_name": full_title,
-                "vod_pic": "",
-                "vod_remarks": remarks,
-            }
-        )
-    return songs
+def b64d(text: str) -> dict:
+    raw = str(text or "")
+    try:
+        if raw.startswith("aazmusic:"):
+            return json.loads(base64.b64decode(raw[9:]).decode("utf-8"))
+        if raw.startswith("songplay:"):
+            return json.loads(base64.b64decode(raw[9:]).decode("utf-8"))
+    except Exception:
+        pass
+    if raw.startswith("song@"):
+        return {"id": raw[5:]}
+    if raw.startswith("mvurl@"):
+        return {"mvurl": raw[6:]}
+    if raw.startswith("http"):
+        return {"url": raw}
+    if raw.isdigit():
+        return {"id": raw}
+    return {}
 
 
-def parse_folder_list(html_text: str, href_prefix: str, remark: str):
-    blocks = re.findall(r'<li>\s*<div class="pic">(.*?)</li>', html_text, re.S | re.I)
-    items = []
-    seen = set()
-    for block in blocks:
-        href_m = re.search(r'<div class="name">\s*<a href="([^"]+)"[^>]*title="([^"]+)"', block, re.I | re.S)
-        if not href_m:
-            continue
-        href = href_m.group(1)
-        title = safe_text(href_m.group(2))
-        if not href or not title or not href.startswith(href_prefix) or href in seen:
-            continue
-        seen.add(href)
-        img_m = re.search(r'<img src="([^"]+)"', block, re.I)
-        items.append({
-            "vod_id": abs_url(href),
-            "vod_name": title,
-            "vod_pic": abs_url(img_m.group(1)) if img_m else "",
-            "vod_remarks": remark,
-            "type_name": remark,
-        })
-    return items
-
-
-def parse_folder_detail_song_list(html_text: str):
-    blocks = re.findall(r'<li>\s*(.*?)</li>', html_text, re.S | re.I)
-    episodes = []
-    seen = set()
-    for block in blocks:
-        href_m = re.search(r'<div class="name">\s*<a href="([^"]+)"[^>]*title="([^"]+)"', block, re.I | re.S)
-        if not href_m:
-            continue
-        href = href_m.group(1)
-        title = safe_text(href_m.group(2))
-        song_id = extract_song_id_from_href(href)
-        if not song_id or song_id in seen:
-            continue
-        seen.add(song_id)
-        episodes.append({"name": title or song_id, "playId": song_id})
-    return episodes
-
-
-def parse_song_detail(html_text: str, song_id: str):
-    title_m = re.search(r'<div class="djname"><h1>(.*?)<a href="javascript:location\.reload\(\)"', html_text, re.S | re.I)
-    song_name = safe_text(re.sub(r'<[^>]+>', ' ', title_m.group(1))) if title_m else song_id
-    singer_m = re.search(r'<div class="name"><a href="/s/[^"]+"[^>]*>([^<]+)</a></div>', html_text, re.I)
-    album_m = re.search(r'所属专辑：<a href="/a/[^"]+"[^>]*>([^<]+)</a>', html_text, re.I)
-    cover_m = re.search(r'<img class="rotate" id="mcover" src="([^"]+)"', html_text, re.I)
-    duration_m = re.search(r'歌曲时长：([^<]+)</div>', html_text, re.I)
-    desc_m = re.search(r'<meta name="description" content="([^"]+)"', html_text, re.I)
-
-    # 试听地址：通常在内联脚本里
-    play_urls = []
-    for pat in [
-        r'mp3\s*:\s*["\']([^"\']+)["\']',
-        r'm4a\s*:\s*["\']([^"\']+)["\']',
-        r'oga\s*:\s*["\']([^"\']+)["\']',
-        r'setMedia\s*\(\s*\{([^}]+)\}\s*\)',
-    ]:
-        for match in re.findall(pat, html_text, re.I | re.S):
-            if isinstance(match, str) and match.startswith("http"):
-                if match not in play_urls:
-                    play_urls.append(match)
-            elif isinstance(match, str):
-                for sub in re.findall(r'["\'](https?://[^"\']+)["\']', match, re.I):
-                    if sub not in play_urls:
-                        play_urls.append(sub)
-
-    # 下载接口参数
-    download_id_m = re.search(r"downloads\('([^']+)'\)", html_text, re.I)
-    slow_id_m = re.search(r"lkdown\('([^']+)'\)", html_text, re.I)
-    lyric_m = re.search(r'href="(/plug/down\.php\?ac=music&lk=lrc&id=[^"]+)"', html_text, re.I)
-
+def make_song_item(song: dict, default_pic: str = "") -> dict:
+    sid = str(song.get("id") or "")
+    art = artist_name(song)
+    name = song.get("name") or "歌曲"
+    album = (song.get("al") or {}).get("name") or (song.get("album") or {}).get("name") or ""
+    pic = (song.get("al") or {}).get("picUrl") or (song.get("album") or {}).get("picUrl") or song.get("picUrl") or default_pic
     return {
-        "song_name": song_name,
-        "singer": safe_text(singer_m.group(1)) if singer_m else "",
-        "album": safe_text(album_m.group(1)) if album_m else "",
-        "cover": abs_url(cover_m.group(1)) if cover_m else "",
-        "duration": safe_text(duration_m.group(1)) if duration_m else "",
-        "content": safe_text(desc_m.group(1)) if desc_m else "",
-        "play_urls": play_urls,
-        "download_id": safe_text(download_id_m.group(1)) if download_id_m else "",
-        "slow_id": safe_text(slow_id_m.group(1)) if slow_id_m else "",
-        "lyric_url": abs_url(lyric_m.group(1)) if lyric_m else "",
+        "vod_id": f"song@{sid}",
+        "vod_name": f"{name} - {art}" if art else name,
+        "vod_pic": pic_url(pic),
+        "vod_remarks": art or album or "歌曲",
+        "type_id": "music",
+        "type_name": "音乐",
+        "vod_tag": "music",
     }
 
 
-async def fetch_download_list(download_id: str):
-    if not download_id:
-        return []
-    url = f"{DOWNLOAD_API}?kid={quote(download_id)}"
-    await log("info", f"[AAZ][download-api] {url}")
-    data = await request_json(url, headers_override={"Accept": "application/json, text/plain, */*", "Referer": f"{HOST}/"})
-    if int(data.get("code") or 0) != 200:
-        return []
-    items = data.get("list") if isinstance(data.get("list"), list) else []
-    links = []
-    for idx, item in enumerate(items, start=1):
-        link = safe_text(item.get("url"))
-        if not link:
-            continue
-        name = safe_text(item.get("name")) or f"下载资源{idx}"
-        pwd = safe_text(item.get("pwd"))
-        if pwd:
-            name = f"{name} 提取码:{pwd}"
-        links.append({"name": name, "url": link})
-    return links
+# ---------------- 音乐直链解析（零下载体 HEAD + 官方 JSON 双通道） ----------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
-async def fetch_song_play_info(song_id: str):
-    if not song_id:
-        return {}
-    body = f"id={quote(song_id)}&type=music"
-    text = await request_text(
-        f"{HOST}/js/play.php",
-        method="POST",
-        data=body,
-        headers_override={
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"{HOST}/m/{song_id}.html",
-        },
-    )
+def _head_sync(url: str, timeout_s: float = 6.0) -> dict:
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(), urllib.request.HTTPHandler())
     try:
-        return json.loads(text or "{}")
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA, "Accept": "*/*"})
+        resp = opener.open(req, timeout=timeout_s)
+        return {"status": resp.status, "location": resp.headers.get("Location", ""), "ct": resp.headers.get("Content-Type", ""), "size": int(resp.headers.get("Content-Length") or 0)}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "location": e.headers.get("Location", ""), "ct": e.headers.get("Content-Type", ""), "size": 0}
     except Exception:
-        return {}
+        return {"status": 0, "location": "", "ct": "", "size": 0}
 
 
-async def home(params=None, context=None):
+async def _head(url: str) -> dict:
     try:
-        text = await request_text(f"{HOST}/list/new.html")
-        songs = parse_song_list(text)[:24]
-        await log("info", f"[AAZ][home] count={len(songs)}")
-        return {"class": CLASS_LIST, "filters": {}, "list": songs}
+        return await asyncio.to_thread(_head_sync, url)
+    except Exception:
+        return {"status": 0, "location": "", "ct": "", "size": 0}
+
+
+async def _head_via_sdk(url: str) -> dict:
+    try:
+        res = await OmniBox.request(url, {
+            "method": "GET",
+            "headers": {"User-Agent": UA, "Accept": "*/*"},
+            "timeout": 8000,
+            "redirect": False,
+        })
+        hdrs = res.get("headers") or {}
+        loc = str(hdrs.get("location") or hdrs.get("Location") or "")
+        ct = str(hdrs.get("content-type") or hdrs.get("Content-Type") or "")
+        status = int(res.get("statusCode") or res.get("status") or 0)
+        return {"status": status, "location": loc, "ct": ct, "size": 0}
+    except Exception:
+        return {"status": 0, "location": "", "ct": "", "size": 0}
+
+
+async def resolve_meting(start_url: str) -> str:
+    cur = start_url
+    for _ in range(5):
+        r = await _head(cur)
+        if not r.get("status"):
+            r = await _head_via_sdk(cur)
+        st = int(r.get("status") or 0)
+        loc = r.get("location") or ""
+        if st in (301, 302, 303, 307, 308) and loc:
+            cur = urllib.parse.urljoin(cur, loc)
+            continue
+        host = ""
+        try:
+            host = urllib.parse.urlsplit(cur).hostname or ""
+        except Exception:
+            pass
+        host_ok = host.endswith("music.126.net")
+        ct_ok = "audio/" in (r.get("ct") or "")
+        size_ok = not r.get("size") or r.get("size") > 1000000
+        if 200 <= st < 300 and (host_ok or ct_ok) and size_ok:
+            return cur.replace("http://", "https://", 1)
+        return ""
+    return ""
+
+
+async def get_enhance(song_id: str, br: int):
+    try:
+        j = await get_json(f"{NETEASE}/api/song/enhance/player/url?ids=[{urllib.parse.quote(str(song_id))}]&br={br}", {})
+        d = (j.get("data") or [{}])[0] or {}
+        if d.get("code") != 200 or not d.get("url"):
+            return None
+        u = str(d.get("url")).replace("http://", "https://", 1)
+        sz = int(d.get("size") or 0)
+        preview = ("jd-musicrep-ts" in u) or (0 < sz < 2000000)
+        return {"url": u, "size": sz, "preview": preview, "br": br}
+    except Exception:
+        return None
+
+
+async def resolve_song_urls(song_id: str) -> list:
+    results = await asyncio.gather(
+        get_enhance(song_id, 999000),
+        get_enhance(song_id, 320000),
+        resolve_meting(f"https://api.qijieya.cn/meting/?server=netease&type=url&id={urllib.parse.quote(str(song_id))}"),
+        resolve_meting(f"https://api.injahow.cn/meting/?server=netease&type=url&id={urllib.parse.quote(str(song_id))}"),
+        return_exceptions=True,
+    )
+    e_full = results[0] if isinstance(results[0], dict) else None
+    e_320 = results[1] if isinstance(results[1], dict) else None
+    m1 = results[2] if isinstance(results[2], str) else ""
+    m2 = results[3] if isinstance(results[3], str) else ""
+
+    urls = []
+    seen = set()
+
+    def push(label, u):
+        if u and u not in seen:
+            seen.add(u)
+            urls.append({"name": label, "url": u})
+
+    for c in (e_full, e_320):
+        if c and not c["preview"] and c["size"] >= 2000000:
+            push("高品质全曲" if c["br"] >= 900000 else "标准全曲", c["url"])
+    if m1:
+        push("音乐专线一", m1)
+    if m2:
+        push("音乐专线二", m2)
+    for c in (e_full, e_320):
+        if c and not c["preview"]:
+            push("官方直链", c["url"])
+    if not urls:
+        for c in (e_full, e_320):
+            if c:
+                push("试听片段", c["url"])
+    return urls
+
+
+async def get_lyric(song_id: str) -> str:
+    try:
+        j = await get_json(f"{NETEASE}/api/song/lyric?id={urllib.parse.quote(str(song_id))}&lv=1&kv=1&tv=-1", {})
+        lrc = ((j.get("lrc") or {}).get("lyric")) or ""
+        tlyric = (j.get("tlyric") or {}).get("lyric") or ""
+        if tlyric:
+            lrc += "\n\n【翻译】\n" + tlyric
+        return lrc.strip()
+    except Exception:
+        return ""
+
+
+# ---------------- 列表 / 首页 / 分类 ----------------
+
+async def _fetch_list(type_id: str, page: int, filters: dict) -> list:
+    limit = 20
+    offset = (max(page, 1) - 1) * limit
+    out = []
+
+    if type_id == "recommend":
+        j = await get_json(f"{NETEASE}/api/personalized/playlist?limit={offset + limit}", {})
+        for it in (j.get("result") or [])[offset:offset + limit]:
+            out.append({
+                "vod_id": f"playlist@{it.get('id')}",
+                "vod_name": it.get("name") or "推荐歌单",
+                "vod_pic": pic_url(it.get("picUrl")),
+                "vod_remarks": f"🎧{fmt_count(it.get('playCount'))}",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "音乐",
+            })
+    elif type_id == "top":
+        j = await get_json(f"{NETEASE}/api/toplist", {})
+        for it in (j.get("list") or [])[offset:offset + limit]:
+            out.append({
+                "vod_id": f"playlist@{it.get('id')}",
+                "vod_name": it.get("name") or "排行榜",
+                "vod_pic": pic_url(it.get("coverImgUrl") or it.get("picUrl")),
+                "vod_remarks": it.get("updateFrequency") or f"{it.get('trackCount') or 0}首",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "音乐",
+            })
+    elif type_id == "singer":
+        j = await get_json(f"{NETEASE}/api/artist/list?limit={limit}&offset={offset}", {})
+        for it in (j.get("artists") or []):
+            out.append({
+                "vod_id": f"artist@{it.get('id')}",
+                "vod_name": it.get("name") or "歌手",
+                "vod_pic": pic_url(it.get("img1v1Url") or it.get("picUrl")),
+                "vod_remarks": f"{it.get('albumSize') or 0}张专辑",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "音乐",
+            })
+    elif type_id == "album":
+        area = (filters or {}).get("area") or "ALL"
+        j = await get_json(f"{NETEASE}/api/album/new?area={urllib.parse.quote(str(area))}&offset={offset}&limit={limit}", {})
+        for it in (j.get("albums") or []):
+            art = (it.get("artist") or {}).get("name") or ""
+            out.append({
+                "vod_id": f"album@{it.get('id')}",
+                "vod_name": it.get("name") or "专辑",
+                "vod_pic": pic_url(it.get("picUrl")),
+                "vod_remarks": art or "专辑",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "音乐",
+            })
+    elif type_id == "mv":
+        j = await get_json(f"{NETEASE}/api/mv/all?offset={offset}&limit={limit}", {})
+        data = (j.get("data") or {})
+        mvs = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), list) else (j.get("data") or [])
+        for it in mvs:
+            out.append({
+                "vod_id": f"mv@{it.get('id')}",
+                "vod_name": it.get("name") or "MV",
+                "vod_pic": pic_url(it.get("cover") or it.get("imgurl")),
+                "vod_remarks": f"MV · {it.get('artistName') or ''}",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "MV",
+            })
+    else:
+        cat = (filters or {}).get("cat") or "全部"
+        j = await get_json(f"{NETEASE}/api/playlist/list?cat={urllib.parse.quote(str(cat))}&limit={limit}&offset={offset}&order=hot", {})
+        for it in (j.get("playlists") or []):
+            out.append({
+                "vod_id": f"playlist@{it.get('id')}",
+                "vod_name": it.get("name") or "热门歌单",
+                "vod_pic": pic_url(it.get("coverImgUrl")),
+                "vod_remarks": f"🎧{fmt_count(it.get('playCount'))}" if it.get("playCount") else "热门歌单",
+                "vod_tag": "video",
+                "type_id": "music",
+                "type_name": "音乐",
+            })
+    return out
+
+
+async def home(params, context):
+    try:
+        first = await _fetch_list("recommend", 1, {})
     except Exception as e:
         await log("error", f"[AAZ][home] {e}")
-        return {"class": CLASS_LIST, "filters": {}, "list": []}
+        first = []
+    return {"class": CLASS_LIST, "filters": FILTERS, "list": first[:20]}
 
 
 async def category(params, context):
+    params = params or {}
+    cid = str(params.get("categoryId") or params.get("type_id") or params.get("id") or "recommend")
+    page = int(params.get("page") or 1)
+    filters = params.get("filters") or params.get("extend") or {}
     try:
-        tid = safe_text(params.get("categoryId") or params.get("type_id") or "new")
-        page = max(1, int(params.get("page") or 1))
-        path_map = {
-            "new": "/list/new.html",
-            "top": "/list/top.html",
-            "singer": "/singerlist/index/index/index/index.html",
-            "playtype": "/playtype/index.html",
-            "album": "/albumlist/index.html",
-            "mv": "/mvlist/index.html",
-        }
-        path = path_map.get(tid, "/list/new.html")
-        text = await request_text(f"{HOST}{path}")
-
-        if tid in ("new", "top"):
-            items = parse_song_list(text)
-        elif tid == "singer":
-            items = parse_folder_list(text, "/s/", "歌手")
-        elif tid == "playtype":
-            items = parse_folder_list(text, "/p/", "歌单")
-        elif tid == "album":
-            items = parse_folder_list(text, "/a/", "专辑")
-        elif tid == "mv":
-            items = parse_folder_list(text, "/v/", "MV")
-        else:
-            items = parse_song_list(text)
-
-        return {"page": page, "pagecount": 1, "limit": DEFAULT_LIMIT, "total": len(items), "list": items}
+        if "@" in cid:
+            det = await detail({"videoId": cid}, context)
+            vod = (det.get("list") or [{}])[0]
+            eps = ((vod.get("vod_play_sources") or [{}])[0]).get("episodes") or []
+            lst = []
+            for i, ep in enumerate(eps):
+                meta = b64d(ep.get("playId") or "")
+                is_mv = meta.get("mvurl") or meta.get("type") == "mv"
+                lst.append({
+                    "vod_id": ("mvitem@" if is_mv else "song@") + str(meta.get("id") or i),
+                    "vod_name": ep.get("name") or f"第{i+1}首",
+                    "vod_pic": vod.get("vod_pic") or "",
+                    "vod_remarks": vod.get("vod_name") or "",
+                    "vod_tag": "mv" if is_mv else "music",
+                    "_ep_playId": ep.get("playId"),
+                })
+            # 单集直接播放：若宿主直接把 category 项交给 detail，走 song/mv id 详情均可；这里附加原 playId 兼容字段
+            return {"page": page, "pagecount": page, "total": len(lst), "list": lst}
+        lst = await _fetch_list(cid, page, filters)
+        return {"page": page, "pagecount": page + 1 if len(lst) >= 20 else page, "total": (page - 1) * 20 + len(lst), "list": lst}
     except Exception as e:
-        await log("error", f"[AAZ][category] {e}")
-        return {"page": 1, "pagecount": 1, "limit": DEFAULT_LIMIT, "total": 0, "list": []}
+        await log("error", f"[AAZ][category] {cid} {e}")
+        return {"page": page, "pagecount": page, "total": 0, "list": []}
 
 
 async def search(params, context):
+    params = params or {}
+    kw = str(params.get("keyword") or params.get("wd") or "").strip()
+    page = int(params.get("page") or 1)
+    if not kw:
+        return {"page": page, "pagecount": 1, "total": 0, "list": []}
     try:
-        keyword = safe_text(params.get("wd") or params.get("keyword"))
-        page = max(1, int(params.get("page") or 1))
-        if not keyword:
-            return {"page": 1, "pagecount": 1, "limit": DEFAULT_LIMIT, "total": 0, "list": []}
-        text = await request_text(f"{HOST}/so/{quote(keyword)}.html")
-        songs = parse_song_list(text)
-        return {"page": page, "pagecount": 1, "limit": DEFAULT_LIMIT, "total": len(songs), "list": songs}
+        limit = 20
+        offset = (max(page, 1) - 1) * limit
+        j = await get_json(f"{NETEASE}/api/search/get?s={urllib.parse.quote(kw)}&type=1&offset={offset}&limit={limit}", {})
+        songs = (j.get("result") or {}).get("songs") or []
+        pic_map = {}
+        ids = [str(s.get("id")) for s in songs if s.get("id")][:20]
+        if ids:
+            try:
+                dj = await get_json(f"{NETEASE}/api/song/detail?ids=[{','.join(ids)}]", {})
+                for sd in dj.get("songs") or []:
+                    p = (sd.get("al") or {}).get("picUrl") or (sd.get("album") or {}).get("picUrl") or sd.get("picUrl") or ""
+                    if p:
+                        pic_map[sd.get("id")] = p
+            except Exception:
+                pass
+        lst = []
+        for s in songs:
+            if not s.get("id"):
+                continue
+            if pic_map.get(s["id"]):
+                s = dict(s)
+                s["al"] = {"picUrl": pic_map[s["id"]], "name": (s.get("album") or {}).get("name") or ""}
+            lst.append(make_song_item(s))
+        return {"page": page, "pagecount": page + 1 if len(lst) >= limit else page, "total": offset + len(lst), "list": lst}
     except Exception as e:
         await log("error", f"[AAZ][search] {e}")
-        return {"page": 1, "pagecount": 1, "limit": DEFAULT_LIMIT, "total": 0, "list": []}
+        return {"page": page, "pagecount": 1, "total": 0, "list": []}
+
+
+def _build_song_vod(video_id: str, songs: list, title: str, pic: str, actor: str = "", remark: str = "", content: str = "") -> dict:
+    eps = []
+    for idx, s in enumerate(songs):
+        sid = str(s.get("id") or "")
+        if not sid:
+            continue
+        art = artist_name(s)
+        nm = s.get("name") or f"第{idx + 1}首"
+        pname = f"{nm} - {art}" if art else nm
+        spic = pic_url((s.get("al") or {}).get("picUrl") or (s.get("album") or {}).get("picUrl") or pic, "500y500")
+        eps.append({"name": pname, "playId": b64e({"id": sid, "type": "song", "pic": spic})})
+    src_name = "音乐专线"
+    legacy = "#".join(f"{e['name'].replace('$', ' ').replace('#', ' ')}${e['playId']}" for e in eps)
+    return {
+        "vod_id": video_id,
+        "vod_name": title or "音乐",
+        "vod_pic": pic,
+        "vod_actor": actor,
+        "vod_remarks": remark,
+        "vod_content": content or title or "",
+        "type_id": "music",
+        "type_name": "音乐",
+        "vod_play_sources": [{"name": src_name, "episodes": eps}] if eps else [],
+        "vod_play_from": src_name if eps else "",
+        "vod_play_url": legacy,
+    }
 
 
 async def detail(params, context):
+    params = params or {}
+    video_id = str(params.get("videoId") or params.get("vod_id") or params.get("id") or "").strip()
     try:
-        raw_id = safe_text(params.get("videoId") or params.get("vod_id") or params.get("id"))
-        if not raw_id:
-            return {"list": []}
+        real = video_id[7:] if video_id.startswith("detail:") else video_id
+        if real.startswith("song@") or real.isdigit():
+            sid = real[5:] if real.startswith("song@") else real
+            j = await get_json(f"{NETEASE}/api/song/detail?ids=[{urllib.parse.quote(sid)}]", {})
+            songs = j.get("songs") or []
+            if not songs:
+                return {"list": []}
+            s = songs[0]
+            title = make_song_item(s)["vod_name"]
+            pic = pic_url((s.get("al") or {}).get("picUrl") or (s.get("album") or {}).get("picUrl"), "500y500")
+            return {"list": [_build_song_vod(video_id, [s], title, pic, artist_name(s), (s.get("al") or {}).get("name") or "")]}
 
-        # 单曲详情页
-        if not raw_id.startswith("http"):
-            text = await request_text(f"{HOST}/m/{raw_id}.html")
-            detail_info = parse_song_detail(text, raw_id)
-            play_info = await fetch_song_play_info(raw_id)
+        if real.startswith("mvitem@"):
+            real = "mv@" + real.split("@", 1)[1]
+        if real.startswith("mv@") and not real.startswith("mvurl@"):
+            mid = real.split("@", 1)[1]
+            j = await get_json(f"{NETEASE}/api/mv/detail?id={urllib.parse.quote(mid)}", {})
+            d = j.get("data") or {}
+            brs = d.get("brs") or {}
+            pic = pic_url(d.get("cover") or d.get("imgurl"), "500y500")
+            title = d.get("name") or "MV"
+            artist = d.get("artistName") or ""
+            eps = []
+            for q in sorted(brs.keys(), key=lambda x: int(x) if str(x).isdigit() else 0, reverse=True):
+                u = str(brs[q]).replace("http://", "https://", 1)
+                eps.append({"name": f"{title}（{q}P）", "playId": f"mvurl@{u}"})
+            legacy = "#".join(f"{e['name'].replace('$', ' ').replace('#', ' ')}${e['playId']}" for e in eps)
+            return {"list": [{
+                "vod_id": video_id, "vod_name": title, "vod_pic": pic, "vod_actor": artist,
+                "vod_content": d.get("briefDesc") or d.get("desc") or title,
+                "vod_play_sources": [{"name": "高清MV", "episodes": eps}] if eps else [],
+                "vod_play_from": "高清MV" if eps else "", "vod_play_url": legacy,
+            }]}
 
-            play_sources = []
-            play_url = safe_text(play_info.get("url"))
-            if play_url:
-                play_sources.append({
-                    "name": "在线试听",
-                    "episodes": [{"name": "播放", "playId": play_url}],
-                })
-
-            item = {
-                "vod_id": raw_id,
-                "vod_name": detail_info["song_name"],
-                "vod_pic": safe_text(play_info.get("pic")) or detail_info["cover"],
-                "vod_remarks": " | ".join([x for x in [detail_info["singer"], detail_info["album"], detail_info["duration"]] if x]),
-                "vod_content": detail_info["content"],
-                "vod_play_sources": play_sources,
-            }
-            return {"list": [item]}
-
-        # 二级文件夹详情：歌手 / 歌单 / 专辑 / MV
-        text = await request_text(raw_id)
-        title_m = re.search(r'<div class="title">\s*<h1>(.*?)</h1>', text, re.I | re.S)
-        page_title = safe_text(re.sub(r'<[^>]+>', ' ', title_m.group(1))) if title_m else raw_id
-        pic_m = re.search(r'<div class="pic">\s*<img src="([^"]+)"', text, re.I | re.S)
-        page_pic = abs_url(pic_m.group(1)) if pic_m else ""
-        content = safe_text(re.sub(r'<[^>]+>', ' ', re.search(r'<div class="info">(.*?)</div>', text, re.I | re.S).group(1))) if re.search(r'<div class="info">(.*?)</div>', text, re.I | re.S) else ""
-
-        episodes = parse_folder_detail_song_list(text)
-        play_sources = []
-        if episodes:
-            play_sources.append({"name": "歌曲列表", "episodes": episodes})
-
-        item = {
-            "vod_id": raw_id,
-            "vod_name": page_title,
-            "vod_pic": page_pic,
-            "vod_remarks": "二级文件夹",
-            "vod_content": content,
-            "vod_play_sources": play_sources,
-        }
-        return {"list": [item]}
+        kind, rid = (real.split("@", 1) + [""])[:2] if "@" in real else ("playlist", real)
+        if kind in ("playlist", "top"):
+            j = await get_json(f"{NETEASE}/api/v6/playlist/detail?id={urllib.parse.quote(rid)}", {})
+            pl = j.get("playlist") or j.get("result") or {}
+            tracks = pl.get("tracks") or []
+            pic = pic_url(pl.get("coverImgUrl") or pl.get("picUrl"), "500y500")
+            return {"list": [_build_song_vod(video_id, tracks, pl.get("name") or "歌单", pic, remark=f"共{len(tracks)}首", content=pl.get("description") or "")]}
+        if kind == "artist":
+            j = await get_json(f"{NETEASE}/api/artist/{urllib.parse.quote(rid)}", {})
+            ar = j.get("artist") or {}
+            songs = j.get("hotSongs") or []
+            pic = pic_url(ar.get("img1v1Url") or ar.get("picUrl"), "500y500")
+            return {"list": [_build_song_vod(video_id, songs, ar.get("name") or "歌手", pic, (ar.get("name") or ""), remark=f"共{len(songs)}首", content=ar.get("briefDesc") or "")]}
+        if kind == "album":
+            j = await get_json(f"{NETEASE}/api/v1/album/{urllib.parse.quote(rid)}", {})
+            alb = j.get("album") or {}
+            songs = j.get("songs") or []
+            pic = pic_url(alb.get("picUrl"), "500y500")
+            art = (alb.get("artist") or {}).get("name") or ""
+            return {"list": [_build_song_vod(video_id, songs, alb.get("name") or "专辑", pic, art, remark=f"共{len(songs)}首")]}
+        return {"list": []}
     except Exception as e:
-        await log("error", f"[AAZ][detail] {e}")
+        await log("error", f"[AAZ][detail] {video_id} {e}")
         return {"list": []}
 
 
 async def play(params, context):
+    params = params or {}
+    play_id = str(params.get("playId") or params.get("id") or "").strip()
     try:
-        play_id = safe_text(params.get("playId") or params.get("id"))
-        await log("info", f"[AAZ][play] {play_id}")
-
-        final_url = play_id
-        # 二级文件夹里的 episode 传的是 song_id，这里补一次真实试听地址解析
-        if play_id and not play_id.startswith("http"):
-            play_info = await fetch_song_play_info(play_id)
-            final_url = safe_text(play_info.get("url"))
-            await log("info", f"[AAZ][play] resolved song_id={play_id} -> {final_url}")
-
-        return {
+        meta = b64d(play_id)
+        direct = meta.get("url") or meta.get("mvurl") or (play_id if play_id.startswith("http") and "meting" not in play_id else "")
+        lrc = ""
+        pic = meta.get("pic") or ""
+        if direct:
+            url = str(direct).replace("http://", "https://", 1)
+            urls = [{"name": "高清MV" if ".mp4" in url else "播放", "url": url}]
+        else:
+            sid = str(meta.get("id") or (play_id if play_id.isdigit() else ""))
+            if not sid:
+                m = re.search(r"[?&]id=(\d+)", play_id)
+                sid = m.group(1) if m else ""
+            if not sid:
+                raise RuntimeError(f"无法解析歌曲 ID: {play_id}")
+            lrc, urls = await asyncio.gather(get_lyric(sid), resolve_song_urls(sid))
+        if not urls:
+            raise RuntimeError("未获取到可用播放地址")
+        out = {
             "parse": 0,
-            "url": final_url,
-            "urls": [{"name": "播放", "url": final_url}] if final_url else [],
-            "header": {"User-Agent": UA, "Referer": f"{HOST}/"},
+            "url": urls[0]["url"],
+            "urls": urls,
+            "header": dict(AUDIO_HEADER),
         }
+        if lrc:
+            out["lrc"] = lrc
+        if pic:
+            out["pic"] = pic
+            out["cover"] = pic
+        return out
     except Exception as e:
-        await log("error", f"[AAZ][play] {e}")
-        return {"parse": 0, "url": "", "urls": [], "header": {}}
+        await log("error", f"[AAZ][play] {play_id} {e}")
+        return {"parse": 0, "url": "", "urls": [], "header": dict(AUDIO_HEADER)}
 
 
 run(
