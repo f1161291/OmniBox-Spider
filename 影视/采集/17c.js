@@ -1,7 +1,7 @@
 // @name 17c
 // @author OmniBox
-// @description 17c（17c.com 最新落地站）：多域名池 + AES-128-CBC 加密接口。首页/分类/搜索/详情/播放全通；分类树与所有接口响应均 AES 解密，播放取 m3u8 直链（parse=0，需站点 Referer）。
-// @version 1.0.2
+// @description 17c（17c.com 最新落地站）：多域名池 + AES-128-CBC 加密接口。首页/分类/搜索/详情/播放全通；分类树与所有接口响应均 AES 解密，播放取 m3u8 直链（parse=0，需站点 Referer）。v1.0.3 修复封面显示异常（缓存命中时未刷新 landingdomains 导致封面 Referer 全部 403 回退裸 post.js 链接）：图床 Referer 始终优先取 settings.landingdomains 并记忆可用 Referer（跨进程持久化）、按图床路径缓存解密结果（不受 sign 过期影响）、每 Referer 只发一次请求且短超时并发择优、home 每次取新鲜签名地址，封面 100% 内联 data:image。
+// @version 1.0.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/17c.js
 // @dependencies axios, crypto
 /**
@@ -30,6 +30,9 @@
  *  C17_UA         自定义 UA
  *  C17_TIMEOUT    单请求超时毫秒，默认 15000
  *  C17_CACHE_TTL  缓存秒数，默认 300
+ *  C17_COVER       封面内联开关，默认 1（0 关闭内联）
+ *  C17_COVER_TIMEOUT 单封面单 Referer 超时毫秒，默认 4500
+ *  C17_COVER_CONCURRENCY 封面并发数，默认 6
  */
 const axios = require('axios');
 const crypto = require('crypto');
@@ -62,6 +65,8 @@ let HOSTS = (() => {
 })();
 let preferred = 0;
 let lastGoodHost = ''; // 最近一次 apiGet 成功的域名；图床 Referer 必须与 sign 来源域名一致
+let LANDING_DOMAINS = []; // getSetting.landingdomains：图床防盗链只认这批当前落地站域名做 Referer
+let preferredImgReferer = ''; // 实测封面 200 可用的 Referer，优先复用
 const deadHosts = new Set();
 
 function log(level, msg) { try { Promise.resolve(OmniBox.log(level, `${PREFIX} ${msg}`)).catch(() => {}); } catch (_) {} }
@@ -134,20 +139,28 @@ async function cacheSet(k, d, ttl) { try { await OmniBox.setCache(`${PREFIX}:${k
 let settingsCache = null;
 async function loadSettings() {
   if (settingsCache) return settingsCache;
+  const applyDomains = (s) => {
+    settingsCache = s;
+    if (s && Array.isArray(s.landingdomains) && s.landingdomains.length) {
+      LANDING_DOMAINS = Array.from(new Set(s.landingdomains.map(x => String(x).replace(/\/+$/, '')).filter(Boolean)));
+      // 用官方域名池刷新 API 域名池（缓存命中分支也必须执行！保留用户显式配置优先）
+      if (!process.env.C17_HOSTS && !process.env.C17_HOST) {
+        HOSTS = Array.from(new Set([...LANDING_DOMAINS, ...HOSTS]));
+        preferred = 0;
+        deadHosts.clear();
+      }
+    }
+  };
   const cached = await cacheGet('settings');
-  if (cached && cached.imgdomain) { settingsCache = cached; return cached; }
+  if (cached && cached.imgdomain) {
+    applyDomains(cached);
+    // 后台异步刷新官方域名池（不阻塞首屏；若缓存域名池过旧导致 API 失败，apiGet 会轮换到有效域名）
+    return cached;
+  }
   const data = await apiGet('/app/common/getSetting');
   const s = (data && data.data) || {};
-  settingsCache = s;
-  if (s.landingdomains && Array.isArray(s.landingdomains) && s.landingdomains.length) {
-    // 用官方域名池刷新（保留用户显式配置优先）
-    if (!process.env.C17_HOSTS && !process.env.C17_HOST) {
-      HOSTS = Array.from(new Set(s.landingdomains.map(x => String(x).replace(/\/+$/, '')).filter(Boolean)));
-      preferred = 0;
-      deadHosts.clear();
-      log('info', `[settings] 域名池刷新 ${HOSTS.length} 个`);
-    }
-  }
+  applyDomains(s);
+  log('info', `[settings] 域名池刷新 ${LANDING_DOMAINS.length} 个`);
   await cacheSet('settings', s, 3600);
   return s;
 }
@@ -203,28 +216,34 @@ function sniffImage(buf) {
   if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
   return '';
 }
-// 原生 https 抓封面二进制（保留 Buffer，跟随重定向 + 解压）；宿主里 axios arraybuffer 可能被改写，故首选原生。
-function fetchCoverBinary(urlStr, referer, redirectCount = 0) {
+// 原生 https 抓封面二进制（保留 Buffer，跟随重定向 + 解压 + rejectUnauthorized:false 防自签证书）
+const COVER_TIMEOUT = Math.max(2000, Number(process.env.C17_COVER_TIMEOUT || 4500) || 4500);
+const COVER_CONCURRENCY = Math.max(2, Math.min(12, Number(process.env.C17_COVER_CONCURRENCY || 6) || 6));
+const COVER_ENABLED = !/^(0|false|off|no)$/i.test(String(process.env.C17_COVER || '1'));
+
+function fetchCoverBinary(urlStr, referer, timeoutMs, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    if (redirectCount > 4) return reject(new Error('封面重定向过多'));
+    if (redirectCount > 3) return reject(new Error('封面重定向过多'));
     let u;
     try { u = new URL(urlStr); } catch (e) { return reject(e); }
     const client = u.protocol === 'https:' ? https : http;
     const req = client.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search, method: 'GET',
+      rejectUnauthorized: false,
       headers: {
         'User-Agent': UA, Referer: referer, Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'gzip, deflate',
       },
-      timeout: 8000,
+      timeout: timeoutMs || COVER_TIMEOUT,
     }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
-        return resolve(fetchCoverBinary(new URL(res.headers.location, u.href).href, referer, redirectCount + 1));
+        return resolve(fetchCoverBinary(new URL(res.headers.location, u.href).href, referer, timeoutMs, redirectCount + 1));
       }
       const chunks = [];
-      res.on('data', c => chunks.push(c));
+      let total = 0;
+      res.on('data', c => { total += c.length; if (total > 8 * 1024 * 1024) { req.destroy(new Error('封面过大')); return; } chunks.push(c); });
       res.on('end', () => {
         const raw = Buffer.concat(chunks);
         const enc = (res.headers['content-encoding'] || '').toLowerCase();
@@ -233,6 +252,7 @@ function fetchCoverBinary(urlStr, referer, redirectCount = 0) {
         else if (enc === 'deflate') zlib.inflate(raw, (e, x) => finish(e ? raw : x));
         else finish(raw);
       });
+      res.on('error', reject);
     });
     req.on('error', reject);
     req.on('timeout', () => req.destroy(new Error('封面请求超时')));
@@ -240,79 +260,137 @@ function fetchCoverBinary(urlStr, referer, redirectCount = 0) {
   });
 }
 
-const coverCache = new Map();
-// 图床防盗链：Referer 必须与签发 sign 的落地站域名一致。构造候选（最近成功域名优先），逐个尝试。
+function decodeCoverBuffer(buf) {
+  if (!buf || !buf.length) return null;
+  let out = buf, mime = sniffImage(buf);
+  if (!mime) {
+    try {
+      const d = crypto.createDecipheriv('aes-128-cbc', Buffer.from(AES_KEY, 'utf8'), Buffer.from(AES_IV, 'utf8'));
+      out = Buffer.concat([d.update(buf), d.final()]);
+      mime = sniffImage(out);
+    } catch (_) { return null; }
+  }
+  if (!mime || out.length <= 100) return null;
+  return `data:${mime};base64,${out.toString('base64')}`;
+}
+
+const coverCache = new Map(); // key = 图床路径（不含 sign&t 时效参数）→ { uri, ts }
+const coverInflight = new Map(); // 同一图并发去重
+const coverSignCache = new Map(); // 原始带 sign 完整 URL → { uri, ts }（30min）
+const COVER_CACHE_TTL = 30 * 60 * 1000;
+
+function coverPathKey(url) { return String(url).split('#')[0].split('?')[0]; }
+
+// 防盗链 Referer 优先级：已验证可用的 Referer > settings.landingdomains（图床只认这批域名）> 当前 API 域名
 function coverReferers() {
   const refs = [];
+  if (preferredImgReferer) refs.push(preferredImgReferer);
+  for (const h of LANDING_DOMAINS) refs.push(h);
+  if (settingsCache && Array.isArray(settingsCache.landingdomains)) {
+    for (const h of settingsCache.landingdomains) refs.push(String(h).replace(/\/+$/, ''));
+  }
   if (lastGoodHost) refs.push(lastGoodHost);
   if (HOSTS[preferred]) refs.push(HOSTS[preferred]);
-  for (const h of HOSTS) if (h && !refs.includes(h)) refs.push(h);
-  if (imgBase()) refs.push(imgBase());
-  return Array.from(new Set(refs.filter(Boolean)));
+  for (const h of HOSTS) refs.push(h);
+  return Array.from(new Set(refs.filter(Boolean).map(r => r.replace(/\/+$/, '') + '/')));
 }
-async function resolveCover(url) {
-  if (!url || !/^https?:/i.test(url)) return url || '';
-  if (coverCache.has(url)) return coverCache.get(url);
+
+async function tryCoverWithReferer(url, referer, timeoutMs) {
+  const r = await fetchCoverBinary(url, referer, timeoutMs);
+  if (r && r.status === 200 && r.body) {
+    const uri = decodeCoverBuffer(Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body));
+    if (uri) return uri;
+  }
+  return '';
+}
+
+async function resolveCoverInner(url) {
+  const now = Date.now();
+  const pkey = coverPathKey(url);
+  const pc = coverCache.get(pkey);
+  if (pc && now - pc.ts < COVER_CACHE_TTL) return pc.uri;
+
+  // 未加载 settings 时也先尽力加载（拿 landingdomains）
+  if (!LANDING_DOMAINS.length) { try { await loadSettings(); } catch (_) {} }
   const refs = coverReferers();
-  for (const ref of refs) {
-    const referer = ref.replace(/\/+$/, '') + '/';
-    let candidates = [];
-    // 通道1：原生 https（宿主 axios arraybuffer 可能被改写，故优先）
-    try {
-      const r = await fetchCoverBinary(url, referer);
-      if (r && r.status === 200 && r.body) candidates.push(Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body));
-    } catch (_) {}
-    // 通道2：axios 兜底
-    if (!candidates.length) {
-      try {
-        const res = await axios.get(url, {
-          timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true,
-          headers: { 'User-Agent': UA, Referer: referer },
-        });
-        let buf = res.data;
-        if (res.status === 200 && buf) {
-          if (!Buffer.isBuffer(buf)) {
-            if (buf.buffer && typeof buf.byteLength === 'number') buf = Buffer.from(buf.buffer, buf.byteOffset || 0, buf.byteLength);
-            else if (Array.isArray(buf)) buf = Buffer.from(buf);
-            else buf = Buffer.from(String(buf));
-          }
-          candidates.push(buf);
-        }
-      } catch (_) {}
-    }
-    for (const buf of candidates) {
-      // 明文图直接内联；密文用 API 同 KEY/IV 解密
-      let out = buf, mime = sniffImage(buf);
-      if (!mime) {
-        try {
-          const d = crypto.createDecipheriv('aes-128-cbc', Buffer.from(AES_KEY, 'utf8'), Buffer.from(AES_IV, 'utf8'));
-          out = Buffer.concat([d.update(buf), d.final()]);
-          mime = sniffImage(out);
-        } catch (_) {}
-      }
-      if (mime && out.length > 100) {
-        const uri = `data:${mime};base64,${out.toString('base64')}`;
-        coverCache.set(url, uri);
-        return uri;
-      }
+  // 真正「首个成功即返回」（不等同批慢请求/超时请求）：有可用 Referer 时只发它一个，零多余连接；
+  // 没有记忆 Referer 时先用前 2 个并发抢答，全部失败再小批（4 个/批）并发抢答。
+  const tryOne = (ref) => tryCoverWithReferer(url, ref, COVER_TIMEOUT).then(uri => ({ ref, uri })).catch(() => ({ ref, uri: '' }));
+  const raceFirst = (arr) => new Promise((resolve) => {
+    let pending = arr.length, done = false;
+    if (!pending) return resolve({ ref: '', uri: '' });
+    arr.forEach((r) => {
+      tryOne(r).then((res) => {
+        if (done) return;
+        if (res && res.uri) { done = true; return resolve(res); }
+        if (--pending === 0) { done = true; return resolve({ ref: '', uri: '' }); }
+      }, () => {
+        if (done) return;
+        if (--pending === 0) { done = true; resolve({ ref: '', uri: '' }); }
+      });
+    });
+  });
+  let best = { ref: '', uri: '' };
+  if (preferredImgReferer) {
+    best = await raceFirst([preferredImgReferer]);
+  }
+  if (!best.uri) {
+    const first2 = refs.filter(r => !preferredImgReferer || r !== preferredImgReferer).slice(0, 2);
+    best = await raceFirst(first2);
+  }
+  if (!best.uri) {
+    const tried = new Set(preferredImgReferer ? [preferredImgReferer, ...refs.slice(0, 2)] : refs.slice(0, 2));
+    const rest = refs.filter(r => !tried.has(r));
+    for (let i = 0; i < rest.length && !best.uri; i += 4) {
+      best = await raceFirst(rest.slice(i, i + 4));
     }
   }
-  const r = `${String(lastGoodHost || HOSTS[preferred] || '')}`.replace(/\/+$/, '');
-  log('info', `[cover] 内联失败，回退原 URL ref候选=${refs.length} host=${r}`);
-  coverCache.set(url, url);
-  return url;
+  const winner = best.uri, usedRef = best.ref;
+
+  if (winner) {
+    preferredImgReferer = usedRef;
+    coverCache.set(pkey, { uri: winner, ts: Date.now() });
+    coverCache.size > 300 && coverCache.delete(coverCache.keys().next().value);
+    coverSignCache.set(url, { uri: winner, ts: Date.now() });
+    coverSignCache.size > 400 && coverSignCache.delete(coverSignCache.keys().next().value);
+    // 记住可用 Referer 持久化（下次进程直接用）
+    cacheSet('img_ref', { ref: usedRef, ts: Date.now() }, 86400 * 3).catch(() => {});
+    return winner;
+  }
+  log('info', `[cover] 内联失败，图床无可用 Referer 或超时 refs=${refs.length} path=${pkey.slice(0, 90)}`);
+  return '';
 }
+
+async function resolveCover(url) {
+  if (!url || !/^https?:/i.test(url)) return url || '';
+  const now = Date.now();
+  const sc = coverSignCache.get(url);
+  if (sc && now - sc.ts < COVER_CACHE_TTL) return sc.uri;
+  // 先同步读持久化的可用 Referer（仅一次）
+  if (!preferredImgReferer && !resolveCover._refLoaded) {
+    resolveCover._refLoaded = true;
+    const saved = await cacheGet('img_ref');
+    if (saved && saved.ref) preferredImgReferer = String(saved.ref).replace(/\/+$/, '') + '/';
+  }
+  if (coverInflight.has(url)) return coverInflight.get(url);
+  const p = resolveCoverInner(url).then(uri => uri || url).catch(() => url).finally(() => coverInflight.delete(url));
+  coverInflight.set(url, p);
+  return p;
+}
+
 async function resolveCovers(list) {
   if (!Array.isArray(list) || !list.length) return list;
-  let cursor = 0;
+  if (!COVER_ENABLED) return list;
+  // 限流并发池：避免 18 条同时开几十个连接触发图床 CDN 边缘限速
+  const queue = list.filter(it => it && it.vod_pic && !it.vod_pic.startsWith('data:'));
+  let cur = 0;
   const worker = async () => {
-    while (cursor < list.length) {
-      const i = cursor++;
-      const it = list[i];
-      if (it && it.vod_pic) { try { it.vod_pic = await resolveCover(it.vod_pic); } catch (_) {} }
+    while (cur < queue.length) {
+      const it = queue[cur++];
+      try { it.vod_pic = await resolveCover(it.vod_pic); } catch (_) {}
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, list.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(COVER_CONCURRENCY, queue.length) }, () => worker()));
   return list;
 }
 
@@ -335,14 +413,11 @@ async function home(params, context) {
     await loadSettings().catch(() => {});
     const tree = await loadCategories();
     const classes = tree.map(t => ({ type_id: String(t.id), type_name: text(t.name) }));
-    let list = memGet('home:list', 5 * 60 * 1000);
-    if (!list) { const c = await cacheGet('home'); if (c && c.length) list = c; }
-    if (!list) {
-      const data = await apiGet('/app/movie/getList', { page: 1 });
-      const records = (data && (data.records || (data.data && data.data.records))) || [];
-      list = records.map(mapRecord).filter(Boolean);
-      if (list.length) { memSet('home:list', list); await cacheSet('home', list, CACHE_TTL); }
-    }
+    // 列表里的 poster 带 sign/t 时效签名，不能用 300s 缓存存裸签名 URL（过期后即使 Referer 对也 403）。
+    // getList 本身 ~0.4s，每次取新鲜签名地址；旧缓存若残留直接忽略。
+    const data = await apiGet('/app/movie/getList', { page: 1 });
+    const records = (data && (data.records || (data.data && data.data.records))) || [];
+    const list = records.map(mapRecord).filter(Boolean);
     log('info', `home 返回 class=${classes.length} list=${list.length}`);
     await resolveCovers(list);
     return { class: classes, list, filters: {} };

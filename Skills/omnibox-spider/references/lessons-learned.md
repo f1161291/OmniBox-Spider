@@ -3476,3 +3476,16 @@ require(SCRIPT);
   4. `relayBaseFor`：优先 `context.baseURL` 的 hostname（客户端访问宿主实际用的地址），再 `Host` 头，`localhost/0.0.0.0` 回退 `detectLanIp()`。`ensureRelayServer` 启动失败自动回退直链空 header。
 - **验证**（`/tmp/aidou/test_v169.js` 真网全过）：桌面 VIP 直链 `header:{}`、带 Origin 请求 m3u8 200 且 `ACAO=Origin`、seg0 首字节 `47`；iPhone 中转 VIP 清单 `Content-Type: application/vnd.apple.mpegurl`、分片绝对直连；免费加密片（40957）中转清单 KEY 指向同 relay 端口 `/aidou/key?u=`、带 iPhone UA 拉 KEY 200/16B/ACAO 回显、OPTIONS 204、缓存二次命中 1ms、用该 KEY+IV 解 seg0 首字节 `47401110`（TS 同步字节）；`AppleCoreMedia`→relay、`ExoPlayer`→direct、Mac Safari UA 200、忙端口回退直链、`AIDOU_RELAY=0` 直链、私网 KEY 403 全过。
 - **运维提醒**：移动端/AVPlayer 走本地中转需播放器所在设备能访问中转端口（默认 10010）。Docker bridge 部署须映射 `-p 10010:10010`（或用 host 网络 / 改 `AIDOU_RELAY_PORT` 已映射端口 / `AIDOU_RELAY_BASE` 指定反代后的中转地址）。桌面浏览器直链无需任何端口映射。
+
+### 189. 17c.js v1.0.3 封面「显示不正常」——SDK 缓存命中分支漏刷 landingdomains（2026-12-30）
+- 症状与根因：v1.0.2 冷启动（SDK 缓存空）沙箱 18/18 内联全绿，但**宿主第二次起进程命中 SDK 缓存**后 100% 破图（裸 `post.js?sign=...` URL）。实测复现：预填 `settings`/`home` SDK 缓存再起新进程，`home` 耗时 **20.4s**，`inline=0 raw=18`，日志全 `[cover] 内联失败，回退原 URL ref候选=7`。
+- 三个叠加根因：
+  1. `loadSettings()` 的 `cacheGet('settings')` 命中分支直接 `return cached`，**没执行把 `settings.landingdomains` 刷进 `HOSTS`**，导致 `HOSTS` 停留为代码内置的 6 个 11 月旧域名（`1tym.scvnp2yrmg.cc` 等），而这 6 个旧域名做封面 `Referer` 全部被图床 `mgsam.nvvlhn.com` 判 **403**；`coverReferers()` 又只取 `HOSTS` 与 `imgBase()`（图床自身域名 Referer 也是 403），唯一合法的一批 Referer（`settings.landingdomains` 20 个域名，任意一个都 200）一个都没进候选！
+  2. `sign` 带 `t=` 时效参数且与**当前有效落地站域名池**绑定校验：内置 `DEFAULT_HOSTS` 的旧域名不在新 `landingdomains` 里，所以签出来的 `sign` 用旧域名 Referer 也是 403；且旧缓存 `home` 把 300s 前的裸 `post.js?sign=` 存进 SDK 缓存，过期后即便 Referer 正确也会失败。
+  3. 串行 `for (ref)` 每个错误 Referer 走「原生 8s 超时 + axios 8s 超时」最多 16s × 7 个 ref，叠 4 并发 → 首屏远超宿主 15s 超时。
+- 修法（v1.0.3）：
+  - `loadSettings` 抽 `applyDomains`：无论命中缓存还是新拉，都刷新模块级 `LANDING_DOMAINS` 并把它放 `HOSTS` 前面。
+  - `coverReferers` 顺序改为：`preferredImgReferer`（实测 200 的 Referer，经 `cacheSet('img_ref')` 跨进程持久化 3 天）→ `LANDING_DOMAINS`（全部 20 个官方落地域名）→ API 成功域名；不再把图床自身域名放前面当救命稻草。
+  - 真·首个成功即返回（`raceFirst` 谁先成功立刻 resolve，不等 `Promise.all` 里最慢的 4.5s 超时请求）：有记忆 Referer 先只发它 1 个，失败再 2 并发抢答、再每 4 个一批抢答；每 Referer 只发一次原生请求（`COVER_TIMEOUT` 默认 4500ms、`rejectUnauthorized:false`），去掉循环内 axios 二次重试；`resolveCovers` 用 6 并发池限流（`C17_COVER_CONCURRENCY`）。
+  - 缓存按**图床路径**（去掉 `?sign&t`）存 30min（`coverCache`），同海报跨页面/跨接口直接命中；带 `sign` 的完整 URL 单独小缓存。`home` 每次重新调 `getList` 取新鲜签名（~0.4s），不再缓存 300s 旧签名 URL。
+- 验证：冷进程、新进程命中 SDK 缓存热启动、宿主 axios 拉图片全挂（只放行 API）三种场景，home/category/search 均 18/18 `data:image/webp;base64`，detail 1/1，热启动 home 3.5~3.8s（缓存命中封面 cat 0.3s）。
