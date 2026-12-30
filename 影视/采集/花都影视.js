@@ -1,7 +1,7 @@
 // @name 花都影视
 // @author omnibox-spider
-// @description 花都影视（huadu.huaduys.org）：MacCMS 系自研前台，全站 HTML 用数字实体编码（&#33457;）需先解码；列表 /vodshow/{分类}-11槽位.html（排序 time|hits|up + 字母 A-Z + 分页）、分页每页 40 条带「共N条/共M页」；详情 /voddetail{id}.html（无分隔符）、播放 /vodplay/{id}-{sid}-{nid}.html 的 player_data.url 是 base64→adoURIComponent 双层加密；m3u8 直链无防盗链（parse=0），封面图床 aa.3010.top 直出
-// @version 1.0.0
+// @description 花都影视（huadu.huaduys.org）：MacCMS 系自研前台，全站 HTML 用数字实体编码（&#33457;）需先解码；列表 /vodshow/{分类}-11槽位.html（排序 time|hits|up + 字母 A-Z + 分页）、分页每页 40 条带「共N条/共M页」；详情 /voddetail{id}.html（无分隔符）、播放 /vodplay/{id}-{sid}-{nid}.html 的 player_data.url 是 base64→adoURIComponent 双层加密；m3u8 直链无防盗链（parse=0），封面图床 aa.3010.top 直出；【1.0.1】站点 href/data-original 全量数字实体编码适配（attr 自动解码）、详情 vd-line 信息与 cover-photo 封面提取、play 无 header 直连 m3u8
+// @version 1.0.1
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/花都影视.js
 // @dependencies axios
 
@@ -168,8 +168,9 @@ function searchPath(kw, page) {
 /* ---------------- 列表解析 ---------------- */
 const RE_ANCHOR = /<a[^>]+class="[^"]*stui-vodlist__thumb[^"]*"[^>]*>/gi;
 function attr(tag, name) {
-  const m = tag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i'));
-  return m ? m[1] : '';
+  const m = tag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i'))
+    || tag.match(new RegExp(`\\b${name}='([^']*)'`, 'i'));
+  return m ? decodeEntities(m[1]) : '';
 }
 
 /** 解析一个列表页 HTML → { list, total, page, pagecount } */
@@ -191,7 +192,8 @@ function parseList(html) {
     const end = i + 1 < anchors.length ? anchors[i + 1].idx : Math.min(src.length, idx + 2400);
     const seg = src.slice(idx, end);
     const img = seg.match(/<img[^>]+>/i);
-    const pic = img ? attr(img[0], 'data-original') : '';
+    let pic = img ? (attr(img[0], 'data-original') || attr(img[0], 'src')) : '';
+    if (/\/load\.(?:gif|webp|jpg|png)|^\/hdys\//i.test(pic)) pic = '';
     const tagCls = (cls) => {
       const mm = seg.match(new RegExp(`<span[^>]*class="[^"]*${cls}[^"]*"[^>]*>([\\s\\S]*?)</span>`, 'i'));
       return mm ? clean(mm[1].replace(/<[^>]+>/g, '')) : '';
@@ -218,8 +220,9 @@ function parseList(html) {
   }
   // 「共&nbsp;383&nbsp;条数据，当前第&nbsp;1&nbsp;/&nbsp;10&nbsp;页」——唯一权威总数来源
   // 站点用 &nbsp; 而不是普通空格，必须先把实体换成空格再匹配
-  const flat = src.replace(/&nbsp;/g, ' ');
-  const st = flat.match(/共\s*<strong[^>]*>(\d+)<\/strong>\s*条数据，当前第\s*<strong[^>]*>(\d+)<\/strong>\s*\/\s*(\d+)\s*页/);
+  const sm = src.match(/<span[^>]*class="[^"]*stats-text[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+  const flat = decodeEntities((sm ? sm[1] : src).replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ');
+  const st = flat.match(/共\s*(\d+)\s*条数据，当前第\s*(\d+)\s*\/\s*(\d+)\s*页/);
   const total = st ? Number(st[1]) : list.length;
   const cur = st ? Number(st[2]) : 1;
   const pagecount = st ? Number(st[3]) : (list.length ? 1 : 0);
@@ -320,8 +323,20 @@ function parseDetailInfo(html) {
   let m;
   while ((m = re.exec(html)) !== null) {
     const k = clean(m[1].replace(/[:：\s]+$/, ''));
-    const v = clean(m[2].replace(/<[^>]+>/g, ''));
+    const v = clean(m[2].replace(/<[^>]+>/g, ' '));
     if (k && v) out[k] = v;
+  }
+  // 新版详情布局：<div class="vd-line"><strong>演员</strong><div class="vd-tags">...</div></div>
+  const marks = [];
+  const vre = /<div[^>]*class="[^"]*\bvd-line\b[^"]*"[^>]*>/gi;
+  while ((m = vre.exec(html)) !== null) marks.push(m.index);
+  for (let i = 0; i < marks.length; i++) {
+    const seg = html.slice(marks[i], i + 1 < marks.length ? marks[i + 1] : marks[i] + 3000);
+    const sm = seg.match(/<strong[^>]*>([\s\S]*?)<\/strong>([\s\S]*)/i);
+    if (!sm) continue;
+    const k = clean(sm[1].replace(/[:：\s]+$/, ''));
+    const v = clean(sm[2].replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' '));
+    if (k && v && !out[k]) out[k] = v;
   }
   return out;
 }
@@ -342,27 +357,45 @@ async function detail(params) {
       const mm = s.match(/^《(.+?)》/);
       return mm ? mm[1] : s.replace(/详情介绍.*$/, '');
     })();
-    const name = info['名称'] || info['标题'] || title || `视频 ${vid}`;
+    const name = info['名称'] || title || info['标题'] || `视频 ${vid}`;
     const desc = [
       info['标题'], info['类别'] && info['类别'] !== name ? `类别：${info['类别']}` : '',
       info['演员'] ? `演员：${info['演员']}` : '', info['分类'] ? `分类：${info['分类']}` : '',
       info['日期'] ? `日期：${info['日期']}` : '', info['时长'] ? `时长：${info['时长']}` : '',
     ].filter(Boolean).join('\n');
-    // 封面：详情页第一张 data-original（占位图 src 不可用）
+    // 封面：新版为 <img class="cover-photo" src="https://aa.3010.top/...">，部分属性为数字实体编码
     const pic = (() => {
-      const mm = html.match(/<img[^>]+data-original="([^"]+)"/i);
-      return mm ? absUrl(mm[1]) : '';
+      const imgs = html.match(/<img\b[^>]*>/gi) || [];
+      for (const tg of imgs) {
+        const p = attr(tg, 'data-original') || attr(tg, 'src');
+        if (!p || /^data:/i.test(p)) continue;
+        const full = absUrl(p);
+        if (!full || /\/load\.(?:gif|webp)|banner-src|placeholder/i.test(full)) continue;
+        if (/\/upload\/vod\//i.test(full) || /aa\.3010\.top/i.test(full) || /\.(jpe?g|webp|png)(?:\?|$)/i.test(full)) return full;
+      }
+      return '';
     })();
-    // 播放列表
+    // 播放列表（href 也可能是数字实体编码，逐标签取属性后解码）
     const eps = [];
     const seen = new Set();
-    const rePL = /<a[^>]+href="\/vodplay\/(\d+-\d+-\d+)\.html"[^>]*>([\s\S]*?)<\/a>/gi;
+    const aRe = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
     let m;
-    while ((m = rePL.exec(html)) !== null) {
-      const pid = m[1];
+    while ((m = aRe.exec(html)) !== null) {
+      const hm = m[0].match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if (!hm) continue;
+      const href = decodeEntities(hm[1] !== undefined ? hm[1] : hm[2]);
+      let pm = href.match(/(?:^|\/)(?:vodplay\/)?(\d+-\d+-\d+)\.html(?:\?|$)/i);
+      if (!pm) {
+        try {
+          const up = new URL(href, HOST).pathname.match(/^\/vodplay\/(\d+-\d+-\d+)\.html$/i);
+          if (up) pm = [up[0], up[1]];
+        } catch (_) {}
+      }
+      if (!pm || !pm[1]) continue;
+      const pid = pm[1];
       if (seen.has(pid)) continue;
       seen.add(pid);
-      eps.push({ name: clean(m[2].replace(/<[^>]+>/g, '')) || `第${eps.length + 1}集`, playId: pid });
+      eps.push({ name: clean(m[1].replace(/<[^>]+>/g, ' ')) || `第${eps.length + 1}集`, playId: pid });
     }
     const item = {
       vod_id: vid,
@@ -437,7 +470,7 @@ async function play(params) {
   const p = typeof params === 'string' ? { playId: params } : (params || {});
   const raw = String(p.playId || p.play_id || p.id || p.url || '').trim();
   const flag = String(p.flag || '花都线路');
-  const header = { 'User-Agent': UA, Referer: `${HOST}/`, Accept: '*/*' };
+  const header = {}; // m3u8/分片实测 ACAO:* 无防盗链，空 header 避免宿主 proxy-play
   log('info', `play 入口 playId=${raw.slice(0, 80)} flag=${flag}`);
   try {
     if (!raw) throw new Error('playId 为空');
@@ -458,7 +491,7 @@ async function play(params) {
       if (!url) throw new Error(`player_data 解密失败 encrypt=${data.encrypt}`);
       log('info', `play 解密 → ${url.slice(0, 120)}`);
     }
-    return { urls: [{ name: '正片', url }], flag, header, parse: 0, danmaku: '' };
+    return { parse: 0, jx: 0, url, urls: [{ name: '正片', url }], flag, header, danmaku: '' };
   } catch (e) {
     log('error', `play ${raw.slice(0, 60)} ${e.message}`);
     return { urls: [], flag, header, parse: 1, danmaku: '' };

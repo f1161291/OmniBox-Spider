@@ -3504,3 +3504,12 @@ require(SCRIPT);
   - `decryptCover` 增加 AES-128-ECB `525202f9149e061d`（env `HJW_BNC_KEY` 可改）再回退旧 CBC；`COVER_CONCURRENCY` 默认 6→10；失败封面只负缓存 120s（不永久缓存失败 URL）；封面抓取/解密失败时把路径换到镜像图床 `xi.imkrq.com` 重试一次（解决 `expose.eisees.com` 0 字节）。
 - 验证：默认冷启动自动跳过坏域落到 `hjsqn.com` 返回 20 条、20/20 `data:image/jpeg` 内联；预置 `active=haijiaowang.com` 毒化缓存 + 禁 SDK 纯 Node 通道也自动切回并 20/20；详情 1 线路 + 封面内联正常。首页 20 张 `.bnc` 每张约 198KB、CDN 单张耗时 1~3s，冷进程首次内联封面约 9~10s（同进程后续命中 `coverCache` 秒回）。
 
+### #191 每日大赛.js v1.0.8 与 花都影视.js v1.0.1 加载不出来
+- 每日大赛（`影视/颜色/每日大赛.js`）：
+  - 根因：所有内置域（`anyone.lmxbpwjh.cc` 等）一律返回 HTTP 403 JS sha256 PoW 页（`var c="9aa791458edea66e370c73ad"`，找 `sha256(c+":"+n)` 前 3 位为 `000`，写 `document.cookie="mdv="+n`）；原脚本不解 PoW 且 `httpGet` 优先走 `OmniBox.request` 拿到 403 也直接返回 body 轮换 → 11.7s 后 home 0 条。真实落地域现跳转到 `https://anyone.ieiibwcb.cc/`。
+  - 修法：原生 `nodeRequest` 优先（合并 Set-Cookie 到 `cookieJar`，302 跟随自动携带 Cookie，遇 403 `isPowChallenge` 用 crypto sha256 解出 `mdv` 重试；解算结果按 `c:prefix` 缓存复用，不同域共用 `n=4065` 实测通）；`httpGet` 先试原生失败再回退 SDK；`PRIMARY` 默认改 `https://anyone.ieiibwcb.cc`（旧域保留池底）。
+  - 封面坑：`isCdnImg` 漏了 `/upload-images/`（GIF 封面也是 CBC 密文，单张甚至 1MB），已补 `upload-images` 和 `pic.*` 图床域；`decryptCoverBytes` 保留 CBC `f5d965df75336270`/`97b60394abc2fbe1` 并加 ECB `525202f9149e061d` 兜底；失败负缓存改 120s。`play` 的 `header` 改 `{}`（`hls.wobiuy.cn` m3u8、`ts.zhixunkeji.xyz` 分片与 key 均 200 `ACAO:*`，避免 proxy-play）。
+- 花都影视（`影视/采集/花都影视.js`，@dependencies axios）：
+  - 根因：站点把卡片 `<a href>` 和 `<img data-original>` 属性值整体编码为数字实体（`&#47;&#118;...`），而原 `attr()` 直接返回原字符串不解码 → `parseList` 的 `/voddetail(\d+)\.html/` 匹配 0 条；详情页 `href="/vodplay/..."` 与 `data-original` 同样被编码，且新版详情封面改 `<img class="cover-photo" src="...">`、字段改 `<div class="vd-line"><strong>键</strong><div class="vd-tags">值</div></div>`；分页文本 `共 <strong>20447</strong> 条数据，当前第 <strong>1</strong> / 512 页`（512 无 strong 标签且被实体编码）。
+  - 修法：`attr()` 内部 `decodeEntities`；封面回退 `data-original || src` 并排除 `load.webp` 占位；`detail` 遍历 `<img>`/`<a>` 解码属性取 `cover-photo` 封面和 `/vodplay/{id}-{sid}-{nid}`；`parseDetailInfo` 补 `vd-line` 扫描；`name` 优先 `<title>` 中的中文片名（`info['标题']` 是日文副标题）；分页匹配改为取 `.stats-text` 标签去标签+`decodeEntities` 后正则 `/共\s*(\d+)\s*条数据，当前第\s*(\d+)\s*\/\s*(\d+)\s*页/`；`play` 返回 `parse:0` 带顶层 `url` 且 `header:{}`（`cdn1.0463.net`/`cdn.2767.org` m3u8 `ACAO:*`）。
+
