@@ -3513,3 +3513,17 @@ require(SCRIPT);
   - 根因：站点把卡片 `<a href>` 和 `<img data-original>` 属性值整体编码为数字实体（`&#47;&#118;...`），而原 `attr()` 直接返回原字符串不解码 → `parseList` 的 `/voddetail(\d+)\.html/` 匹配 0 条；详情页 `href="/vodplay/..."` 与 `data-original` 同样被编码，且新版详情封面改 `<img class="cover-photo" src="...">`、字段改 `<div class="vd-line"><strong>键</strong><div class="vd-tags">值</div></div>`；分页文本 `共 <strong>20447</strong> 条数据，当前第 <strong>1</strong> / 512 页`（512 无 strong 标签且被实体编码）。
   - 修法：`attr()` 内部 `decodeEntities`；封面回退 `data-original || src` 并排除 `load.webp` 占位；`detail` 遍历 `<img>`/`<a>` 解码属性取 `cover-photo` 封面和 `/vodplay/{id}-{sid}-{nid}`；`parseDetailInfo` 补 `vd-line` 扫描；`name` 优先 `<title>` 中的中文片名（`info['标题']` 是日文副标题）；分页匹配改为取 `.stats-text` 标签去标签+`decodeEntities` 后正则 `/共\s*(\d+)\s*条数据，当前第\s*(\d+)\s*\/\s*(\d+)\s*页/`；`play` 返回 `parse:0` 带顶层 `url` 且 `header:{}`（`cdn1.0463.net`/`cdn.2767.org` m3u8 `ACAO:*`）。
 
+### #192 海角论坛.py v1.5.3 封面不显示（路径判定失效 + .bnc 改 ECB + 死/慢图床域名）
+- 目标 `影视/颜色/海角论坛.py`（Python 爬虫，`from spider_runner import OmniBox, run`，`@name 海角社区`，原 v1.5.2，`OmniBox.log/getCache/setCache/request` 均为 await 异步）。
+- 根因：
+  1. `_is_encrypted_image` 只认 `/upload_`（下划线）和 `/hc` 开头，而站点新封面全是 `/rk66/upload-images/.../*.bnc`、`/yp225/upload-images/.../*.bnc`（中划线），全部返回 `False` → `_cover_for` 把加密 `.bnc` 裸 URL 直接交给前端当图片加载 → 封面全挂。
+  2. `_aes_decrypt` 只有 CBC（`f5d965df75336270`/`97b60394abc2fbe1`），解不开现在的 AES-128-ECB `525202f9149e061d` 封面。
+  3. 搜索 `imageUrl`/`thumbnails` 混杂 `imgpublic.ycomesc.live`（直连 ECONNRESET）、`xi.imkrq.com`、`xi.dzuxta.cn`；详情 `og:image` 在 `expose.eisees.com`（HTTP 200 但 0 字节），同路径在 `xi.dzuxta.cn` / `xi.imkrq.com` 均 200 有真图；同时搜索还有 `/upload_01/xiao/*.jpeg` 明文图挂在 `new.xmbvxj.cn`/`pic.pfmluq.cn` 等域，旧逻辑不内联明文图，WebView 直连这些域容易失败。
+  4. 原 `_evp` 只试 `find_library('crypto')` 或 `libcrypto.so`，部分平台加载不到 libcrypto 时静默不解密回退占位图。
+- 修法（v1.5.3）：
+  - `_is_encrypted_image` 识别 `.bnc`、`/upload-images/`、`/upload_` 等；data 模式下 `_cover_for` **对所有封面统一内联 `data:image/...`**（明图直接 base64，密图解密后 base64），避免 WebView 直连不可达图床。
+  - `_aes_decrypt` 依次尝试 EVP ECB（`HJSQN_BNC_KEY` 默认 `525202f9149e061d`）→ EVP CBC 旧 key → EVP ECB 旧 key，并带**纯 Python AES-128 实现兜底**（InvShiftRows 位移公式为 `(i*13)%16` 不是 5，乘法子表预计算使 198KB 单张耗时约 1.4s；libcrypto 正常时仅 4ms）。
+  - `_cover_candidates` 始终优先 `['https://xi.dzuxta.cn', 'https://xi.imkrq.com']`（dzuxta 实测最快 0.5~2s，imkrq 次之 1.5~5s，两者通吃所有路径含 `/hc194`、`/upload_01`）再回退原域名；缓存 key 改为 URL path（跨镜像共享），并发 `_COVER_SEM` 默认 8（`HJSQN_COVER_CONCURRENCY`），失败负缓存 120s，磁盘缓存目录改 `tempfile.gettempdir()/hjsq_cover_cache`（`HJSQN_COVER_CACHE` 可覆盖）并原子写入。
+  - `_parse_cards` / `_content_image_urls` 正则改 `(?<![\w:-])z-image-loader-url` 防误抓 Vue `:z-image-loader-url="user.imageUrl"`；详情封面加 `og:image` 回退。
+- 实测：home 20/20 内联（冷 ~9~15s 受 CDN 带宽限制，热磁盘缓存 ~2s）、category 15/15 内联、search 20/20 内联（冷 ~7s、热 ~1.3s）、无命中搜索 0 条、detail 封面内联 + 1 线路 play 正常；强制禁用 libcrypto 时纯 Python AES 解封面正常。
+

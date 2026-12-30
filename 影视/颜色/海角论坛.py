@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 # @name 海角社区
-# @version 1.5.2
+# @version 1.5.3
 # @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角论坛.py
 # 域名策略：主域 + 内置域名池轮换；已移除发布页动态发现，固定访问主站（翻墙直连）；成功置顶、连续失败软隔离。
-# 【1.5.2】移除发布页动态发现；内置实测可用域名(bu5du系/066.bdpuodp.com)兜底；全部域名被宿主网络 RST 时给出明确换出口/代理诊断。
+# 【1.5.3】修复封面不显示：新封面路径 /rk66/upload-images/.../*.bnc 未命中旧 /upload_ 判定导致把密文裸链交给前端；新增 .bnc AES-128-ECB 解密（key 默认 525202f9149e061d，HJSQN_BNC_KEY 可改）与 libcrypto 多库名加载 + 纯 Python AES 兜底；封面统一走可达镜像 xi.imkrq.com/xi.dzuxta.cn（避开 ECONNRESET 的 imgpublic 与 0 字节 expose）并支持路径级缓存；详情封面补 og:image 回退。
+# 可选环境变量：HJSQN_BNC_KEY（.bnc ECB 密钥）、HJSQN_COVER_HOSTS（封面镜像，逗号分隔）、HJSQN_COVER_CONCURRENCY（封面并发，默认 8）
 
 import asyncio
 import base64
@@ -16,6 +17,8 @@ import math
 import os
 import re
 import time
+import threading
+import tempfile
 import urllib.request
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -137,13 +140,148 @@ def _page_count(html_text, current):
 COVER_HOLDER_PATH = "/themes/haijiao_sns/static/__base/images/holder.png"
 MEDIA_KEY = b"f5d965df75336270"
 MEDIA_IV = b"97b60394abc2fbe1"
+MEDIA_ECB_KEY = b"525202f9149e061d"
+_DEFAULT_COVER_MIRRORS = ["https://xi.dzuxta.cn", "https://xi.imkrq.com"]
+_DEAD_COVER_HOSTS = {"imgpublic.ycomesc.live", "expose.eisees.com"}
 _COVER_CACHE = {}
+_COVER_FAIL = {}
 _COVER_SEM = None
-_COVER_DISK_DIR = os.environ.get(
-    "HJSQN_COVER_CACHE", "/tmp/hjsq_cover_cache"
-)
+_COVER_DISK_DIR = os.environ.get("HJSQN_COVER_CACHE") or os.path.join(tempfile.gettempdir(), "hjsq_cover_cache")
 _COVER_EVP = None
 _COVER_EVP_FAILED = False
+
+# 纯 Python AES-128 逆 S 盒与 GF 乘法（无 libcrypto 环境下的兜底）
+_AES_INV_SBOX = None
+
+
+def _gf_mul(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
+
+
+def _aes_tables():
+    global _AES_INV_SBOX
+    if _AES_INV_SBOX is not None:
+        return _AES_INV_SBOX
+    sbox = [0] * 256
+    def ginv(x):
+        if x == 0:
+            return 0
+        r = 1
+        for _ in range(254):
+            r = _gf_mul(r, x)
+        return r
+    inv = [ginv(x) for x in range(256)]
+    for x in range(256):
+        b = inv[x]
+        s = b ^ ((b << 1) | (b >> 7)) ^ ((b << 2) | (b >> 6)) ^ ((b << 3) | (b >> 5)) ^ ((b << 4) | (b >> 4))
+        sbox[x] = (s ^ 0x63) & 0xFF
+    isbox = [0] * 256
+    for i, v in enumerate(sbox):
+        isbox[v] = i
+    _AES_INV_SBOX = isbox
+    return isbox
+
+
+def _py_aes_expand_key(key):
+    isbox = _aes_tables()
+    # 前向 sbox = inv_sbox 的反表
+    sbox = [0] * 256
+    for i, v in enumerate(isbox):
+        sbox[v] = i
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    rcon = 1
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = t[1:] + t[:1]
+            t = [sbox[b] for b in t]
+            t[0] ^= rcon
+            rcon = _gf_mul(rcon, 2)
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return [sum(w[4 * r:4 * r + 4], []) for r in range(11)]
+
+
+_MUL_TABLES = None
+
+
+def _mul_tables():
+    global _MUL_TABLES
+    if _MUL_TABLES is None:
+        _MUL_TABLES = tuple([[ _gf_mul(b, m) for b in range(256)] for m in (14, 11, 13, 9)])
+    return _MUL_TABLES
+
+
+def _py_aes_block(block, rk):
+    isbox = _aes_tables()
+    t14, t11, t13, t9 = _mul_tables()
+
+    def add_rk(s, k):
+        return [s[i] ^ k[i] for i in range(16)]
+
+    s = add_rk(list(block), rk[10])
+    for rnd in range(9, 0, -1):
+        s = [isbox[b] for b in s]
+        s = [s[(i * 13) % 16] for i in range(16)]
+        s = add_rk(s, rk[rnd])
+        out = []
+        for c in range(4):
+            a0, a1, a2, a3 = s[c * 4:c * 4 + 4]
+            out += [
+                t14[a0] ^ t11[a1] ^ t13[a2] ^ t9[a3],
+                t9[a0] ^ t14[a1] ^ t11[a2] ^ t13[a3],
+                t13[a0] ^ t9[a1] ^ t14[a2] ^ t11[a3],
+                t11[a0] ^ t13[a1] ^ t9[a2] ^ t14[a3],
+            ]
+        s = out
+    s = [isbox[b] for b in s]
+    s = [s[(i * 13) % 16] for i in range(16)]
+    return bytes(add_rk(s, rk[0]))
+
+
+def _py_aes_decrypt(data, key, mode, iv=None):
+    if len(data) == 0 or len(data) % 16 != 0:
+        return b""
+    rk = _py_aes_expand_key(key)
+    out = bytearray()
+    prev = iv if mode == "cbc" else None
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        dec = _py_aes_block(chunk, rk)
+        if mode == "cbc":
+            dec = bytes(a ^ b for a, b in zip(dec, prev))
+            prev = chunk
+        out.extend(dec)
+    return _strip_pkcs7(bytes(out))
+
+
+def _strip_pkcs7(raw):
+    if raw and 1 <= raw[-1] <= 16 and raw[-raw[-1]:] == bytes([raw[-1]]) * raw[-1]:
+        return raw[:-raw[-1]]
+    return b""
+
+
+def _bnc_key():
+    k = str(os.environ.get("HJSQN_BNC_KEY") or "").strip()
+    return k.encode("utf-8") if len(k) == 16 else MEDIA_ECB_KEY
+
+
+def _cover_mirrors():
+    env = str(os.environ.get("HJSQN_COVER_HOSTS") or "").strip()
+    extra = [h.strip().rstrip("/") for h in env.split(",") if h.strip()] if env else []
+    out = []
+    for h in extra + _DEFAULT_COVER_MIRRORS:
+        if h and h not in out:
+            out.append(h)
+    return out
 
 
 def _cover_mode():
@@ -154,18 +292,39 @@ def _cover_mode():
 
 
 def _is_encrypted_image(url):
-    path = urlsplit(str(url or "")).path or ""
-    return "/upload_" in path or path.startswith("/hc")
+    parsed = urlsplit(str(url or ""))
+    path = parsed.path or ""
+    low = path.lower()
+    if low.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")) and "/upload-images/" not in low:
+        return False
+    if (low.endswith(".bnc") or "/upload-images/" in low or "/upload_" in low
+            or low.startswith("/hc") or low.startswith("/rk") or low.startswith("/yp")):
+        return True
+    host = (parsed.hostname or "").lower()
+    return host in ("xi.imkrq.com", "xi.dzuxta.cn", "expose.eisees.com", "imgpublic.ycomesc.live")
+
+
+def _cover_candidates(url):
+    parsed = urlsplit(str(url or ""))
+    path_q = (parsed.path or "") + (("?" + parsed.query) if parsed.query else "")
+    origin = "%s://%s" % (parsed.scheme or "https", parsed.netloc) if parsed.netloc else ""
+    mirrors = _cover_mirrors()
+    # 两个健康镜像覆盖全部封面路径且速度稳定，优先走镜像，原始域名作为最后兜底
+    out = []
+    for m in mirrors + [origin]:
+        if not m:
+            continue
+        cand = m + path_q
+        if cand not in out:
+            out.append(cand)
+    return out
 
 
 def _normalize_image_url(url):
-    parsed = urlsplit(str(url or ""))
     if not _is_encrypted_image(url):
         return url
-    if (parsed.hostname or "").lower() == "xi.dzuxta.cn":
-        return url
-    query = ("?" + parsed.query) if parsed.query else ""
-    return "https://xi.dzuxta.cn" + parsed.path + query
+    cands = _cover_candidates(url)
+    return cands[0] if cands else url
 
 
 def _cover_url(url, base_url):
@@ -183,56 +342,89 @@ def _evp():
     global _COVER_EVP, _COVER_EVP_FAILED
     if _COVER_EVP is not None or _COVER_EVP_FAILED:
         return _COVER_EVP
-    try:
-        lib = ctypes.CDLL(ctypes.util.find_library("crypto") or "libcrypto.so")
-        lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
-        lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
-        lib.EVP_DecryptInit_ex.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_char_p, ctypes.c_char_p,
-        ]
-        lib.EVP_DecryptUpdate.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-            ctypes.c_char_p, ctypes.c_int,
-        ]
-        lib.EVP_DecryptFinal_ex.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-        ]
-        lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
-        _COVER_EVP = lib
-    except Exception:
-        _COVER_EVP_FAILED = True
-    return _COVER_EVP
+    candidates = []
+    found = ctypes.util.find_library("crypto")
+    if found:
+        candidates.append(found)
+    candidates += [
+        "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
+        "libcrypto.3.dylib", "libcrypto.dylib",
+        "libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll", "libeay32.dll",
+    ]
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
+            lib.EVP_aes_128_ecb.restype = ctypes.c_void_p
+            lib.EVP_DecryptInit_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            lib.EVP_DecryptUpdate.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                ctypes.c_char_p, ctypes.c_int,
+            ]
+            lib.EVP_DecryptFinal_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            _COVER_EVP = lib
+            return lib
+        except Exception:
+            continue
+    _COVER_EVP_FAILED = True
+    return None
 
 
-def _aes_decrypt(data):
-    lib = _evp()
-    if lib is None:
-        return None
+def _evp_once(lib, data, cipher, key, iv):
     ctx = lib.EVP_CIPHER_CTX_new()
     if not ctx:
-        return None
+        return b""
     try:
-        if lib.EVP_DecryptInit_ex(
-            ctx, lib.EVP_aes_128_cbc(), None, MEDIA_KEY, MEDIA_IV
-        ) != 1:
-            return None
-        lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
-        out = ctypes.create_string_buffer(len(data) + 16)
+        if lib.EVP_DecryptInit_ex(ctx, cipher, None, key, iv) != 1:
+            return b""
+        out = ctypes.create_string_buffer(len(data) + 32)
         out_len = ctypes.c_int(0)
         final_len = ctypes.c_int(0)
-        if lib.EVP_DecryptUpdate(
-            ctx, out, ctypes.byref(out_len), data, len(data)
-        ) != 1:
-            return None
-        if lib.EVP_DecryptFinal_ex(
-            ctx, ctypes.byref(out, out_len.value), ctypes.byref(final_len)
-        ) != 1:
-            return None
+        if lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(out_len), data, len(data)) != 1:
+            return b""
+        if lib.EVP_DecryptFinal_ex(ctx, ctypes.byref(out, out_len.value), ctypes.byref(final_len)) != 1:
+            return b""
         return out.raw[: out_len.value + final_len.value]
     finally:
         lib.EVP_CIPHER_CTX_free(ctx)
+
+
+def _aes_decrypt(data):
+    if not data or len(data) % 16 != 0:
+        return None
+    lib = _evp()
+    if lib is not None:
+        for cipher, key, iv in (
+            (lib.EVP_aes_128_ecb(), _bnc_key(), None),
+            (lib.EVP_aes_128_cbc(), MEDIA_KEY, MEDIA_IV),
+            (lib.EVP_aes_128_ecb(), MEDIA_KEY, None),
+        ):
+            try:
+                out = _evp_once(lib, data, cipher, key, iv)
+            except Exception:
+                out = b""
+            if out and _image_mime(out):
+                return out
+    # 纯 Python 兜底（优先 ECB .bnc）
+    for mode, key, iv in (
+        ("ecb", _bnc_key(), None),
+        ("cbc", MEDIA_KEY, MEDIA_IV),
+    ):
+        try:
+            out = _py_aes_decrypt(data, key, mode, iv)
+        except Exception:
+            out = b""
+        if out and _image_mime(out):
+            return out
+    return None
 
 
 def _image_mime(data):
@@ -257,24 +449,18 @@ def _fetch_image(url):
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             "Accept-Language": HEADERS["Accept-Language"],
             "Accept-Encoding": "identity",
-            "Referer": HOST + "/",
+            "Referer": urlsplit(url).scheme + "://" + urlsplit(url).netloc + "/",
         },
     )
-    last_error = None
-    for attempt in range(2):
-        try:
-            with urllib.request.urlopen(req, timeout=25) as response:
-                return response.read()
-        except Exception as exc:
-            last_error = exc
-            if attempt == 0:
-                time.sleep(0.6)
-    raise last_error
+    with urllib.request.urlopen(req, timeout=12) as response:
+        if getattr(response, "status", 200) and int(response.status or 200) >= 400:
+            raise RuntimeError("HTTP %s" % response.status)
+        return response.read()
 
 
 def _cover_key(url):
-    parsed = urlsplit(_normalize_image_url(url))
-    return (parsed.hostname or "").lower() + (parsed.path or "")
+    # 按路径作为缓存 key，同一图片在不同镜像域名间共享缓存
+    return urlsplit(str(url or "")).path or str(url or "")
 
 
 def _cover_disk_path(key):
@@ -284,47 +470,50 @@ def _cover_disk_path(key):
 
 def _decode_cover(url):
     key = _cover_key(url)
-    if key in _COVER_CACHE:
-        return _COVER_CACHE[key]
-    if url in _COVER_CACHE:
-        return _COVER_CACHE[url]
+    cached_mem = _COVER_CACHE.get(key) or _COVER_CACHE.get(url)
+    if cached_mem:
+        return cached_mem
+    fail_at = _COVER_FAIL.get(key) or 0
+    if fail_at and time.time() - fail_at < 120:
+        return None
     disk_path = _cover_disk_path(key)
     try:
         with open(disk_path, "r", encoding="utf-8") as cache_file:
             cached = cache_file.read().strip()
-        if cached.startswith("data:image/"):
+        if cached.startswith("data:image/") and len(cached) > 200:
             _COVER_CACHE[key] = cached
             return cached
     except Exception:
         pass
-    candidates = [_normalize_image_url(url)]
-    if candidates[0] != url:
-        candidates.append(url)
-    for candidate in candidates:
+    for candidate in _cover_candidates(url):
         try:
             raw = _fetch_image(candidate)
+            if not raw:
+                continue
             mime = _image_mime(raw)
+            payload = raw
             if not mime:
-                decrypted = _aes_decrypt(raw)
-                mime = _image_mime(decrypted or b"")
-                raw = decrypted or b""
-            if not mime:
+                payload = _aes_decrypt(raw)
+                mime = _image_mime(payload or b"")
+            if not mime or not payload:
                 continue
             result = "data:%s;base64,%s" % (
-                mime, base64.b64encode(raw).decode("ascii")
+                mime, base64.b64encode(payload).decode("ascii")
             )
             _COVER_CACHE[key] = result
             _COVER_CACHE[url] = result
-            _COVER_CACHE[candidate] = result
             try:
                 os.makedirs(_COVER_DISK_DIR, exist_ok=True)
-                with open(disk_path, "w", encoding="utf-8") as cache_file:
+                tmp_path = disk_path + ".%d.tmp" % threading.get_ident()
+                with open(tmp_path, "w", encoding="utf-8") as cache_file:
                     cache_file.write(result)
+                os.replace(tmp_path, disk_path)
             except Exception:
                 pass
             return result
         except Exception:
             continue
+    _COVER_FAIL[key] = time.time()
     return None
 
 
@@ -335,11 +524,9 @@ async def _cover_for(url, base_url):
     mode = _cover_mode()
     if mode != "data":
         return _cover_url(url, base_url)
-    if not _is_encrypted_image(url):
-        return url
     global _COVER_SEM
     if _COVER_SEM is None:
-        _COVER_SEM = asyncio.Semaphore(3)
+        _COVER_SEM = asyncio.Semaphore(max(1, _to_int(os.environ.get("HJSQN_COVER_CONCURRENCY"), 8)))
     async with _COVER_SEM:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, _decode_cover, url)
@@ -394,7 +581,7 @@ def _parse_cards(html_text, base_url=None):
         seen.add(post_id)
 
         image = re.search(
-            r'<img\b[^>]*\bz-image-loader-url\s*=\s*(["\'])(.*?)\1',
+            r'<img\b[^>]*?(?<![\w:-])z-image-loader-url\s*=\s*(["\'])(.*?)\1',
             block,
             re.I | re.S,
         )
@@ -444,7 +631,7 @@ def _content_image_urls(html_text, page_url):
     scope = html_text[start:] if start >= 0 else (html_text or "")
     result = []
     for match in re.finditer(
-        r'<img\b[^>]*\bz-image-loader-url\s*=\s*(["\'])(.*?)\1',
+        r'<img\b[^>]*?(?<![\w:-])z-image-loader-url\s*=\s*(["\'])(.*?)\1',
         scope,
         re.I | re.S,
     ):
@@ -788,7 +975,22 @@ async def detail(params, context):
             author = _clean(author_match.group(1)) if author_match else ""
 
         images = _content_image_urls(html_text, page_url)
-        cover = await _cover_for(images[0] if images else "", page_url)
+        cover = await _cover_for(images[0], page_url) if images else ""
+        holder_url = _clean_url(COVER_HOLDER_PATH, page_url)
+        if not cover or cover == holder_url:
+            og_match = re.search(
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                html_text, re.I, re.S,
+            )
+            if not og_match:
+                og_match = re.search(
+                    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+                    html_text, re.I, re.S,
+                )
+            if og_match:
+                alt_cover = await _cover_for(html.unescape(og_match.group(1)).strip(), page_url)
+                if alt_cover and alt_cover != holder_url:
+                    cover = alt_cover
         remark = _clean(desc)
 
         vod = {
