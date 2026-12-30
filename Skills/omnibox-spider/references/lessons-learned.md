@@ -3489,3 +3489,18 @@ require(SCRIPT);
   - 真·首个成功即返回（`raceFirst` 谁先成功立刻 resolve，不等 `Promise.all` 里最慢的 4.5s 超时请求）：有记忆 Referer 先只发它 1 个，失败再 2 并发抢答、再每 4 个一批抢答；每 Referer 只发一次原生请求（`COVER_TIMEOUT` 默认 4500ms、`rejectUnauthorized:false`），去掉循环内 axios 二次重试；`resolveCovers` 用 6 并发池限流（`C17_COVER_CONCURRENCY`）。
   - 缓存按**图床路径**（去掉 `?sign&t`）存 30min（`coverCache`），同海报跨页面/跨接口直接命中；带 `sign` 的完整 URL 单独小缓存。`home` 每次重新调 `getList` 取新鲜签名（~0.4s），不再缓存 300s 旧签名 URL。
 - 验证：冷进程、新进程命中 SDK 缓存热启动、宿主 axios 拉图片全挂（只放行 API）三种场景，home/category/search 均 18/18 `data:image/webp;base64`，detail 1/1，热启动 home 3.5~3.8s（缓存命中封面 cat 0.3s）。
+
+### #190 海角网.js v1.2.9 主页加载不出来（403 拦截页被当有效页 + 旧主域 RST + .bnc 改 ECB 密钥）
+- 现象：home 返回 `{list:[]}`，日志显示「切换到可用域名 https://haijiaowang.com」「home 返回 0 条（有封面 0）」。
+- 根因：
+  1. 域名池前 3 个：`www.hjw01.com` / `hjw01.com` 当前全部 ECONNRESET（写死的 Cloudflare IP `104.21.77.76`/`172.67.205.98` 也 RST）；`haijiaowang.com` 返回 **HTTP 403** 拦截页（>200B）。
+  2. 原 `requestOnce`/`nodeRequest` **不检查 HTTP statusCode**（SDK 返回 403 body 也直接当正文返回），且 `fetchHtml` 只判 `body.length >= 200` 就 `markHostAlive` 并把 `HOST` 切过去，结果 403 页交给 `parseList` 解出 0 条，`home` 直接空结果返回，**不再继续轮询**池内第 4 个可用镜像 `hjsqn.com`（以及 `066.bdpuodp.com`、`*.bu5du.cc` 均 200/214KB）。
+  3. 坏域名 `active` 会被写入 SDK 缓存（30 天 TTL），重启后 `restoreHostCache` 又置顶恢复，导致坏域名永久粘住。
+  4. 附带发现卡片封面 `.bnc` 加密已换：`aes-128-ecb` key `525202f9149e061d`（原 v1.2.2 只有 CBC `f5d965df75336270`），旧脚本解不开全部回退裸 `.bnc`（`application/octet-stream` 密文）→ 破图；另外详情页 og:image 图床 `expose.eisees.com` 返回 HTTP 200 但 0 字节空文件。
+- 修法（保持用户要求的 v1.2.2 详情/播放结构完全不动，仅修域名判定/轮询与封面）：
+  - `requestOnce` SDK 与 Node 两通道都校验 `statusCode`；SDK 拿到 HTTP >=400 直接抛 `__httpFatal` 换下一域名（不再对同一 403 死站重复打 node 请求）。
+  - 新增 `isBadHtmlPage`（排除 403 Forbidden / Cloudflare Error 1020 / Just a moment / 安全验证 / 访问受限 等）与 `isListPageHtml`（`parseList(b).length > 0`）；`fetchHtml(url, validator)` 只有拿到通过校验的正文才 `markHostAlive` 并切换 `HOST` 持久化，否则继续轮换（总轮换预算 40s）。
+  - 默认 `HOST` 与 `BUILTIN_HOSTS` 把实测可用镜像置顶：`https://hjsqn.com`（默认）、`066.bdpuodp.com`、`beside/basic/by.bu5du.cc` 在前，旧 `www.hjw01.com/hjw01.com/haijiaowang.com` 置后。`HJW_HOST` 仍可手动指定优先。
+  - `decryptCover` 增加 AES-128-ECB `525202f9149e061d`（env `HJW_BNC_KEY` 可改）再回退旧 CBC；`COVER_CONCURRENCY` 默认 6→10；失败封面只负缓存 120s（不永久缓存失败 URL）；封面抓取/解密失败时把路径换到镜像图床 `xi.imkrq.com` 重试一次（解决 `expose.eisees.com` 0 字节）。
+- 验证：默认冷启动自动跳过坏域落到 `hjsqn.com` 返回 20 条、20/20 `data:image/jpeg` 内联；预置 `active=haijiaowang.com` 毒化缓存 + 禁 SDK 纯 Node 通道也自动切回并 20/20；详情 1 线路 + 封面内联正常。首页 20 张 `.bnc` 每张约 198KB、CDN 单张耗时 1~3s，冷进程首次内联封面约 9~10s（同进程后续命中 `coverCache` 秒回）。
+

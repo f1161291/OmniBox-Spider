@@ -1,7 +1,7 @@
 // @name 海角网
 // @author 宝宝巴士
-// @description [回退至 1.2.2] hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）
-// @version 1.2.8
+// @description [回退至 1.2.2] hjw01.com（海角网）：首页/分类/标签/分页/详情/播放；列表 xqbj-list-rows 取标题/封面；详情页 DPlayer data-config 直取带签名 m3u8；封面图床 pic.gyezbp.cn 为 AES-128-CBC 密文，脚本内解密转 data:image；域名池软隔离（本机 DNS 黑洞/连接重置不计失败，永不删空池）+ 裸域自动补 www.；已移除发布页动态发现，固定访问主站（翻墙直连）；内置实测可用域名(bu5du 系/066.bdpuodp.com)兜底+绑定可用 IP；全部域名被宿主网络 RST 时给出明确诊断（脚本解析正常，需换网络出口/代理）（v1.2.9 修复主页加载不出：严格校验 HTTP 状态码拒绝 403 拦截页，列表页要求解析到卡片才认定域名可用以自动切换镜像；补回新版 .bnc 封面 AES-128-ECB 解密内联，保持原 v1.2.2 详情/播放逻辑不变）
+// @version 1.2.9
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/海角网.js
 /**
  * ============================================================================
@@ -42,7 +42,7 @@
  *   实测解密后为标准 JPEG。脚本抓取后解密转 data:image 内联。
  *
  * 【环境变量】
- *   HJW_HOST         站点地址，默认 https://www.hjw01.com
+ *   HJW_HOST         站点地址，默认 https://hjsqn.com（不可达时自动在镜像池切换）
  *   HJW_HOSTS        追加备用域名（逗号分隔）
  *   HJW_NO_BUILTIN   设 1 关闭内置备用域名
  *   HJW_COVER_INLINE 封面内联解密，默认 1；设 0 关闭（回退原始 URL）
@@ -86,19 +86,18 @@ const REQUEST_HARD_TIMEOUT = Math.max(3000, Number(process.env.HJW_REQUEST_TIMEO
 
 /** 内置已知可用域名（固定兜底域名池） */
 const BUILTIN_HOSTS = String(process.env.HJW_NO_BUILTIN || '') === '1' ? [] : [
-  'https://www.hjw01.com',
-  'https://hjw01.com',
-  'https://haijiaowang.com',
-  // 内置已知可用域名（实测 200/211KB，同构视频站），
-  // 主域被运营商/宿主网络 RST 时这些是硬的兜底，不依赖任何联网发现。
+  // 2026-12-30 实测 200/214KB 可用镜像置顶；旧 www.hjw01.com / hjw01.com 当前 ECONNRESET、haijiaowang.com 返回 403，置后仅作兜底
   'https://hjsqn.com',
   'https://066.bdpuodp.com',
   'https://beside.bu5du.cc',
   'https://basic.bu5du.cc',
   'https://by.bu5du.cc',
+  'https://www.hjw01.com',
+  'https://hjw01.com',
+  'https://haijiaowang.com',
 ];
 
-let HOST = String(process.env.HJW_HOST || 'https://www.hjw01.com').replace(/\/+$/, '');
+let HOST = String(process.env.HJW_HOST || 'https://hjsqn.com').replace(/\/+$/, '');
 const HOST_POOL = (() => {
   const extra = String(process.env.HJW_HOSTS || '')
     .split(',').map((x) => x.trim()).filter(Boolean)
@@ -199,9 +198,10 @@ function advanceIp(host) {
 /* 封面图床 AES 密钥（与 51吃瓜 / 每日大赛 同一图床方案） */
 const COVER_AES_KEY = Buffer.from('f5d965df75336270', 'latin1');
 const COVER_AES_IV = Buffer.from('97b60394abc2fbe1', 'latin1');
+const BNC_AES_KEY = Buffer.from(process.env.HJW_BNC_KEY || '525202f9149e061d', 'latin1');
 const COVER_INLINE = process.env.HJW_COVER_INLINE !== '0';
 const COVER_CONCURRENCY = (() => {
-  const n = Number(String(process.env.HJW_COVER_CONCURRENCY || '').trim() || 6);
+  const n = Number(String(process.env.HJW_COVER_CONCURRENCY || '').trim() || 10);
   return Number.isFinite(n) && n > 0 ? Math.min(12, Math.floor(n)) : 6;
 })();
 const COVER_TIMEOUT = 8000;
@@ -273,9 +273,15 @@ async function requestOnce(url, host) {
         timeout,
         `sdk ${url}`
       );
-      const body = typeof r.body === 'string' ? r.body : JSON.stringify(r.body || '');
+      const st = Number(r.statusCode || r.status || 0);
+      const body = typeof r.body === 'string' ? r.body : (Buffer.isBuffer(r.body) ? r.body.toString('utf8') : JSON.stringify(r.body || ''));
+      if (st >= 400 || (st && st < 200) || (!st && /HTTP ERROR 403|403 Forbidden/i.test(body.slice(0, 4000)))) {
+        // HTTP 层错误直接上抛换域名，不再对同一死站补打 node 请求
+        throw Object.assign(new Error(`HTTP ${st || 403}`), { __httpFatal: true });
+      }
       if (body) return body;
     } catch (e) {
+      if (e && e.__httpFatal) throw e;
       logI(`[request] SDK 失败(${host}): ${e.message}`);
     }
   }
@@ -290,6 +296,8 @@ async function requestOnce(url, host) {
         timeout,
         `node ${url}`
       );
+      const st = Number(r.statusCode || 0);
+      if (st < 200 || st >= 400) throw new Error(`HTTP ${st}`);
       return String(r.body || '');
     } catch (e) {
       lastErr = e;
@@ -303,21 +311,36 @@ async function requestOnce(url, host) {
  * 抓页面：先试当前 HOST，失败轮换池内其它域名；
  * 全部失败时不再拉发布页，直接轮换报错并给出网络诊断。
  */
-async function fetchHtml(url) {
+function isBadHtmlPage(body) {
+  const t = String(body || '').slice(0, 8000);
+  return /HTTP ERROR 403|403 Forbidden|Error 1020|Attention Required! \| Cloudflare|Just a moment\.\.\.|Access Denied|<title>安全验证|<title>访问受限|<title>域名|无法访问此网站/i.test(t);
+}
+function isListPageHtml(body) {
+  return !isBadHtmlPage(body) && parseList(body).length > 0;
+}
+
+async function fetchHtml(url, validator) {
   await restoreHostCache();
   const target = url;
+  const checkFn = typeof validator === 'function' ? validator : ((b) => !isBadHtmlPage(b));
 
   const tryHosts = async (hosts) => {
     let lastErr = null;
+    const deadline = Date.now() + 40000;
     for (const host of hosts) {
-      const u = swapHost(target, HOST, host);
+      if (Date.now() > deadline) throw lastErr || new Error('域名轮换超时');
+      const u = swapHost(target, host === HOST ? host : HOST, host);
+      // target 可能基于旧 HOST 生成，统一用其 pathname+search 替换域名
+      let targetPath = u;
+      try { const tu = new URL(target); targetPath = host + tu.pathname + tu.search; } catch (_) {}
       try {
-        const body = await requestOnce(u, host);
-        if (body && body.length >= 200) {
+        const body = await requestOnce(targetPath, host);
+        if (body && body.length >= 200 && !isBadHtmlPage(body) && checkFn(body)) {
           markHostAlive(host);
           return body;
         }
-        lastErr = new Error(`空响应(${body.length}B)`);
+        lastErr = new Error(`页面内容无效(${body ? body.length : 0}B)`);
+        logI(`[hosts] ${host} 页面内容无效，继续轮换`);
         markHostDead(host, lastErr.message);
       } catch (e) {
         lastErr = e;
@@ -537,39 +560,62 @@ function fetchBinary(urlStr, referer, redirects = 0) {
     req.end();
   });
 }
+function tryAesDec(raw, alg, key, iv) {
+  try {
+    const d = crypto.createDecipheriv(alg, key, iv || null);
+    return Buffer.concat([d.update(raw), d.final()]);
+  } catch (_) { return null; }
+}
 function decryptCover(raw) {
   const plain = sniffImageMime(raw);
   if (plain) return { mime: plain, body: raw };
-  try {
-    const d = crypto.createDecipheriv('aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
-    const out = Buffer.concat([d.update(raw), d.final()]);
-    const mime = sniffImageMime(out);
-    if (mime) return { mime, body: out };
-  } catch (_) {}
+  // 新版 .bnc：AES-128-ECB，密钥 525202f9149e061d
+  const ecb = tryAesDec(raw, 'aes-128-ecb', BNC_AES_KEY, null);
+  if (ecb) { const m = sniffImageMime(ecb); if (m) return { mime: m, body: ecb }; }
+  // 旧版：AES-128-CBC
+  const cbc = tryAesDec(raw, 'aes-128-cbc', COVER_AES_KEY, COVER_AES_IV);
+  if (cbc) { const m = sniffImageMime(cbc); if (m) return { mime: m, body: cbc }; }
   return null;
 }
 const coverCache = new Map();
+const COVER_MIRROR_HOSTS = ['xi.imkrq.com', 'expose.eisees.com'];
+async function fetchAndDecodeCover(u) {
+  try {
+    const res = await fetchBinary(u, `${HOST}/`);
+    if (res.statusCode !== 200 || !res.body || !res.body.length) return null;
+    return decryptCover(res.body);
+  } catch (_) { return null; }
+}
 async function resolveCover(url) {
   if (!url || !COVER_INLINE) return url || '';
   if (url.startsWith('data:')) return url;
-  if (coverCache.has(url)) return coverCache.get(url);
-  try {
-    const res = await fetchBinary(url, `${HOST}/`);
-    if (res.statusCode !== 200 || !res.body || !res.body.length) {
-      coverCache.set(url, url);
-      return url;
-    }
-    const dec = decryptCover(res.body);
-    if (!dec) { coverCache.set(url, url); return url; }
+  if (coverCache.has(url)) {
+    const hit = coverCache.get(url);
+    if (typeof hit === 'string') return hit;
+    if (hit && hit.t > Date.now() - 120000) return hit.u;
+    coverCache.delete(url);
+  }
+  let dec = await fetchAndDecodeCover(url);
+  // 部分图床域名返回 200 空字节，换同源路径镜像域名重试
+  if (!dec) {
+    try {
+      const uo = new URL(url);
+      const altHost = COVER_MIRROR_HOSTS.find((h) => h !== uo.hostname);
+      if (altHost) {
+        const altUrl = `https://${altHost}${uo.pathname}${uo.search}`;
+        dec = await fetchAndDecodeCover(altUrl);
+      }
+    } catch (_) {}
+  }
+  if (dec) {
     const uri = `data:${dec.mime};base64,${dec.body.toString('base64')}`;
     if (coverCache.size >= 300) coverCache.delete(coverCache.keys().next().value);
     coverCache.set(url, uri);
     return uri;
-  } catch (e) {
-    logI(`[cover] 失败 ${String(url).slice(0, 70)}: ${e.message}`);
-    coverCache.set(url, url);
-    return url;
   }
+  logI(`[cover] 失败 ${String(url).slice(0, 70)}`);
+  coverCache.set(url, { u: url, t: Date.now() });
+  return url;
 }
 async function resolveCovers(list) {
   if (!COVER_INLINE || !Array.isArray(list) || !list.length) return list;
@@ -829,7 +875,7 @@ async function play(params, context) {
 async function home(params, context) {
   try {
     logI(`home from=${(context && context.from) || 'web'}`);
-    const html = await fetchHtml(`${HOST}/`);
+    const html = await fetchHtml(`${HOST}/`, isListPageHtml);
     let list = parseList(html);
     list = await fillMissingCovers(list);
     list = await resolveCovers(list);
@@ -852,7 +898,7 @@ async function category(params, context) {
     const path = typeId && typeId !== 'home'
       ? `/category/${encodeURIComponent(typeId)}/`
       : '/';
-    const html = await fetchHtml(`${HOST}${path}`);
+    const html = await fetchHtml(`${HOST}${path}`, isListPageHtml);
     let list = parseList(html);
     list = await fillMissingCovers(list);
     list = await resolveCovers(list);
