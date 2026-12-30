@@ -3539,3 +3539,22 @@ require(SCRIPT);
   - `Meting` `type=url` 端点有的实例 HEAD/GET 302 到 `music.126.net`，但若 IP 被网易限制会 302 到 `mp3` 无效或超时；并发多镜像 + 校验最终 host/Content-Type 最稳。Meting `type=search` 在 qijieya 返回 `[]` 不可用。
   - 4c44 榜单/歌单/歌手详情里的 `.play_list li` 链接（`href`）无封面图，封面可从详情页侧栏 `.play_singer .pic img` 或歌名搜索补。
 
+## #194 小黄书 xChina（xchina.co）适配：CF H1 403 用内置 http2 直过、Referer 必须绝对 URL、KEY 无 ACAO 且 H1 Chrome UA 403 的分端播放方案（2026-12-30）
+- 目标站 `https://xchina.co`（小黄书 xChina，华语成人综合站），新脚本 `影视/颜色/小黄书.js`（v1.0.0，`@name 小黄书`，纯 Node 内置模块 `http/https/http2/zlib/os`，零第三方依赖）。
+- **Cloudflare 绕过关键事实（无需第三方库/FlareSolverr）**：
+  - HTTP/1.1（curl/urllib/Node `https` 默认）访问页面/KEY 一律 `403 Attention Required`；改用 Node 内置 **`http2.connect(origin).request`** 并带齐浏览器头（`user-agent` Chrome 124 Mac、`sec-ch-ua`、`sec-ch-ua-mobile`、`sec-ch-ua-platform`、`sec-fetch-dest/mode/site/user`、`upgrade-insecure-requests`、`accept`、`accept-language`）即 **200**。
+  - **不要带持久 Cookie**（同 session 高频刷详情会触发 403；不带 Cookie 冷启动导航 `sec-fetch-site: none` 通过率最高）。
+  - **致命坑**：`Referer` 头绝不能传相对路径（如 `/search`）——CF 直接 403（脚本冷启动默认省略 Referer，重试才补绝对 `origin + path`）。`xchina` 的 `?page=N` 在分类/系列/标签路径列表上非正路子，分页走 **`/path/{page}`** 路径分页（搜索除外：`/search?q=..&type=video&page=N`）；搜索关键词服务端要求 **≥2 字**（单字如「麻」返回 0 条）。
+  - 排序参数 `?sort=read|comment|length` 在 `video-category/*`、`video-tag/*`、`video-series/*` 均生效且分页为 `/{base}/{page}?sort=...`；`/videos/new` 忽略 sort 参数（不要给 `new` 挂排序 filter 或挂后无效也不报错）。
+  - 页数读分页 form `data-page-jump` 上的 **`data-total`**（是总页数！），总条目数从 `<h1>` 里 `共 4,888 部` 提；下一页锚点带 `data-page-next`。
+- 列表/详情/封面结构：
+  - 卡片 `<a href="/video/{13位hex}" class="group block">` 内含 `<img src="https://r2.xchina.download/cover/{id}.webp" alt="标题">` 与 `cover-pill`（时长 `MM:SS`）；要求 inner 含 `<img` 可过滤导航/文字链接，标题优先取 `img alt`。封面 webp 是原图（RIFF/WEBP ~29KB，`ACAO: *`，无需 Referer、无需内联）。
+  - 详情 `#video-player` 的 `data-src="/hls/{id}/master.m3u8"`（视频单流，无分集；JSON-LD `VideoObject` 有 `name/uploadDate/duration/description`）。
+- **播放关键矩阵（m3u8 / KEY / TS）**：
+  - m3u8（master 与子列表 `index.m3u8?n=<签名>`）H1/H2 对 Chrome/Safari/ExoPlayer/AVPlayer UA 均 200，但**全站 m3u8 与 KEY 响应均无 `Access-Control-Allow-Origin`**。
+  - **KEY `/hls/key/...`**：HTTP/1.1 下 **Chrome UA / iPhone Safari UA / okhttp UA → 403**；H1 `ExoPlayerLib/2.19.1`、`AppleCoreMedia/...`、VLC、mpv UA → **200 (16B)**；HTTP/2 下 Chrome/iPhone UA → 200（okhttp 403）。KEY 相对 URI 指向 `xchina.co`，子列表带显式 `IV=0x...`。
+  - TS 分片在 `https://cdn.xchina.download/...`（绝对 URL），H1/H2 均 200/206 且 `ACAO: *`。
+- **播放方案（实测 KEY + TS 解密出 `0x47` MPEG-TS 头验证通过）**：
+  - 原生端（`context.from` 为 `tvbox/uz/catvod/emby` 或 UA 含 ExoPlayer/AppleCoreMedia/VLC 等）：返回源站 `master.m3u8` 直链、`parse:0`、`header:{}`（不带 header 避开宿主 `proxy-play` 30s 超时且原生默认 UA 能过 H1 KEY）。
+  - 网页端（默认 `web`）：本地起轻量 HTTP 中转（端口 `XCHINA_RELAY_PORT` 默认 10152，占用自动回退随机端口，`server.unref()`）**只代理 m3u8 清单与 KEY/特殊分片**，子 m3u8 与 KEY 链接用 `req.headers.host` 回填（客户端可达地址），子列表里的 `cdn.xchina.download` TS 分片保持绝对地址直连（不占中转带宽）；中转拉 KEY 先用 H1 ExoPlayer UA 再回退 H2 Chrome UA，所有中转响应带 `ACAO:*` 并处理 `OPTIONS` 204；`header` 恒 `{}` 避开宿主 `proxy-play`，同时在 `urls` 里提供直链备选。
+  - Docker 部署网页端走中转需映射中转端口（或用 `XCHINA_RELAY_BASE` 指定可达地址 / `XCHINA_RELAY=0` 纯直链供原生端用）。
