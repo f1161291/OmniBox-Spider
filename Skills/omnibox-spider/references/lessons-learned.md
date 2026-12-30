@@ -3558,3 +3558,15 @@ require(SCRIPT);
   - 原生端（`context.from` 为 `tvbox/uz/catvod/emby` 或 UA 含 ExoPlayer/AppleCoreMedia/VLC 等）：返回源站 `master.m3u8` 直链、`parse:0`、`header:{}`（不带 header 避开宿主 `proxy-play` 30s 超时且原生默认 UA 能过 H1 KEY）。
   - 网页端（默认 `web`）：本地起轻量 HTTP 中转（端口 `XCHINA_RELAY_PORT` 默认 10152，占用自动回退随机端口，`server.unref()`）**只代理 m3u8 清单与 KEY/特殊分片**，子 m3u8 与 KEY 链接用 `req.headers.host` 回填（客户端可达地址），子列表里的 `cdn.xchina.download` TS 分片保持绝对地址直连（不占中转带宽）；中转拉 KEY 先用 H1 ExoPlayer UA 再回退 H2 Chrome UA，所有中转响应带 `ACAO:*` 并处理 `OPTIONS` 204；`header` 恒 `{}` 避开宿主 `proxy-play`，同时在 `urls` 里提供直链备选。
   - Docker 部署网页端走中转需映射中转端口（或用 `XCHINA_RELAY_BASE` 指定可达地址 / `XCHINA_RELAY=0` 纯直链供原生端用）。
+
+## #193 小黄书.js v1.1.0：「获取不到数据」= 主域被运营商 SNI 阻断，加官方镜像池 + m3u8 域名跟随源站（2026-12-30）
+
+- 现象：脚本本地真网全过但用户宿主「获取不到数据」。根因方向：`xchina.co`（CF 104.26.8.x）在部分国内网络被 SNI 阻断；脚本 v1.0.0 域名池只有 `xchina.co` + `tw.xchina.co`（同一组 CF IP，同生共死），且 detail/play 里 m3u8 被**强制规范回 canonical `https://xchina.co`**——即使走镜像拿到页面，播放域仍锁死主域。
+- 官方镜像核实（H2 浏览器指纹直连全通）：`xchina.me` 是**完整同构镜像**（home/category/search/detail 全 200，146218B 同字节结构），`/hls/<id>/master.m3u8`、子清单（48370B）、`/hls/key/...`（16B）全部可用，分片统一落在 `cdn.xchina.download`（与主域同一 CDN，ACAO:*）。`xchina.click`/`xchina.app`/`order.xchina.tv` 只是发布页/导航页（无视频数据），`xchina.work` 空 200——发布页类域名不要进内容池。
+- 修复要点（v1.1.0）：
+  1. 池加 `https://xchina.me`（`xchina.co → xchina.me → tw.xchina.co`）；
+  2. `isSiteHost()` = `/(^|\.)xchina\.(co|me)$/i`，fetchPage 站内判断、relay 分片改写判断统一走它；
+  3. m3u8 构造改为「跟随实际提供页面的 origin」：detail 用 `r.origin`，play 用 `activeOrigin`，绝对 URL 中站点域名一律改写到当前源站；
+  4. 可用源站写 SDK 缓存 `xchina:origin:v1`（TTL 12h），下次进程冷启动直接复用上次可用镜像；
+  5. relay 策略 B 的 `Origin/Referer` 由写死 xchina.co 改为取目标 URL 的 origin。
+- 教训：**CF 上的成人站常被运营商按 SNI 单域阻断，官方镜像（不同域名不同 IP）是标准解法；m3u8/封面等绝对 URL 的「canonical 化」是反模式，必须跟随当前可用源站**。

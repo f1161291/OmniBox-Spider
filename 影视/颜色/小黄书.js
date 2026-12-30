@@ -1,11 +1,11 @@
 /**
  * @name 小黄书
- * @version 1.0.0
- * @description 小黄书 xChina（https://xchina.co/）：华语成人综合站，日本AV/国产/电影/AI/标签/传媒系列/多条件搜索；内置 HTTP/2 浏览器指纹请求过 Cloudflare（不依赖外部模块）。封面 webp 原图直链（ACAO:*），HLS AES-128 加密流在网页端自动走本地轻量中转（仅中转 m3u8/KEY，TS 分片直连 CDN 且 header 为空避开宿主 proxy-play），原生播放器直链无 header 播放。
+ * @version 1.1.0
+ * @description 小黄书 xChina（https://xchina.co/）：华语成人综合站，日本AV/国产/电影/AI/标签/传媒系列/多条件搜索；内置 HTTP/2 浏览器指纹请求过 Cloudflare（不依赖外部模块）。主域被阻断时自动故障切换到官方镜像（xchina.me / tw.xchina.co），m3u8 域名跟随实际可用源站，可用源站写入 SDK 缓存 12 小时复用。封面 webp 原图直链（ACAO:*），HLS AES-128 加密流在网页端自动走本地轻量中转（仅中转 m3u8/KEY，TS 分片直连 CDN 且 header 为空避开宿主 proxy-play），原生播放器直链无 header 播放。
  * @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/颜色/小黄书.js
  *
  * 【环境变量】
- *  SITE_API / XCHINA_HOST     手动指定站点源站（默认 https://xchina.co，自动故障切换）
+ *  SITE_API / XCHINA_HOST     手动指定站点源站（默认 https://xchina.co，失败自动切换 xchina.me / tw.xchina.co）
  *  XCHINA_UA                  自定义浏览器 User-Agent
  *  XCHINA_TIMEOUT             页面请求超时毫秒，默认 12000
  *  XCHINA_COOKIE              可选自定义 Cookie（默认不带 Cookie，实测不带 Cookie 过 CF 更稳定）
@@ -58,8 +58,17 @@ const DEFAULT_ORIGIN = String(process.env.SITE_API || process.env.XCHINA_HOST ||
 const ORIGIN_POOL = Array.from(new Set([
   DEFAULT_ORIGIN,
   'https://xchina.co',
+  'https://xchina.me',
   'https://tw.xchina.co',
 ].map((s) => s.replace(/\/+$/, ''))));
+
+// 内容站主机判定（镜像 xchina.me / tw.xchina.co 与主域同构，均提供页面与 /hls/）
+function isSiteHost(hostname) {
+  return /(^|\.)xchina\.(co|me)$/i.test(String(hostname || ''));
+}
+const ORIGIN_CACHE_KEY = 'xchina:origin:v1';
+let originCacheTried = false;
+let lastSavedOrigin = '';
 
 const USER_AGENT = process.env.XCHINA_UA ||
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -264,7 +273,7 @@ async function fetchPage(pathOrUrl, ttlMs = 45000, refererPath = '') {
     // 站内绝对链接走源站池；其它域直接请求
     let parsed = null;
     try { parsed = new URL(pathOrUrl); } catch (_) {}
-    if (!parsed || !parsed.hostname.endsWith('xchina.co')) {
+    if (!parsed || !isSiteHost(parsed.hostname)) {
       const r = await h2OrH1Page(pathOrUrl, {}, '', PAGE_TIMEOUT);
       return { status: r.status, text: r.text, origin: new URL(r.finalUrl || pathOrUrl).origin };
     }
@@ -276,6 +285,17 @@ async function fetchPage(pathOrUrl, ttlMs = 45000, refererPath = '') {
     return { status: 200, text: hit.text, origin: hit.origin };
   }
 
+  if (!originCacheTried) {
+    originCacheTried = true;
+    try {
+      const c = await OmniBox.getCache(ORIGIN_CACHE_KEY);
+      const cached = c && (typeof c === 'string' ? c : c.origin);
+      if (cached && ORIGIN_POOL.includes(cached) && cached !== activeOrigin) {
+        activeOrigin = cached;
+        emitLog('info', `使用缓存可用源站 ${cached}`);
+      }
+    } catch (_) {}
+  }
   const origins = [activeOrigin, ...ORIGIN_POOL.filter((o) => o !== activeOrigin)];
   let lastErr = '';
   for (const origin of origins) {
@@ -291,6 +311,14 @@ async function fetchPage(pathOrUrl, ttlMs = 45000, refererPath = '') {
         const txt = r.text || '';
         if (st >= 200 && st < 300 && txt.length > 5000 && !/Attention Required|Just a moment/i.test(txt.slice(0, 4000))) {
           activeOrigin = origin;
+          if (origin !== lastSavedOrigin) {
+            lastSavedOrigin = origin;
+            try {
+              const w = OmniBox.setCache(ORIGIN_CACHE_KEY, { origin, at: Date.now() }, 43200);
+              if (w && typeof w.catch === 'function') w.catch(() => {});
+            } catch (_) {}
+            if (origin !== DEFAULT_ORIGIN) emitLog('info', `源站切换为 ${origin}`);
+          }
           if (pageCache.size > 400) pageCache.clear();
           pageCache.set(cacheKey, { at: Date.now(), ttl: ttlMs, text: txt, origin });
           return { status: st, text: txt, origin };
@@ -604,11 +632,12 @@ async function detail(params, context) {
       if (srcM) masterPath = srcM[1];
     }
     if (!poster) poster = ld.thumbnailUrl || `https://r2.xchina.download/cover/${id}.webp`;
-    let masterUrl = masterPath ? absUrl(masterPath, origin) : `https://xchina.co/hls/${id}/master.m3u8`;
-    // 统一规范为 canonical xchina.co 播放域（m3u8 CDN 证书与跨站无关）
+    let masterUrl = masterPath ? absUrl(masterPath, origin) : `${origin}/hls/${id}/master.m3u8`;
+    // m3u8 域名跟随实际提供页面的源站（镜像站同样提供 /hls/），主域被阻断时仍可播放
     try {
       const mu = new URL(masterUrl);
-      if (mu.hostname.endsWith('xchina.co')) masterUrl = 'https://xchina.co' + mu.pathname + mu.search;
+      const ou = new URL(origin);
+      if (isSiteHost(mu.hostname) && mu.hostname !== ou.hostname) masterUrl = ou.origin + mu.pathname + mu.search;
     } catch (_) {}
 
     const descMeta = html.match(/<meta\s+name="description"\s+content="([^"]*)"/i) || html.match(/<meta\s+content="([^"]*)"\s+name="description"/i);
@@ -723,7 +752,7 @@ function rewritePlaylist(text, upstreamUrl, relayBase) {
     } else {
       try {
         const su = new URL(abs);
-        if (su.hostname.endsWith('xchina.co') && !su.hostname.startsWith('cdn.')) {
+        if (isSiteHost(su.hostname) && !su.hostname.startsWith('cdn.')) {
           out.push(`${relayBase}/xchina/seg?u=${b64url(abs)}`);
         } else {
           // TS 在 cdn.xchina.download 上 ACAO:*，直接给绝对地址直连，速度快且不占中转带宽
@@ -749,15 +778,17 @@ async function fetchHlsBuffer(url, preferPlayerUa) {
   }
   // 策略 B：HTTP/2 + 浏览器 UA（H2 下 KEY Chrome UA 也 200）
   try {
+    let targetOrigin = 'https://xchina.co';
+    try { targetOrigin = new URL(url).origin; } catch (_) {}
     const r = await h2Fetch(url, {
       'user-agent': USER_AGENT,
       'accept': '*/*',
       'accept-language': 'zh-CN,zh;q=0.9',
-      'origin': 'https://xchina.co',
+      'origin': targetOrigin,
       'sec-fetch-dest': 'empty',
       'sec-fetch-mode': 'cors',
       'sec-fetch-site': 'same-origin',
-      'referer': 'https://xchina.co/',
+      'referer': targetOrigin + '/',
     }, timeout, 4);
     if (r.status === 200 && r.buffer.length > 0) return r.buffer;
   } catch (_) {}
@@ -905,12 +936,18 @@ async function play(params, context) {
   try {
     const mVideo = playId.match(/\/video\/([0-9a-f]{10,20})/i) || (/^[0-9a-f]{10,20}$/i.test(playId) ? [playId, playId] : null);
     if (mVideo) {
-      masterUrl = `https://xchina.co/hls/${mVideo[1]}/master.m3u8`;
+      masterUrl = `${activeOrigin}/hls/${mVideo[1]}/master.m3u8`;
     } else if (/^https?:\/\//i.test(playId)) {
       masterUrl = playId;
     } else if (playId.startsWith('/')) {
-      masterUrl = absUrl(playId, 'https://xchina.co');
+      masterUrl = absUrl(playId, activeOrigin);
     }
+    // 站点域名的 m3u8 统一改写到当前可用源站
+    try {
+      const mu = new URL(masterUrl);
+      const au = new URL(activeOrigin);
+      if (isSiteHost(mu.hostname) && mu.hostname !== au.hostname) masterUrl = au.origin + mu.pathname + mu.search;
+    } catch (_) {}
 
     emitLog('info', `play 开始 playId=${playId.slice(0, 100)} masterUrl=${masterUrl.slice(0, 100)} from=${ctx.from || 'web'}`);
 
