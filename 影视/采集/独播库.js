@@ -2,7 +2,7 @@
 // @author @caipeibin
 // @description 
 // @dependencies: axios
-// @version 1.1.2
+// @version 1.2.0
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/独播库.js
 
 
@@ -21,8 +21,10 @@ const https = require("https");
 const OmniBox = require("omnibox_sdk");
 
 // ==================== 配置区域 ====================
-const HOST = "https://api.dbokutv.com";
-const REFERER_HOST = "https://www.duboku.tv";
+// API 主域（老接口）；HTML 镜像（MacCMS myui 前台，API 不可达时回退）
+const HOST = process.env.DBOKU_HOST || "https://api.dbokutv.com";
+const HTML_HOST = process.env.DBKU_HOST || "https://www.dbku.tv";
+const REFERER_HOST = HTML_HOST;
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36";
 const DEFAULT_HEADERS = {
     "User-Agent": UA,
@@ -67,6 +69,211 @@ const decodeMeta = (str) => {
         return {};
     }
 };
+
+// ==================== API 健康检查（故障冷却 + HTML 镜像回退） ====================
+const API_DOWN_KEY = "dbk:api:down:v1";
+const API_DOWN_TTL_MS = 5 * 60 * 1000;
+let apiDownUntil = 0;
+
+async function isApiDown() {
+    if (Date.now() < apiDownUntil) return true;
+    try {
+        const cached = await OmniBox.getCache(API_DOWN_KEY);
+        const until = cached && cached.until ? Number(cached.until) : 0;
+        if (until > Date.now()) {
+            apiDownUntil = until;
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+async function markApiDown() {
+    apiDownUntil = Date.now() + API_DOWN_TTL_MS;
+    try { await OmniBox.setCache(API_DOWN_KEY, { until: apiDownUntil }); } catch (_) {}
+}
+
+// ==================== HTML 镜像（www.dbku.tv，MacCMS myui 前台） ====================
+const HTML_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Referer": `${HTML_HOST}/`
+};
+
+async function htmlGet(path, query) {
+    const url = HTML_HOST + path + (query ? `?${query}` : "");
+    const response = await axiosInstance.get(url, { headers: HTML_HEADERS, responseType: "text" });
+    const text = typeof response.data === "string" ? response.data : String(response.data || "");
+    if (!text || text.length < 200) throw new Error(`HTML 镜像响应异常: HTTP ${response.status} len=${text.length}`);
+    return text;
+}
+
+const htmlDecodeEntities = (str) => (str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, d) => String.fromCodePoint(parseInt(d, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ");
+
+const htmlStripTags = (str) => htmlDecodeEntities((str || "").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+
+// 解析 .myui-vodlist__thumb 卡片（首页/分类/搜索共用）
+function parseThumbCards(html) {
+    const cards = [];
+    const seen = new Set();
+    const re = /<a[^>]+class="[^"]*myui-vodlist__thumb[^"]*"[^>]*>/gi;
+    let m;
+    while ((m = re.exec(html))) {
+        const tag = m[0];
+        const hrefM = tag.match(/href="(\/voddetail\/\d+)\.html"/i);
+        if (!hrefM || seen.has(hrefM[1])) continue;
+        seen.add(hrefM[1]);
+        const titleM = tag.match(/title="([^"]*)"/i);
+        const picM = tag.match(/data-original="([^"]*)"/i);
+        const tail = html.slice(m.index, m.index + 2000);
+        const remarkM = tail.match(/pic-tag[^"]*"[^>]*>([^<]*)</i);
+        cards.push({
+            vod_id: hrefM[1],
+            vod_name: htmlDecodeEntities(titleM ? titleM[1] : "").trim(),
+            vod_pic: htmlDecodeEntities(picM ? picM[1] : ""),
+            vod_remarks: htmlStripTags(remarkM ? remarkM[1] : "")
+        });
+    }
+    return cards;
+}
+
+async function homeHtml(classes, filters) {
+    try {
+        const html = await htmlGet("/");
+        const list = parseThumbCards(html);
+        logInfo(`HTML镜像首页获取到 ${list.length} 个推荐`);
+        return { class: classes, filters, list: list.slice(0, 20) };
+    } catch (error) {
+        logError("HTML镜像首页失败", error);
+        return { class: classes, filters, list: [] };
+    }
+}
+
+async function categoryHtml(categoryId, page) {
+    const empty = { list: [], page: 1, pagecount: 0, limit: 0, total: 0 };
+    try {
+        const pageStr = page === 1 ? "" : page.toString();
+        const html = await htmlGet(`/vodshow/${categoryId}--------${pageStr}---.html`);
+        const list = parseThumbCards(html);
+        // 分页：从分页区提取最大页码
+        let pagecount = page;
+        const pageBlock = (html.match(/<ul[^>]*class="[^"]*myui-page[^"]*"[^>]*>([\s\S]*?)<\/ul>/i) || ["", ""])[1] || "";
+        const pageNums = [...pageBlock.matchAll(/--------(\d+)---\.html/g)].map((m) => parseInt(m[1], 10)).filter((n) => n > 0);
+        if (pageNums.length) pagecount = Math.max(page, ...pageNums);
+        else if (list.length >= 50) pagecount = page + 1;
+        logInfo(`HTML镜像分类 ${categoryId} 第 ${page} 页: ${list.length} 条`);
+        return { list, page, pagecount, limit: list.length || 20, total: pagecount * (list.length || 20) };
+    } catch (error) {
+        logError("HTML镜像分类失败", error);
+        return empty;
+    }
+}
+
+async function searchHtml(keyword, page) {
+    const empty = { list: [], page: 1, pagecount: 0, limit: 0, total: 0 };
+    if (!keyword) return empty;
+    try {
+        const html = await htmlGet("/vodsearch/-------------.html", `wd=${encodeURIComponent(keyword)}`);
+        const block = (html.match(/<ul[^>]+id="searchList"[^>]*>([\s\S]*?)<\/ul>/i) || [null, html])[1];
+        const list = parseThumbCards(block);
+        logInfo(`HTML镜像搜索 "${keyword}": ${list.length} 条`);
+        return { list, page: 1, pagecount: 1, limit: list.length, total: list.length };
+    } catch (error) {
+        logError("HTML镜像搜索失败", error);
+        return empty;
+    }
+}
+
+async function detailHtml(vodId) {
+    try {
+        const idM = String(vodId || "").match(/(\d+)/);
+        if (!idM) return { list: [] };
+        const id = idM[1];
+        const html = await htmlGet(`/voddetail/${id}.html`);
+        const nameM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+        const vodName = htmlStripTags(nameM ? nameM[1] : "");
+        const picM = html.match(/myui-content__thumb[\s\S]{0,800}?data-original="([^"]+)"/i)
+            || html.match(/data-original="([^"]+)"/i)
+            || html.match(/property="og:image"[^>]+content="([^"]+)"/i);
+        const descM = html.match(/name="description"[^>]+content="([^"]*)"/i);
+
+        // 播放链接：/vodplay/{id}-{sid}-{nid}.html 去重（导航重复链接取后出现的有效集名）
+        const epMap = new Map();
+        const epRe = /<a[^>]+href="(\/vodplay\/(\d+)-(\d+)-(\d+))\.html"[^>]*>([\s\S]*?)<\/a>/gi;
+        let em;
+        while ((em = epRe.exec(html))) {
+            const path = em[1];
+            const nid = em[4];
+            const epName = htmlStripTags(em[5] || "");
+            const prev = epMap.get(nid);
+            const isNav = /上一集|下一集|上一页|下一页/.test(epName) || !epName;
+            if (!prev) {
+                epMap.set(nid, { path, name: isNav ? `第${nid}集` : epName });
+            } else if (!isNav && /上一集|下一集|第\d+集/.test(prev.name) === false) {
+                prev.name = epName;
+            }
+        }
+        const episodes = [...epMap.values()].sort((a, b) => {
+            const na = parseInt((a.path.match(/-(\d+)$/) || [])[1] || "0", 10);
+            const nb = parseInt((b.path.match(/-(\d+)$/) || [])[1] || "0", 10);
+            return na - nb;
+        });
+        const playList = episodes.map((ep) => `${ep.name}$${ep.path}`);
+        const vod_play_sources = [{
+            name: "独播库",
+            episodes: episodes.map((ep, epIndex) => {
+                const fid = `${id}#0#${epIndex}`;
+                return {
+                    name: ep.name,
+                    playId: `${ep.path}|||${encodeMeta({ sid: String(id), fid, v: vodName, e: ep.name })}`
+                };
+            })
+        }];
+        logInfo(`HTML镜像详情 ${id}: ${vodName}, ${episodes.length} 集`);
+        return {
+            list: [{
+                vod_id: `/voddetail/${id}`,
+                vod_name: vodName,
+                vod_pic: picM ? htmlDecodeEntities(picM[1]) : "",
+                vod_content: descM ? htmlDecodeEntities(descM[1]) : "",
+                vod_play_from: "独播库",
+                vod_play_url: playList.join("#"),
+                vod_play_sources
+            }]
+        };
+    } catch (error) {
+        logError("HTML镜像详情失败", error);
+        return { list: [] };
+    }
+}
+
+// HTML 镜像播放页：解析 player_data -> 直链
+async function playHtmlUrl(playUrl) {
+    try {
+        const path = /\.html$/.test(playUrl) ? playUrl : `${playUrl}.html`;
+        const html = await htmlGet(path);
+        const m = html.match(/var\s+player_data\s*=\s*(\{[\s\S]*?\})\s*<\/script>/)
+            || html.match(/var\s+player_data\s*=\s*(\{[\s\S]*?\})\s*;/);
+        if (!m) return "";
+        const pd = JSON.parse(m[1]);
+        let u = pd.url || "";
+        if (pd.encrypt === 2) u = decodeURIComponent(Buffer.from(u, "base64").toString("utf8"));
+        else if (pd.encrypt === 1) u = Buffer.from(u, "base64").toString("utf8");
+        if (/^https?:\/\//i.test(u)) {
+            logInfo("HTML镜像播放解析成功", u);
+            return u;
+        }
+    } catch (error) {
+        logInfo(`HTML镜像播放解析失败: ${error.message || error}`);
+    }
+    return "";
+}
 
 // ==================== 辅助函数 ====================
 const decodeDubokuData = (data) => {
@@ -316,6 +523,10 @@ async function home(params) {
     const filters = {}; // 独播库无筛选
 
     try {
+        if (await isApiDown()) {
+            logInfo("API 冷却中，直接使用 HTML 镜像首页");
+            return homeHtml(classes, filters);
+        }
         const url = generateSignature(`${HOST}/home`);
         logInfo("获取首页推荐", { url });
         const response = await axiosInstance.get(url, { headers: DEFAULT_HEADERS });
@@ -339,8 +550,9 @@ async function home(params) {
         logInfo(`获取到 ${list.length} 个首页推荐`);
         return { class: classes, filters, list: list.slice(0, 20) };
     } catch (error) {
-        logError("获取首页数据失败", error);
-        return { class: classes, filters, list: [] };
+        logError("API 首页失败，切换 HTML 镜像", error);
+        await markApiDown();
+        return homeHtml(classes, filters);
     }
 }
 
@@ -349,6 +561,10 @@ async function category(params) {
     const page = parseInt(params.page, 10) || 1;
 
     try {
+        if (await isApiDown()) {
+            logInfo("API 冷却中，直接使用 HTML 镜像分类");
+            return categoryHtml(categoryId, page);
+        }
         const pageStr = page === 1 ? '' : page.toString();
         const path = `/vodshow/${categoryId}--------${pageStr}---`;
         const url = generateSignature(HOST + path);
@@ -373,8 +589,9 @@ async function category(params) {
         // 简化分页，假设总页数很大
         return { list, page, pagecount: 9999, limit: 20, total: 999999 };
     } catch (error) {
-        logError("获取分类数据失败", error);
-        return { list: [], page: 1, pagecount: 0, limit: 0, total: 0 };
+        logError("API 分类失败，切换 HTML 镜像", error);
+        await markApiDown();
+        return categoryHtml(categoryId, page);
     }
 }
 
@@ -383,6 +600,10 @@ async function search(params) {
     const page = parseInt(params.page, 10) || 1;
 
     try {
+        if (await isApiDown()) {
+            logInfo("API 冷却中，直接使用 HTML 镜像搜索");
+            return searchHtml(keyword, page);
+        }
         const baseUrl = generateSignature(`${HOST}/vodsearch`);
         const url = `${baseUrl}&wd=${encodeURIComponent(keyword)}`;
         logInfo(`搜索 "${keyword}"`, { url });
@@ -406,8 +627,9 @@ async function search(params) {
         logInfo(`搜索 "${keyword}" 找到 ${list.length} 个结果`);
         return { list, page, pagecount: 1, limit: list.length, total: list.length };
     } catch (error) {
-        logError("搜索失败", error);
-        return { list: [], page: 1, pagecount: 0, limit: 0, total: 0 };
+        logError("API 搜索失败，切换 HTML 镜像", error);
+        await markApiDown();
+        return searchHtml(keyword, page);
     }
 }
 
@@ -415,6 +637,10 @@ async function detail(params) {
     const vodId = params.videoId;
 
     try {
+        if (await isApiDown()) {
+            logInfo("API 冷却中，直接使用 HTML 镜像详情");
+            return detailHtml(vodId);
+        }
         let detailPath = vodId.startsWith('/') ? vodId : '/' + vodId;
         const url = generateSignature(HOST + detailPath);
         logInfo("获取详情", { url });
@@ -567,8 +793,9 @@ async function detail(params) {
         logInfo(`详情获取成功，找到 ${playList.length} 个剧集`);
         return { list: [detail] };
     } catch (error) {
-        logError("获取详情失败", error);
-        return { list: [] };
+        logError("API 详情失败，切换 HTML 镜像", error);
+        await markApiDown();
+        return detailHtml(vodId);
     }
 }
 
@@ -598,24 +825,26 @@ async function play(params) {
         const signedUrl = generateSignature(finalUrl);
         logInfo('签名后的播放URL', { signedUrl });
 
-        const response = await axiosInstance.get(signedUrl, { headers: DEFAULT_HEADERS });
-        const data = response.data;
-        if (!data || !data.HId) {
-            logInfo('未找到播放地址，回退 parse=1');
-            return {
-                urls: [{ name: "回退", url: playUrl }],
-                parse: 1,
-                header: {
-                    "User-Agent": UA,
-                    "Referer": REFERER_HOST + "/",
-                    "Origin": REFERER_HOST
+        let videoUrl = '';
+        if (!(await isApiDown())) {
+            try {
+                const response = await axiosInstance.get(signedUrl, { headers: DEFAULT_HEADERS });
+                const data = response.data;
+                if (data && data.HId) {
+                    videoUrl = decodeDubokuData(data.HId);
                 }
-            };
+            } catch (apiErr) {
+                logInfo(`API 播放页请求失败，切换 HTML 镜像: ${apiErr.message || apiErr}`);
+                await markApiDown();
+            }
+        } else {
+            logInfo('API 冷却中，直接使用 HTML 镜像播放页');
         }
-
-        const videoUrl = decodeDubokuData(data.HId);
         if (!videoUrl) {
-            logInfo('视频地址解码失败，回退 parse=1');
+            videoUrl = await playHtmlUrl(playUrl);
+        }
+        if (!videoUrl) {
+            logInfo('未找到播放地址，回退 parse=1');
             return {
                 urls: [{ name: "回退", url: playUrl }],
                 parse: 1,
@@ -632,10 +861,10 @@ async function play(params) {
             urls: [{ name: "播放", url: videoUrl }],
             parse: isDirectVideoUrl(videoUrl) ? 0 : 1,
             header: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+                "User-Agent": UA,
                 "Accept-Encoding": "gzip, deflate",
-                "origin": "https://w.duboku.io",
-                "referer": "https://w.duboku.io/",
+                "origin": REFERER_HOST,
+                "referer": REFERER_HOST + "/",
                 "priority": "u=1, i"
             }
         };

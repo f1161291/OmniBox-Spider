@@ -3570,3 +3570,11 @@ require(SCRIPT);
   4. 可用源站写 SDK 缓存 `xchina:origin:v1`（TTL 12h），下次进程冷启动直接复用上次可用镜像；
   5. relay 策略 B 的 `Origin/Referer` 由写死 xchina.co 改为取目标 URL 的 origin。
 - 教训：**CF 上的成人站常被运营商按 SNI 单域阻断，官方镜像（不同域名不同 IP）是标准解法；m3u8/封面等绝对 URL 的「canonical 化」是反模式，必须跟随当前可用源站**。
+
+## #194 独播库.js v1.2.0：API 不可达时回退 www.dbku.tv HTML 镜像 + 死域 referer 修复（2026-12-31）
+
+- 症状：独播库加载不出来。根因：`api.dbokutv.com`（CF 104.26.x）在部分网络被 SNI 阻断，而官方新前台 `www.dbku.tv`（MacCMS myui）可用；原 v1.1.2 写死单 API 域，且 play header 带已 DNS 失效的 `w.duboku.io`。
+- 方案：API 优先 + HTML 镜像回退。`HOST`（env `DBOKU_HOST`）=api.dbokutv.com，`HTML_HOST`（env `DBKU_HOST`）=www.dbku.tv，`REFERER_HOST`=HTML_HOST（API 不校验 Referer，死域 referer 也 200）。五方法 try API → 异常 `markApiDown()`（内存 + SDK 缓存 `dbk:api:down:v1`，TTL 5min）→ HTML 镜像；`isApiDown()` 命中直接走镜像。
+- HTML 镜像（myui 前台）要点：卡片 `a.myui-vodlist__thumb`（href `/voddetail/{id}.html`、title、data-original、pic-tag 备注）；分类分页 `/vodshow/{id}--------{pg}---.html`（第 9 段是页码），pagecount 从 `<ul class="myui-page">` 内 `--------(\d+)---\.html` 取最大值（注意 `myui-page` 会先命中 CSS 样式块，必须限定 `<ul class=...>`）；搜索 `/vodsearch/-------------.html?wd=`（无分页，结果在 `ul#searchList`）；详情 h1 + data-original + meta description + `/vodplay/{id}-{sid}-{nid}.html` 按 nid 去重（滤「上一集/下一集」导航）；播放页 `var player_data={...}` 末尾是 `}</script>` **无分号**，正则要先试 `\}\s*</script>` 再回退 `\}\s*;`，url encrypt=2 为 base64(url编码)。
+- play header 死域 `w.duboku.io` → `REFERER_HOST`（www.dbku.tv）；vid.dbokutv.com 的 m3u8 无 ACAO，保留非空 header 让宿主走 proxy-play。
+- 教训：python patch 脚本最后别忘了 `io.open(P,'w').write(s)`（本次 part1 漏写导致两次"补丁丢失"假象）。
