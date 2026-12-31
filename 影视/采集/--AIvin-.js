@@ -1,4 +1,6 @@
-// @name 🔞大地资源
+// @name 🔞--AIvin-
+// @version 1.0.1
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/--AIvin-.js
 /**
  * OmniBox 采集站直接爬虫脚本
  *
@@ -39,7 +41,14 @@ const OmniBox = require("omnibox_sdk");
 // ==================== 配置区域 ====================
 // 采集站 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://example.com/api.php/provide/vod/
-const SITE_API = process.env.SITE_API || "https://dadiapi.com/feifei";
+const DEFAULT_SITE_APIS = [
+  "http://www.lebozy.com/api.php/provide/vod",
+  "https://www.lebozy.com/api.php/provide/vod",
+  "https://lbapi9.com/api.php/provide/vod",
+  "http://lbapiby.com/api.php/provide/vod",
+];
+let activeApi = DEFAULT_SITE_APIS[0];
+const SITE_API = process.env.SITE_API || DEFAULT_SITE_APIS[0];
 
 // 弹幕 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://danmu.example.com
@@ -54,45 +63,48 @@ const DANMU_API = process.env.DANMU_API || "";
  * @returns {Promise<Object>} API 响应数据
  */
 async function requestSiteAPI(params = {}) {
-  if (!SITE_API) {
-    throw new Error("请配置采集站 API 地址（SITE_API 环境变量）");
-  }
-
-  // 构建 URL
-  const url = new URL(SITE_API);
-  Object.keys(params).forEach((key) => {
-    if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
-      url.searchParams.append(key, params[key]);
-    }
-  });
-
-  OmniBox.log("info", `请求采集站: ${url.toString()}`);
-
-  try {
-    const response = await OmniBox.request(url.toString(), {
-      method: "GET",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-      },
+  const envApi = String(process.env.SITE_API || "").trim();
+  const bases = envApi
+    ? [envApi]
+    : [...new Set([activeApi, SITE_API, ...DEFAULT_SITE_APIS])];
+  let lastErr = "";
+  for (const baseRaw of bases) {
+    const base = String(baseRaw || "").replace(/\/+$/, "");
+    const urlStr = /\/api\.php\/provide\/vod/i.test(base) ? base : `${base}/api.php/provide/vod`;
+    const url = new URL(urlStr);
+    Object.keys(params).forEach((key) => {
+      if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
+        url.searchParams.append(key, params[key]);
+      }
     });
-
-    if (response.statusCode !== 200) {
-      throw new Error(`HTTP ${response.statusCode}: ${response.body}`);
+    try {
+      const origin = new URL(urlStr).origin;
+      const response = await OmniBox.request(url.toString(), {
+        method: "GET",
+        timeout: 12000,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Accept: "application/json,text/plain,*/*",
+          Referer: `${origin}/`,
+        },
+      });
+      if (response.statusCode !== 200) {
+        lastErr = `HTTP ${response.statusCode} @ ${base}`;
+        continue;
+      }
+      const data = JSON.parse(response.body);
+      if (data && (data.code === 1 || Array.isArray(data.list))) {
+        activeApi = base;
+        return data;
+      }
+      lastErr = `code=${data && data.code}`;
+    } catch (error) {
+      lastErr = `${error.message || error} @ ${base}`;
     }
-
-    const data = JSON.parse(response.body);
-    return data;
-  } catch (error) {
-    OmniBox.log("error", `请求采集站失败: ${error.message}`);
-    throw error;
   }
+  throw new Error(`所有采集接口均不可用: ${lastErr}`);
 }
 
-/**
- * 安全转换为整数
- * @param {*} value - 要转换的值
- * @returns {number} 整数
- */
 function toInt(value) {
   if (typeof value === "number") {
     return Math.floor(value);
@@ -512,7 +524,7 @@ async function home(params) {
  */
 async function category(params) {
   try {
-    const categoryId = params.categoryId;
+    const categoryId = params.categoryId || params.type_id || params.tid;
     const page = params.page || 1;
 
     if (!categoryId) {
@@ -555,7 +567,7 @@ async function category(params) {
  */
 async function detail(params) {
   try {
-    const videoId = params.videoId;
+    const videoId = params.videoId || params.vod_id || params.id;
 
     if (!videoId) {
       throw new Error("视频ID不能为空");
@@ -827,7 +839,7 @@ async function play(params) {
 
     let parse = 1; // 默认需要解析
     // 如果是直接的 m3u8 或 mp4 链接，不需要解析
-    if (/\.(m3u8|mp4)$/.test(playId)) {
+    if (/\.(m3u8|mp4)(\?|$)/i.test(playId)) {
       parse = 0;
     }
 

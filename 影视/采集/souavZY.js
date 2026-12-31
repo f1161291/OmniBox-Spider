@@ -1,4 +1,6 @@
-// @name 🎬百度云zy
+// @name 🔞souavZY
+// @version 1.0.1
+// @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/souavZY.js
 /**
  * OmniBox 采集站直接爬虫脚本
  *
@@ -39,7 +41,24 @@ const OmniBox = require("omnibox_sdk");
 // ==================== 配置区域 ====================
 // 采集站 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://example.com/api.php/provide/vod/
-const SITE_API = process.env.SITE_API || "https://pz.168188.dpdns.org/?url=https://api.apibdzy.com/api.php/provide/vod";
+const SITE_API_POOL = [
+  "https://api.souavzyw.cc/api.php/provide/vod",
+  "https://souavzy.net/api.php/provide/vod",
+  "https://souavzy.cc/api.php/provide/vod",
+  "https://api.souavzyw.net/api.php/provide/vod",
+];
+const ENV_SITE_API = process.env.SITE_API || "";
+const SITE_API = ENV_SITE_API || SITE_API_POOL[0];
+let activeSiteApiIndex = 0;
+
+function getSiteApiCandidates() {
+  const pool = [];
+  if (ENV_SITE_API) pool.push(ENV_SITE_API);
+  pool.push(SITE_APIS_FIRST(activeSiteApiIndex));
+  for (const u of SITE_API_POOL) if (!pool.includes(u)) pool.push(u);
+  return pool.filter(Boolean);
+}
+function SITE_APIS_FIRST(idx) { return SITE_API_POOL[idx] || SITE_API_POOL[0]; }
 
 // 弹幕 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://danmu.example.com
@@ -58,34 +77,44 @@ async function requestSiteAPI(params = {}) {
     throw new Error("请配置采集站 API 地址（SITE_API 环境变量）");
   }
 
-  // 构建 URL
-  const url = new URL(SITE_API);
-  Object.keys(params).forEach((key) => {
-    if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
-      url.searchParams.append(key, params[key]);
-    }
-  });
-
-  OmniBox.log("info", `请求采集站: ${url.toString()}`);
-
-  try {
-    const response = await OmniBox.request(url.toString(), {
-      method: "GET",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-      },
+  const candidates = getSiteApiCandidates();
+  let lastError = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const base = candidates[i];
+    const url = new URL(base);
+    Object.keys(params).forEach((key) => {
+      if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
+        url.searchParams.append(key, params[key]);
+      }
     });
-
-    if (response.statusCode !== 200) {
-      throw new Error(`HTTP ${response.statusCode}: ${response.body}`);
+    try {
+      const response = await OmniBox.request(url.toString(), {
+        method: "GET",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
+      });
+      if (response.statusCode !== 200) {
+        throw new Error(`HTTP ${response.statusCode}`);
+      }
+      const body = String(response.body || "").replace(/^\uFEFF/, "").trim();
+      if (!body.startsWith("{") || /域名|Suspended|通知|parked/i.test(body.slice(0, 200))) {
+        throw new Error("非JSON响应");
+      }
+      const data = JSON.parse(body);
+      if (!data || (data.code !== 1 && !Array.isArray(data.list) && !Array.isArray(data.class))) {
+        throw new Error(`返回code=${data && data.code}`);
+      }
+      activeSiteApiIndex = Math.max(0, SITE_API_POOL.indexOf(base));
+      if (i > 0) OmniBox.log("info", `切换采集站API成功: ${base}`);
+      return data;
+    } catch (error) {
+      lastError = error;
+      OmniBox.log("warn", `采集站API失败(${base}): ${error.message}`);
     }
-
-    const data = JSON.parse(response.body);
-    return data;
-  } catch (error) {
-    OmniBox.log("error", `请求采集站失败: ${error.message}`);
-    throw error;
   }
+  OmniBox.log("error", `请求采集站全部失败: ${lastError && lastError.message}`);
+  throw lastError || new Error("采集站请求失败");
 }
 
 /**
@@ -512,38 +541,64 @@ async function home(params) {
  */
 async function category(params) {
   try {
-    const categoryId = params.categoryId;
-    const page = params.page || 1;
-
-    if (!categoryId) {
-      throw new Error("分类ID不能为空");
+    const categoryId = String(params.categoryId || params.t || '');
+    const page = Number(params.page || 1) || 1;
+    if (!categoryId) return { page: 1, pagecount: 0, total: 0, list: [] };
+    const fetchList = async (tid) => {
+      let r = await requestSiteAPI({ ac: "videolist", t: String(tid), pg: String(page) }).catch(() => null);
+      if (!r || !Array.isArray(r.list) || !r.list.length) {
+        r = await requestSiteAPI({ ac: "list", t: String(tid), pg: String(page) }).catch(() => null);
+      }
+      return r || { list: [] };
+    };
+    let response = await fetchList(categoryId);
+    if (!response.list || !response.list.length) {
+      let cls = global.__souavClass || [];
+      if (!cls.length) {
+        const homeR = await requestSiteAPI({ ac: "list", pg: "1" }).catch(() => null);
+        cls = (homeR && homeR.class) || [];
+        global.__souavClass = cls;
+      }
+      const normPid = (v) => (v === undefined || v === null || v === '' ? '0' : String(v));
+      const collect = (pid, depth) => {
+        if (depth > 2) return [];
+        const out = [];
+        for (const ch of cls) {
+          if (normPid(ch.type_pid) !== String(pid)) continue;
+          const sub = collect(ch.type_id, depth + 1);
+          if (sub.length) out.push(...sub); else out.push(String(ch.type_id));
+        }
+        return out;
+      };
+      const leaves = [...new Set(collect(categoryId, 0))].slice(0, 6);
+      if (leaves.length) {
+        const subs = await Promise.all(leaves.map(tid => fetchList(tid)));
+        const seen = new Set();
+        const merged = [];
+        let maxPc = 0, totalSum = 0;
+        for (const r of subs) {
+          if (!r || !Array.isArray(r.list)) continue;
+          maxPc = Math.max(maxPc, toInt(r.pagecount) || 0);
+          totalSum += toInt(r.total) || 0;
+          for (const v of formatVideos(r.list)) {
+            if (seen.has(v.vod_id)) continue;
+            seen.add(v.vod_id);
+            merged.push(v);
+          }
+        }
+        if (merged.length) return { page, pagecount: maxPc || page, total: totalSum || merged.length, list: merged };
+      }
     }
-
-    OmniBox.log("info", `获取分类数据: categoryId=${categoryId}, page=${page}`);
-
-    const response = await requestSiteAPI({
-      ac: "videolist",
-      t: categoryId,
-      pg: String(page),
-    });
-
-    // 格式化视频列表
     const videos = formatVideos(response.list || []);
-
     return {
-      page: toInt(response.page),
-      pagecount: toInt(response.pagecount),
-      total: toInt(response.total),
+      page: toInt(response.page) || page,
+      pagecount: toInt(response.pagecount) || 0,
+      total: toInt(response.total) || videos.length,
       list: videos,
     };
   } catch (error) {
-    OmniBox.log("error", `获取分类数据失败: ${error.message}`);
-    return {
-      page: 1,
-      pagecount: 0,
-      total: 0,
-      list: [],
-    };
+    try { OmniBox.log("error", "获取分类数据失败: " + error.message); } catch (_) {}
+    return { page: 1, pagecount: 0, total: 0, list: [] };
   }
 }
 

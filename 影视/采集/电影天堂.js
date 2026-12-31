@@ -1,14 +1,59 @@
 // @name 电影天堂
 // @author 
 // @description 刮削：支持，弹幕：支持，嗅探：支持
-// @version 1.0.8
+// @version 1.0.9
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/电影天堂.js
 const OmniBox = require("omnibox_sdk");
 
 // ==================== 配置区域 ====================
 // 采集站 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://example.com/api.php/provide/vod/
-const SITE_API = process.env.SITE_API || "https://caiji.dyttzyapi.com/api.php/provide/vod";
+const API_POOL = ["https://dyttzy.tv/api.php/provide/vod", "https://dyttzy2.tv/api.php/provide/vod", "https://dyttzy3.tv/api.php/provide/vod", "https://dyttzy4.tv/api.php/provide/vod", "https://dyttzy5.tv/api.php/provide/vod", "https://api.dyttcj.com/api.php/provide/vod"];
+const SITE_API = process.env.SITE_API || API_POOL[0];
+const API_PROXY_PREFIX = "https://proxy.corsfix.com/?";
+const API_PROXY_FALLBACK = false;
+const apiCooldown = new Map();
+let cachedClassList = [];
+function getApiCandidates() {
+  if (process.env.SITE_API) return [process.env.SITE_API];
+  const now = Date.now();
+  const fresh = API_POOL.filter(u => !(apiCooldown.get(u) > now));
+  const rest = API_POOL.filter(u => apiCooldown.get(u) > now);
+  return fresh.concat(rest);
+}
+function buildApiUrl(apiBase, params) {
+  const url = new URL(apiBase);
+  Object.keys(params).forEach((key) => {
+    if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
+      url.searchParams.append(key, params[key]);
+    }
+  });
+  return url.toString();
+}
+async function fetchApiJsonOnce(reqUrl, extraHeaders, timeoutMs) {
+  const response = await OmniBox.request(reqUrl, {
+    method: "GET",
+    timeout: timeoutMs || 12000,
+    headers: Object.assign({
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+      "Accept": "application/json,text/plain,*/*",
+    }, extraHeaders || {}),
+  });
+  if (!response || (response.statusCode && Number(response.statusCode) !== 200)) {
+    throw new Error(`HTTP ${response && response.statusCode}`);
+  }
+  const body = String(response.body !== undefined ? response.body : (response.data || ""));
+  let data = null;
+  try { data = JSON.parse(body); } catch (_) {
+    const cut = body.lastIndexOf("},");
+    if (cut > 0) {
+      try { data = JSON.parse(body.slice(0, cut + 1) + "]}"); } catch (__) {}
+    }
+  }
+  if (!data || typeof data !== "object") throw new Error("非有效 JSON 响应");
+  if (Array.isArray(data.class) && data.class.length) cachedClassList = data.class;
+  return data;
+}
 // 弹幕 API 地址（优先使用环境变量，如果没有则使用默认值）
 // 例如：https://danmu.example.com
 // 如果为空，则不启用弹幕功能
@@ -257,39 +302,46 @@ const PER_TYPE_PAGE = 3; // 合并时每个子分类抓取的页数
  * @returns {Promise<Object>} API 响应数据
  */
 async function requestSiteAPI(params = {}) {
-    if (!SITE_API) {
-        throw new Error("请配置采集站 API 地址（SITE_API 环境变量）");
-    }
-    const url = new URL(SITE_API);
-    // 添加全局分页限制
-    if (!params.pagesize) {
-        params.pagesize = PAGE_LIMIT;
-    }
-    if (!params.limit) {
-        params.limit = PAGE_LIMIT;
-    }
-    Object.keys(params).forEach((key) => {
-        if (params[key] !== undefined && params[key] !== null && params[key] !== "") {
-            url.searchParams.append(key, params[key]);
+    if (!params.pagesize) { params.pagesize = PAGE_LIMIT; }
+    if (!params.limit) { params.limit = PAGE_LIMIT; }
+    const candidates = getApiCandidates();
+    let lastErr = null;
+    for (const apiBase of candidates) {
+        let ok = false;
+        let localErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const data = await fetchApiJsonOnce(buildApiUrl(apiBase, params), {}, 12000);
+                if (data && (Array.isArray(data.list) || Array.isArray(data.class))) {
+                    apiCooldown.delete(apiBase);
+                    return data;
+                }
+                localErr = new Error('empty payload');
+            } catch (e) {
+                localErr = e;
+            }
         }
-    });
-    OmniBox.log("info", `请求采集站: ${url.toString()}`);
-    try {
-        const response = await OmniBox.request(url.toString(), {
-            method: "GET",
-            headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            },
-        });
-        if (response.statusCode !== 200) {
-            throw new Error(`HTTP ${response.statusCode}: ${response.body}`);
-        }
-        const data = JSON.parse(response.body);
-        return data;
-    } catch (error) {
-        OmniBox.log("error", `请求采集站失败: ${error.message}`);
-        throw error;
+        lastErr = localErr;
+        apiCooldown.set(apiBase, Date.now() + 120000);
+        try { OmniBox.log('warn', '采集接口直连失败: ' + apiBase + ' ' + (localErr && localErr.message)); } catch (_) {}
     }
+    if (API_PROXY_FALLBACK && !process.env.SITE_API) {
+        for (const apiBase of candidates) {
+            try {
+                const targetUrl = buildApiUrl(apiBase, params);
+                const proxyUrl = API_PROXY_PREFIX + targetUrl;
+                const data = await fetchApiJsonOnce(proxyUrl, { 'Origin': 'http://localhost:3000', 'Referer': 'http://localhost:3000/' }, 20000);
+                if (data && (Array.isArray(data.list) || Array.isArray(data.class))) {
+                    try { OmniBox.log('info', '采集接口已切换公共中转获取数据: ' + apiBase); } catch (_) {}
+                    return data;
+                }
+            } catch (e) {
+                lastErr = e;
+            }
+        }
+    }
+    try { OmniBox.log('error', '所有采集接口请求失败: ' + (lastErr && lastErr.message)); } catch (_) {}
+    throw lastErr || new Error('采集接口请求失败');
 }
 
 /**
@@ -364,7 +416,12 @@ function formatVideos(list) {
 function convertToPlaySources(vodPlayFrom, vodPlayUrl, vodId, detailVodName = "") {
     const playSources = [];
     if (!vodPlayFrom || !vodPlayUrl) {
-        return playSources;
+        playSources.sort((a, b) => {
+    const am = a.episodes.some(e => /\.m3u8(\?|$)/i.test(e.playId)) ? 0 : 1;
+    const bm = b.episodes.some(e => /\.m3u8(\?|$)/i.test(e.playId)) ? 0 : 1;
+    return am - bm;
+  });
+  return playSources;
     }
     const sourceNames = vodPlayFrom
         .split("$$$")
@@ -861,7 +918,7 @@ runner.run(module.exports);
  */
 async function detail(params) {
     try {
-        const videoId = params.videoId;
+        const videoId = params.videoId || params.vod_id || params.id || params.ids;
         if (!videoId) {
             throw new Error("视频ID不能为空");
         }
@@ -978,7 +1035,7 @@ async function detail(params) {
 
 async function search(params) {
     try {
-        const keyword = params.keyword || params.wd || "";
+        const keyword = params.keyword || params.wd || params.keywordText || "";
         const page = params.page || 1;
         if (!keyword) {
             return { page: 1, pagecount: 0, total: 0, list: [] };

@@ -1,85 +1,36 @@
 # 待修复脚本目录
 
-本目录存放实测无法正常获取数据的采集脚本（2026-12-31 真网直连测试，原位于 `影视/采集/`）。
-文件内容保持原样移动，未做代码改动；修复验证通过后可移回原目录。
+2026-12-31 对原目录中的 56 个采集脚本进行了全量真网诊断与修复：
+- 已修复并通过五方法（首页/分类/搜索/详情/播放）与拉流验证的 **28 个**脚本已移回 `影视/采集/`；
+- 剩余 **28 个**因源站关停、域名出售、上游接口关闭或地区级硬封等不可控原因暂无法修复，保留在本目录。
 
-## 一、源站关停 / 域名失效 / 接口关闭（16 个，换网络也打不开）
-
-| 文件 | 失败原因 |
+| 文件 | 不可修复原因 |
 |---|---|
-| `LIBVIO.js` | 官方公告「域名暂时停止使用」，池内 4 个域名均挂出暂停通知 |
-| `泰剧网.js` | zh.taijuwang.com 挂出「THE END - 关站公告」，站点已关停 |
-| `乐兔.js` | www.qqys01.com 域名解析失败（ENOTFOUND） |
-| `莫小影.js` | www.qqys01.com 域名解析失败（ENOTFOUND） |
-| `这片海.js` | zhepianhai.com 域名解析失败 |
-| `souavZY.js` | api.souavzyw.net 域名解析失败 |
-| `枫叶.js` | 主域 budaichuchen.net DNS 失效，备选域返回 error |
-| `枫叶4K.js` | www.cd-zj.com 拒绝连接（ECONNREFUSED），备选域返回 error |
-| `影猫仓库.js` | 主域 www.ymck.pro 及候选域名 DNS 全部失效 |
-| `百万资源.js` | api.bwzyz.com 拒绝连接（ECONNREFUSED） |
-| `--AIvin-.js` | 源 API lbapiby.com 返回 502 Bad Gateway |
-| `爱奇艺资源站.js` | 默认 iqiyizyapi.com 超时，备选 iqiyizy.cc 返回 502 |
-| `创享影视聚合.js` | 接口 ys.cxkjg.cn 持续返回 HTTP 512 |
-| `剧圈圈.js` | www.jqqzx.cc 全站返回 HTTP 404 |
-| `蛋蛋鱼.js` | www.dandanyu.fun 全站返回 HTTP 404，备选域 DNS 失效 |
-| `飘零资源.js` | p2100.net 接口直接返回 closed（已关闭） |
-
-## 二、默认中转域或写死域名失效，但直连后端仍可访问（4 个）
-
-| 文件 | 失败原因 |
-|---|---|
-| `百度云zy.js` | 默认中转代理 pz.168188.dpdns.org 域名过期（直连 api.apibdzy.com 正常） |
-| `豪华资源.js` | 默认中转代理 pz.168188.dpdns.org 域名过期（直连 hhzyapi.com 正常） |
-| `艾旦影视.js` | 默认中转代理 pz.168188.dpdns.org 域名过期，直连源遇 CF 403 |
-| `HDmoli.js` | 写死 www.hdmoli.me 解析失败（不带 www 的 hdmoli.me / hdmoli.cc 可用） |
-
-## 三、反爬盾 / WAF 拦截 / 接口格式变更（12 个）
-
-| 文件 | 失败原因 |
-|---|---|
-| `NO视频.js` | novipnoad.net 返回 Cloudflare 403 人机验证页 |
-| `片库.js` | pianku.pro / pianku.info 返回 Cloudflare 403 人机验证页 |
-| `低端影视.py` | ddys.io 返回 HTTP 403 拦截 |
-| `华视影院.py` | huavod.com 返回 HTTP 403 拦截 |
-| `卧龙.js` | 源站返回 JS 跳转盾验证页，无法解析列表 |
-| `卧龙资源.js` | 接口返回 JS 跳转盾验证页，JSON 解析失败 |
-| `细胞资源.js` | 接口返回 JS/HTML 盾挑战页而非 JSON（与艾旦影视同名 @name） |
-| `四万影视.js` | 接口返回 HTML 盾挑战页而非 JSON |
-| `大地资源.js` | dadiapi.com/feifei 返回 XML RSS 格式，脚本按 JSON 解析失败 |
-| `优优资源.js` | 接口返回 HTML 页面而非 JSON |
-| `修罗影视.js` | 源站仅返回 3 字节空响应 |
-| `哇哇影视.js` | 内置接口配置失效（Invalid URL / 签名 401） |
-
-## 四、国内出口直连连接重置 / 超时（21 个，海外或代理环境部分可能可通）
-
-| 文件 | 失败原因 |
-|---|---|
-| `iKun资源.js` | ikunzyapi.com 连接被重置（ECONNRESET） |
-| `乐播资源.js` | 接口连接超时/被重置 |
-| `新浪资源.js` | api.xinlangapi.com 连接被重置/超时 |
-| `旺旺资源.js` | api.wwzy.tv 连接被重置/超时 |
-| `暴风资源.js` | bfzyapi.com 连接被重置（ECONNRESET） |
-| `极速资源.js` | jszyapi.com 连接被重置/超时 |
-| `电影天堂.js` | caiji.dyttzyapi.com 连接被重置/超时 |
-| `猫眼资源.js` | api.maoyanapi.top 连接超时 |
-| `速播资源.js` | subocaiji.com 连接被重置/超时 |
-| `量子资源.js` | cj.lzcaiji.com 连接被重置/超时 |
-| `茅台资源.js` | caiji.maotaizy.cc 连接被重置/超时 |
-| `精品资源.js` | jingpinx.com 连接被重置/超时 |
-| `4KVM.js` | 4kvm.org 连接被重置（ECONNRESET） |
-| `唐人街影院.js` | trvod.com 连接被重置（ECONNRESET） |
-| `耐视点播.js` | nsvod.me 连接被重置（ECONNRESET） |
-| `乌云影视.js` | wooyun.tv 探测连接被重置，API /movie/category/menu 返回 403 |
-| `布布影视.js` | bubuzhuiju.com 等域名全部连接超时 |
-| `布布影视2.js` | bubuyingshi.com / bbys.app 全部连接超时 |
-| `永乐视频.js` | 源站探测返回 523 后超时 |
-| `Telegram视频聚合.js` | t.me 直连超时不可达 |
-| `4kcz.js` | 内置候选域名池全部超时或返回非本站页面 |
-
-## 五、站点返回 200 但页面结构/跳转变更导致解析为 0（3 个）
-
-| 文件 | 失败原因 |
-|---|---|
-| `星辰影院.js` | 旧域跳转新站 www.ixcyy1.com，脚本按旧模板解析出 0 条 |
-| `Auete影视.js` | auete.top 返回 Redirecting 跳转壳页，静态 HTML 无影片数据 |
-| `电影人生.js` | 首页 200 但推荐解析 0 条并超时 |
+| `HDmoli.js` | 原站 `www.hdmoli.me` 失效；`hdmoli.cc` 现为 Z-Blog 网址导航博客（非片源站，无在线播放线路），故未移回。 |
+| `Telegram视频聚合.js` | 上游 `t.me` 与 `cdn*.telesco.pe` 在国内直连超时不可达，无法稳定拉取公开频道与播放地址。 |
+| `乌云影视.js` | `wooyun.tv` 国内直连重置，海外可通但核心接口 `/movie/category/menu` 返回 403，且无可用镜像域。 |
+| `乐兔.js` | 源站 `www.qqys01.com`（千千影视）全球 DNS 失效（NXDOMAIN），未找到同源新域。 |
+| `修罗影视.js` | 站点首页可开但详情页 `/detail/?<id>.html` 固定返回 3 字节空响应、搜索无结果，源站后端异常。 |
+| `创享影视聚合.js` | 接口域 `ys.cxkjg.cn` 等持续返回 HTTP 512「套餐异常」（主机套餐被停用），无同源替代域。 |
+| `华视影院.py` | `huavod.com` 对当前出口返回 Cloudflare 1020 地区硬封，`curl_cffi` TLS 指纹伪装亦 403；`.net`/`.cc` 同为 CF 拦截。 |
+| `卧龙.js` | 源站 `wolongzyw.com` 域名过期停放出售（解析至 `157.90.33.73/74` 域名出售页），官方资源目录已标停采。 |
+| `卧龙资源.js` | 同上，卧龙采集接口域名已过期出售，无存活同源 API。 |
+| `哇哇影视.js` | 签名配置仓库 Gitee `aycapp/openapi` 已被删除，内置 Gitee token 已注销（401），RSA 私钥无法重建。 |
+| `唐人街影院.js` | 旧域 `trvod.com` 国内直连超时且接口返回 `closed`；新域 `trjvod.com` 播放页 `/index.php/vod/play/...` 触发 CF 挑战，无浏览器环境无法稳定取流。 |
+| `四万影视.js` | 接口 `40000.me` 域名过期出售（`157.90.33.73/74` 停放页），官方目录已标停采。 |
+| `影猫仓库.js` | 主域 `ymck.pro` 与候选 API 域均 DNS 失效或接口不可用。 |
+| `旺旺资源.js` | `api.wwzy.tv` 国内连接重置；海外访问已变为「天涯影视资源」网页，无苹果CMS JSON 接口返回。 |
+| `枫叶.js` | 主域 `budaichuchen.net` DNS 失效，备选域名返回错误页。 |
+| `枫叶4K.js` | 主域 `cd-zj.com` 拒绝连接（ECONNREFUSED），备选域返回错误页。 |
+| `永乐视频.js` | 源站 `ylys.tv`/`ylys.cc` 持续返回 523/超时，源站宕机。 |
+| `泰剧网.js` | 官网挂出「THE END - 关站公告」，站点已正式停止运营。 |
+| `猫眼资源.js` | `api.maoyanapi.top` 国内连接超时，海外访问接口返回 ThinkPHP `System Error`，接口已损坏。 |
+| `电影人生.js` | 首页可开但静态推荐列表解析为 0，站点结构/数据源已变更。 |
+| `百万资源.js` | `api.bwzyz.com` 国内外均无法连接源站（拒绝连接/不可达）。 |
+| `细胞资源.js` | 接口 `xxibaozyw.com` 域名过期出售（同指向停放服务器），无可解同源接口。 |
+| `耐视点播.js` | 原域 `nsvod.me` 国内连接重置；导航链最终指向外部站点跳转页，原播放源接口已不可用。 |
+| `艾旦影视.js` | 默认中转域过期，直连源站 `lovedan.net` 遇 Cloudflare 403 拦截，无可用直连接口域。 |
+| `茅台资源.js` | 已写入多 API 域池（`mtzy5.com` 等）并修好首页/分类/详情/播放（实测 m3u8 200），但官方上游禁用关键词搜索（API 返回 `code 1002 Current API forbids keyword search`，网页搜索返回 0 字节），未满足五方法全通过而暂不任回。 |
+| `莫小影.js` | 源站 `www.qqys01.com` 全球 DNS 失效（NXDOMAIN），未找到同源新域。 |
+| `这片海.js` | 源站 `zhepianhai.com` DNS 解析失败，无可用新域。 |
+| `飘零资源.js` | 接口 `p2100.net/api.php/provide/vod` 直接返回 `closed`，官方已关闭采集接口。 |

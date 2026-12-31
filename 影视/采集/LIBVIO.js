@@ -1,7 +1,7 @@
 // @name LIBVIO
 // @author 梦
-// @description 刮削：已接入，弹幕：已接入，播放记录：已接入，嗅探：不需要（直链优先，支持网盘线路展开）；已移除发布页动态发现，固定使用内置域名池（翻墙直连）
-// @version 1.5.10
+// @description 刮削：已接入，弹幕：已接入，播放记录：已接入，嗅探：不需要（直链优先，支持网盘线路展开）；内置官方域名池自动切换，支持自动通过 CDN PoW 浏览器验证
+// @version 1.5.11
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/LIBVIO.js
 
 const http = require("http");
@@ -11,14 +11,23 @@ const { URL } = require("url");
 const OmniBox = require("omnibox_sdk");
 const runner = require("spider_runner");
 
+const ENV_HOST_OVERRIDE = String(process.env.LIBVIO_HOST || process.env.LIBVIO_SITE_URL || "").trim();
 const HOST_CANDIDATES = [
+    ...(ENV_HOST_OVERRIDE ? [ENV_HOST_OVERRIDE] : []),
+    "https://www.libvio.my",
+    "https://www.libvio.io",
+    "https://libvio.pw",
+    "https://www.libvio.to",
+    "https://libvio.host",
+    "https://libviobd.com",
+    "https://www.libviohd.com",
     "https://www.libvio.lat",
     "https://www.libvios.com",
     "https://libvio.run",
     "https://www.libvio.mov",
     "https://www.libhd.com",
-].map((item) => normalizeHost(item)).filter(Boolean);
-// 已移除发布页动态发现，固定使用内置域名池（翻墙直连）。
+].map((item) => normalizeHost(item)).filter((item, idx, arr) => item && arr.indexOf(item) === idx);
+// 内置官方域名池 + 自动 CDN PoW 验证；可用环境变量 LIBVIO_HOST 覆盖。
 const HOST_CACHE_KEY = "libvio:active_host";
 const HOST_CACHE_TTL = 60 * 60 * 24 * 30;
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
@@ -126,48 +135,166 @@ function buildHeadersForHost(host, extra = {}) {
         "User-Agent": UA,
         "Referer": `${host}/`,
         "Origin": host,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
         ...extra,
     };
 }
 
-async function requestTextAbsolute(url, options = {}) {
-    const target = new URL(url);
-    const lib = target.protocol === "https:" ? https : http;
-    const hostForHeaders = normalizeHost(options.hostForHeaders || `${target.protocol}//${target.host}`);
-    const headers = buildHeadersForHost(hostForHeaders, options.headers || {});
+const originCookieJars = new Map();
+const powSolvingPromises = new Map();
 
-    return await new Promise((resolve, reject) => {
-        const req = lib.request(target, {
-            method: options.method || "GET",
+function getOriginKey(url) {
+    try { return new URL(url).origin; } catch { return ""; }
+}
+
+function getJar(origin) {
+    if (!originCookieJars.has(origin)) originCookieJars.set(origin, new Map());
+    return originCookieJars.get(origin);
+}
+
+function storeSetCookies(origin, setCookieHeader) {
+    if (!setCookieHeader) return;
+    const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+    const jar = getJar(origin);
+    for (const item of list) {
+        const pair = String(item).split(";")[0];
+        const eq = pair.indexOf("=");
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (!name) continue;
+        if (!value || value === "deleted") jar.delete(name);
+        else jar.set(name, value);
+    }
+}
+
+function jarCookieHeader(origin) {
+    const jar = originCookieJars.get(origin);
+    if (!jar || !jar.size) return "";
+    return Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function extractJsVar(body, name) {
+    const re = new RegExp("(?:var\\s+)?\\b" + name + "\\s*=\\s*[\"']([^\"']*)[\"']");
+    const m = String(body || "").match(re);
+    return m ? m[1] : "";
+}
+
+function computePowNonce(sig, diff, maxIter) {
+    const limit = maxIter > 0 ? Math.min(maxIter, 40000000) : 20000000;
+    for (let i = 0; i < limit; i++) {
+        if (crypto.createHash("sha256").update(sig + i).digest("hex").startsWith(diff)) return i;
+    }
+    throw new Error("PoW 求解超出最大迭代次数");
+}
+
+function rawRequestBuffer(url, headers, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const target = new URL(url);
+        const lib = target.protocol === "https:" ? https : http;
+        const req = lib.request({
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port || (target.protocol === "https:" ? 443 : 80),
+            path: target.pathname + target.search,
+            method: "GET",
             headers,
-            timeout: options.timeout || 15000,
+            timeout: timeoutMs || 15000,
+            rejectUnauthorized: false,
         }, (res) => {
             const chunks = [];
             res.on("data", (chunk) => chunks.push(chunk));
             res.on("end", () => {
-                const body = Buffer.concat(chunks).toString("utf8");
-                const statusCode = Number(res.statusCode || 0);
-                if (statusCode < 200 || statusCode >= 400) {
-                    reject(new Error(`请求失败: ${statusCode} ${target.href}`));
-                    return;
-                }
-                resolve(body);
+                let buf = Buffer.concat(chunks);
+                const enc = String(res.headers["content-encoding"] || "").toLowerCase();
+                try {
+                    const zlib = require("zlib");
+                    if (enc.includes("gzip")) buf = zlib.gunzipSync(buf);
+                    else if (enc.includes("br")) buf = zlib.brotliDecompressSync(buf);
+                    else if (enc.includes("deflate")) buf = zlib.inflateSync(buf);
+                } catch {}
+                resolve({ statusCode: Number(res.statusCode || 0), headers: res.headers || {}, body: buf.toString("utf8") });
             });
         });
-
         req.on("error", reject);
-        req.on("timeout", () => {
-            req.destroy(new Error(`请求超时: ${target.href}`));
-        });
+        req.on("timeout", () => req.destroy(new Error(`请求超时: ${target.href}`)));
         req.end();
     });
 }
 
+function isSuspendedPage(body) {
+    const text = String(body || "");
+    const head = text.slice(0, 20000);
+    return text.trim().toLowerCase() === "closed" ||
+        head.includes("域名暂时停止使用") ||
+        /Domain\s+Suspended/i.test(head) ||
+        head.includes("libvio — 域名");
+}
+
+async function requestTextAbsolute(url, options = {}, depth = 0, powRound = 0) {
+    const target = new URL(url);
+    const origin = getOriginKey(target.href);
+    const hostForHeaders = normalizeHost(options.hostForHeaders || origin);
+    const headers = buildHeadersForHost(hostForHeaders, options.headers || {});
+    if (options.headers && options.headers.Cookie === undefined) {
+        // avoid Referer/Origin mismatch when caller supplied explicit headers for another host
+        if (!headers.Referer) delete headers.Referer;
+    }
+    const cookieHeader = jarCookieHeader(origin);
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    if (options.headers && options.headers.Cookie) headers.Cookie = options.headers.Cookie;
+
+    const res = await rawRequestBuffer(target.href, headers, options.timeout || 15000);
+    const statusCode = res.statusCode;
+
+    if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
+        if (depth >= 6) throw new Error(`重定向次数过多: ${target.href}`);
+        storeSetCookies(origin, res.headers["set-cookie"]);
+        const nextUrl = new URL(res.headers.location, target.href).href;
+        return await requestTextAbsolute(nextUrl, options, depth + 1, powRound);
+    }
+
+    const isChallenge = statusCode === 403 && (
+        Boolean(res.headers["x-cdn-challenge"]) ||
+        (res.body.includes("SIG") && res.body.includes("DIFF"))
+    );
+
+    if (isChallenge && powRound < 3) {
+        const ts = extractJsVar(res.body, "TS");
+        const sig = extractJsVar(res.body, "SIG");
+        const diff = extractJsVar(res.body, "DIFF");
+        const powName = extractJsVar(res.body, "POW") || "__cdn_pow";
+        const mode = extractJsVar(res.body, "MODE") || "auto";
+        const maxIter = Number(extractJsVar(res.body, "MAX_ITER") || 0);
+        if (sig && diff) {
+            storeSetCookies(origin, res.headers["set-cookie"]);
+            const nonce = computePowNonce(sig, diff, maxIter);
+            getJar(origin).set(powName, `${ts}_${mode}_${nonce}_${sig}`);
+            logInfo("PoW 验证已求解", { origin, powName, nonce });
+            return await requestTextAbsolute(target.href, options, 0, powRound + 1);
+        }
+    }
+
+    if (statusCode < 200 || statusCode >= 400) {
+        throw new Error(`请求失败: ${statusCode} ${target.href}`);
+    }
+    if (isSuspendedPage(res.body)) {
+        throw new Error(`域名已暂停服务: ${origin}`);
+    }
+    storeSetCookies(origin, res.headers["set-cookie"]);
+    return res.body;
+}
+
 async function probeHost(host) {
     try {
-        await requestTextAbsolute(`${host}/`, { timeout: 8000, hostForHeaders: host });
-        return true;
+        const body = await requestTextAbsolute(`${host}/`, { timeout: 12000, hostForHeaders: host });
+        return body.includes("<html") || body.includes("<HTML") || body.includes("stui");
     } catch (error) {
         logInfo("域名探测失败", { host, error: error.message });
         return false;
@@ -785,13 +912,58 @@ function splitNetdiskPanels(html = "") {
 }
 
 function isCollectPlayHref(url = "") {
-    return /\/play\/[^/?#]+\.html(?:[?#].*)?$/i.test(String(url || "").trim());
+    return /\/(?:play|w)\/[^/?#]+\.html(?:[?#].*)?$/i.test(String(url || "").trim());
 }
 
 function extractPlaylistSources(html = "", videoId = "", vodName = "") {
     const text = String(html || "");
     const sources = [];
     const seenSources = new Set();
+
+    const pushEpisodes = (sourceName, listHtml) => {
+        const episodes = [];
+        const seenEpisodes = new Set();
+        for (const item of String(listHtml || "").matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+            const playUrl = fixUrl(item[1] || "");
+            if (!isCollectPlayHref(playUrl)) continue;
+            const episodeName = stripTags(item[2] || "") || `第${episodes.length + 1}集`;
+            const dedupeKey = `${playUrl}@@${episodeName}`;
+            if (seenEpisodes.has(dedupeKey)) continue;
+            seenEpisodes.add(dedupeKey);
+            const episodeIndex = episodes.length;
+            const fid = `${videoId}#${sourceName}#${episodeIndex}`;
+            const meta = { mode: "collect", url: playUrl, flag: sourceName, name: episodeName, v: vodName, e: episodeName, sid: videoId, fid, t: sourceName, i: episodeIndex };
+            episodes.push({ name: episodeName, playId: `${playUrl}|||${encodePlayId(meta)}`, _fid: fid, _rawName: episodeName });
+        }
+        if (!episodes.length) return;
+        const sourceKey = `${sourceName}@@${episodes.map((ep) => ep.playId).join("|")}`;
+        if (seenSources.has(sourceKey)) return;
+        seenSources.add(sourceKey);
+        sources.push({ name: sourceName, episodes });
+    };
+
+    // 新版模板：<div id="js-online-playlist"> 内 detail-source-tab + detail-source-pane(data-sid) 配对
+    const onlineCardMatch = text.match(/<div[^>]*id="js-online-playlist"[^>]*>([\s\S]*?)(?=<div[^>]*id="js-netdisk-card"|<section[^>]*class="[^"]*recommend-panel|$)/i);
+    if (onlineCardMatch) {
+        const cardHtml = onlineCardMatch[1];
+        const tabNames = new Map();
+        for (const tm of cardHtml.matchAll(/<button[^>]*class="[^"]*detail-source-tab[^"]*"[^>]*>([\s\S]*?)<\/button>/g)) {
+            // data-sid may appear before or after class
+            const fullTag = tm[0].match(/^<button[^>]*>/)?.[0] || "";
+            const sid = fullTag.match(/data-sid="([^"]+)"/)?.[1] || "";
+            const label = stripTags(tm[1] || "").trim();
+            if (sid && label) tabNames.set(sid, label);
+        }
+        for (const fullDiv of cardHtml.matchAll(/<div[^>]*class="[^"]*\bdetail-source-pane\b[^"]*"[^>]*>/g)) {
+            const openTag = fullDiv[0];
+            const sid = openTag.match(/data-sid="([^"]+)"/)?.[1] || "";
+            const after = cardHtml.slice(fullDiv.index + openTag.length);
+            const ulMatch = after.match(/<ul[^>]*class="[^"]*stui-content__playlist[^"]*"[^>]*>([\s\S]*?)<\/ul>/i) || after.match(/<ul[^>]*>([\s\S]*?)<\/ul>/i);
+            if (!ulMatch) continue;
+            const sourceName = (tabNames.get(sid) || `线路${sid || sources.length + 1}`).replace(/^播放线路[：:]?/u, "").trim();
+            pushEpisodes(sourceName, ulMatch[1]);
+        }
+    }
     const patterns = [
         /<div class="stui-vodlist__head"[^>]*>[\s\S]*?<h3[^>]*>([\s\S]*?)<\/h3>[\s\S]*?<\/div>\s*<ul class="stui-content__playlist[^"]*"[^>]*>([\s\S]*?)<\/ul>/g,
         /<div class="playlist-panel(?:\s+netdisk-panel)?"[^>]*>[\s\S]*?<h3[^>]*>([\s\S]*?)<\/h3>[\s\S]*?<ul[^>]*>([\s\S]*?)<\/ul>/g,
@@ -837,6 +1009,7 @@ function extractPlaylistSources(html = "", videoId = "", vodName = "") {
             }
 
             if (!episodes.length) continue;
+            if (sources.some((s) => s.name === sourceName)) continue;
             const sourceKey = `${sourceName}@@${episodes.map((ep) => ep.playId).join("|")}`;
             if (seenSources.has(sourceKey)) continue;
             seenSources.add(sourceKey);
@@ -1142,7 +1315,8 @@ async function category(params, context) {
 }
 
 async function detail(params, context) {
-    const videoId = String(params?.videoId || "").trim();
+    let videoId = String(params?.videoId || params?.id || params?.vod_id || "").trim();
+    if (/^\d+$/.test(videoId)) videoId = `${getCurrentHost()}/detail/${videoId}.html`;
     if (!videoId) return { list: [] };
     try {
         logInfo("detail 请求", { videoId, host: getCurrentHost(), from: context?.from || "web" });
@@ -1258,6 +1432,46 @@ async function detail(params, context) {
                 netdiskSources.push({ name: sourceName, episodes });
             } else {
                 logInfo("detail 网盘线路解析失败，已排除", { sourceName, playLinkCount: playLinks.length });
+            }
+        }
+
+        // 新版模板 #js-netdisk-card 内 data-u(base64) 直挂网盘链接（仅 SDK 支持网盘时展开）
+        if (typeof OmniBox.getDriveFileList === "function") {
+            const netdiskCardMatch = html.match(/<div[^>]*id="js-netdisk-card"[^>]*>([\s\S]*?)(?=<section|<div[^>]*class="[^"]*recommend-panel|$)/i);
+            const cardHtml = netdiskCardMatch ? netdiskCardMatch[1] : "";
+            const bySource = new Map();
+            for (const rowMatch of cardHtml.matchAll(/<div[^>]*class="[^"]*\bnetdisk-row\b[^"]*"[^>]*>([\s\S]*?)(?=<div[^>]*class="[^"]*\bnetdisk-row\b|$)/g)) {
+                const rowHtml = rowMatch[1] || "";
+                const providerRaw = stripTags(rowHtml.match(/class="netdisk-provider"[^>]*>([\s\S]*?)<\//)?.[1] || "网盘");
+                const sourceName = normalizePanSourceName(providerRaw);
+                if (sourceName === "UC网盘") continue; // UC 解析依赖既有逻辑/易失败，跳过以节省时间
+                const dataU = rowHtml.match(/data-u="([^"]+)"/)?.[1] || "";
+                let decoded = "";
+                try { decoded = Buffer.from(dataU.replace(/\s+/g, ""), "base64").toString("utf8").trim(); } catch {}
+                const shareUrl = normalizeShareUrl(decoded.split("||")[0].split("|")[0].trim());
+                if (!isPanUrl(shareUrl)) continue;
+                try {
+                    const panInfo = await loadPanFiles(shareUrl);
+                    const videos = panInfo?.videos || [];
+                    if (!bySource.has(sourceName)) bySource.set(sourceName, []);
+                    const bucket = bySource.get(sourceName);
+                    for (const file of videos) {
+                        const fileId = getFileId(file);
+                        if (!fileId) continue;
+                        const rawFileName = getFileName(file) || `视频${bucket.length + 1}`;
+                        bucket.push({
+                            name: rawFileName,
+                            playId: buildPanEpisodePlayId(shareUrl, fileId, { mode: "pan-file", shareUrl, fileId, flag: sourceName, name: rawFileName, vodName: name, vodId: videoId })
+                        });
+                    }
+                } catch (e) {
+                    logInfo("detail data-u 网盘展开失败", { sourceName, error: e.message });
+                }
+            }
+            for (const [sName, eps] of bySource.entries()) {
+                if (eps.length && !netdiskSources.some((s) => s.name === sName)) {
+                    netdiskSources.push({ name: sName, episodes: eps });
+                }
             }
         }
 
@@ -1631,7 +1845,7 @@ async function search(params, context) {
 
 async function play(params, context) {
     const flag = String(params?.flag || "LIBVIO");
-    const playId = String(params?.playId || "").trim();
+    const playId = String(params?.playId || params?.url || params?.id || "").trim();
     if (!playId) return emptyPlay(flag);
     try {
         const { main: rawPlayId, meta } = decodeCombinedPlayId(playId);

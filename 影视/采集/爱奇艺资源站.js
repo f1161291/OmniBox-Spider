@@ -2,7 +2,7 @@
 // @author OpenClaw Bingbu + 梦
 // @description 刮削：支持，弹幕：支持，嗅探：支持，观看记录：支持，广告：菠菜
 // @dependencies: axios
-// @version 1.1.2
+// @version 1.1.3
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/爱奇艺资源站.js
 
 /**
@@ -27,8 +27,16 @@ const axios = require("axios");
 const OmniBox = require("omnibox_sdk");
 const runner = require("spider_runner");
 
-const HOST = "https://iqiyizy.cc";
-const API = `${HOST}/api.php/provide/vod`;
+const API_POOL = (() => {
+  const env = String(process.env.SITE_API || process.env.IQZY_HOST || "").trim();
+  const list = [];
+  if (env) list.push(env.includes("/api.php") ? env.replace(/\/+$/, "") : env.replace(/\/+$/, "") + "/api.php/provide/vod");
+  list.push("https://www.iqiyizyapi.com/api.php/provide/vod", "https://iqiyizyapi.com/api.php/provide/vod", "http://www.iqiyizyapi.com/api.php/provide/vod", "http://iqiyizyapi.com/api.php/provide/vod");
+  return [...new Set(list)];
+})();
+let ACTIVE_API = API_POOL[0];
+const HOST = "https://www.iqiyizyapi.com";
+const API = ACTIVE_API;
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
 
 const MAIN_CATEGORIES = [
@@ -175,15 +183,33 @@ function updateClassCache(classList) {
 }
 
 async function fetchApi(params = {}) {
-  try {
-    const res = await http.get(API, { params });
-    const data = safeJson(res.data, {});
-    if (Array.isArray(data.class)) updateClassCache(data.class);
-    return data;
-  } catch (error) {
-    await OmniBox.log("warn", `fetchApi 失败: ${error.message}`);
-    return {};
+  const envCustom = String(process.env.SITE_API || process.env.IQZY_HOST || "").trim();
+  const customUrl = envCustom ? (envCustom.includes("/api.php") ? envCustom : envCustom.replace(/\/+$/, "") + "/api.php/provide/vod") : "";
+  const ordered = customUrl
+    ? [customUrl]
+    : (ACTIVE_API ? [ACTIVE_API, ...API_POOL.filter((u) => u !== ACTIVE_API)] : API_POOL.slice());
+  let lastErr = "";
+  for (const apiUrl of ordered) {
+    try {
+      const origin = new URL(apiUrl).origin;
+      const res = await http.get(apiUrl, {
+        params,
+        timeout: 12000,
+        headers: { Referer: `${origin}/`, "User-Agent": UA },
+      });
+      const data = safeJson(res.data, {});
+      if (res.status === 200 && data && data.code === 1 && (Array.isArray(data.list) || Array.isArray(data.class))) {
+        ACTIVE_API = apiUrl;
+        if (Array.isArray(data.class)) updateClassCache(data.class);
+        return data;
+      }
+      lastErr = `HTTP ${res.status} code=${data && data.code}`;
+    } catch (error) {
+      lastErr = error.message || String(error);
+    }
   }
+  await OmniBox.log("warn", `fetchApi 失败: ${lastErr}`);
+  return {};
 }
 
 async function ensureClassCache() {

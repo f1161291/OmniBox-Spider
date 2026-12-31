@@ -2,7 +2,7 @@
 // @author W.Q, @wujiwanmei, @lucky_TJQ, tcxp, @shortai, 梦
 // @description 刮削：支持，弹幕：支持，嗅探：支持
 // @dependencies: axios, crypto
-// @version 1.0.5
+// @version 1.1.2
 // @downloadURL https://gh-proxy.org/https://github.com/f1161291/OmniBox-Spider/raw/refs/heads/main/影视/采集/布布影视2.js
 
 /**
@@ -31,18 +31,83 @@ const OmniBox = require("omnibox_sdk");
 
 // ========== 全局配置 ==========
 const config = {
-    host: 'https://bbys.app',
+    host: 'https://323433ssdfd.top',
     wasmUrl: 'https://bbys.app/assets/web_app_wasm_bg-DaFtKBCq.wasm',
     wasmCacheFile: 'bbys.wasm',
     headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
         'Accept': 'application/json',
         'X-Client': '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
-        'web-sign': 'f65f3a83d6d9ad6f',
+        'web-sign': 'ddtvf65f3a83d8d9ad6f',
         'accept-language': 'zh-CN,zh;q=0.9',
-        'referer': 'https://bbys.app/'
+        'referer': 'https://323433ssdfd.top/'
     }
 };
+
+const BUBU_UA = config.headers['User-Agent'];
+const HOST_CANDIDATES = [
+    "https://323433ssdfd.top",
+    "https://duoduosdf12223234334.top",
+    "https://xds2435u23422342342u.top",
+    "https://bubutv.top",
+    "https://bbys.app",
+];
+let ACTIVE_HOST = (process.env.BUBU_HOST || process.env.SITE_API || '').trim() || HOST_CANDIDATES[0];
+let HOST_VERIFIED_AT = 0;
+
+function getHostList() {
+    const envH = (process.env.BUBU_HOST || process.env.SITE_API || '').trim();
+    const extra = envH ? [envH.startsWith('http') ? envH : 'https://' + envH] : [];
+    return [...extra.map(h => h.replace(/\/+$/, '')), ...HOST_CANDIDATES].filter((v, i, a) => v && a.indexOf(v) === i);
+}
+
+async function probeHost(host) {
+    return new Promise((resolve) => {
+        try {
+            const u = new URL(host + '/api.php/web/index/home');
+            const req = https.request({
+                hostname: u.hostname, port: u.port || 443, path: u.pathname, method: 'GET',
+                rejectUnauthorized: false,
+                headers: { ...config.headers, 'referer': host + '/' }
+            }, (res) => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => {
+                    try {
+                        const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                        resolve(res.statusCode === 200 && !!(j && j.data));
+                    } catch { resolve(false); }
+                });
+            });
+            req.on('error', () => resolve(false));
+            req.setTimeout(6000, () => { req.destroy(); resolve(false); });
+            req.end();
+        } catch { resolve(false); }
+    });
+}
+
+async function getOrderedHosts() {
+    const list = getHostList();
+    if (HOST_VERIFIED_AT && Date.now() - HOST_VERIFIED_AT < 60000 && ACTIVE_HOST) {
+        return [ACTIVE_HOST, ...list.filter(h => h !== ACTIVE_HOST)];
+    }
+    const ordered = ACTIVE_HOST ? [ACTIVE_HOST, ...list.filter(h => h !== ACTIVE_HOST)] : list;
+    for (const host of ordered) {
+        if (await probeHost(host)) {
+            ACTIVE_HOST = host;
+            config.host = host;
+            HOST_VERIFIED_AT = Date.now();
+            return [host, ...list.filter(h => h !== host)];
+        }
+    }
+    return ordered;
+}
+
+async function ensureActiveHost() {
+    await getOrderedHosts();
+    config.host = ACTIVE_HOST;
+    return ACTIVE_HOST;
+}
 
 // 弹幕 API 地址(优先使用环境变量)
 const DANMU_API = process.env.DANMU_API || "";
@@ -674,7 +739,28 @@ async function postProtobuf(url, data, extraHeaders = {}) {
  * @returns {Promise} axios 响应对象
  */
 async function apiGet(url) {
-    return _http.get(url, { headers: config.headers });
+    const rawUrl = String(url);
+    const path = rawUrl.startsWith('http') ? rawUrl.replace(/^https?:\/\/[^/]+/, '') : (rawUrl.startsWith('/') ? rawUrl : '/' + rawUrl);
+    const hosts = await getOrderedHosts();
+    let lastErr = null;
+    for (const host of hosts) {
+        try {
+            const headers = { ...config.headers, 'referer': host + '/' };
+            const res = await _http.get(host + path, { headers, timeout: 12000 });
+            if (typeof res.data === 'string') { try { res.data = JSON.parse(res.data); } catch {} }
+            if (res.data && (res.data.code === 200 || res.data.data)) {
+                ACTIVE_HOST = host;
+                config.host = host;
+                HOST_VERIFIED_AT = Date.now();
+                return res;
+            }
+            lastErr = new Error('非预期响应 HTTP ' + res.status);
+        } catch (e) {
+            lastErr = e;
+            logInfo(`apiGet 失败切换域名 ${host}: ${e.message}`);
+        }
+    }
+    throw lastErr || new Error('apiGet failed');
 }
 
 /**
@@ -683,51 +769,180 @@ async function apiGet(url) {
  * @param {string} vodFrom - 线路代码
  * @returns {Promise<string|null>} 解密后的真实播放地址
  */
+// ========== 纯 JS Protobuf 解码（替代原 WASM 方案，免加载失败） ==========
+const BUBU_FINGER = 'WF-2c064bc5b3400788f31b848849bc3a60f835423ba2dfe69d7ea93974c216e4f2';
+const BUBU_DID = 'com.web.player';
+const BUBU_SK = 'WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d1';
+
+function pbVarint(v) {
+    let x = BigInt(v);
+    const out = [];
+    while (x > 127n) { out.push(Number((x & 127n) | 128n)); x >>= 7n; }
+    out.push(Number(x));
+    return Buffer.from(out);
+}
+function pbTag(field, wire) { return pbVarint((field << 3) | wire); }
+function pbBytes(field, buf) {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+    return Buffer.concat([pbTag(field, 2), pbVarint(b.length), b]);
+}
+function pbString(field, s) { return pbBytes(field, Buffer.from(String(s), 'utf8')); }
+function pbUint(field, n) { return Buffer.concat([pbTag(field, 0), pbVarint(n)]); }
+
+function buildDecodeRequestBody(rawUrl, flag) {
+    const now = Date.now().toString();
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const sign = crypto.createHash('sha256')
+        .update(`finger=${BUBU_FINGER}&id=${BUBU_DID}&nonce=${nonce}&sk=${BUBU_SK}&time=${now}&v=1`)
+        .digest('hex').toUpperCase();
+    return Buffer.concat([
+        pbString(1, rawUrl),
+        pbString(2, String(flag)),
+        pbUint(3, BigInt(now)),
+        pbString(4, nonce),
+        pbString(5, sign),
+        pbString(6, BUBU_DID),
+        pbUint(7, 1)
+    ]);
+}
+
+function parseDecodeProtobuf(buf) {
+    let pos = 0;
+    const readVarint = () => {
+        let res = 0n, shift = 0n, b;
+        do { b = buf[pos++]; res |= BigInt(b & 0x7f) << shift; shift += 7n; } while (b & 0x80);
+        return res;
+    };
+    let code = 0, msg = '', data = '';
+    while (pos < buf.length) {
+        const tag = Number(readVarint());
+        const field = tag >> 3, wire = tag & 7;
+        if (wire === 0) {
+            const val = readVarint();
+            if (field === 1) code = Number(val);
+        } else if (wire === 2) {
+            const len = Number(readVarint());
+            const sub = buf.subarray(pos, pos + len);
+            pos += len;
+            if (field === 2) msg = sub.toString('utf8');
+            if (field === 3) data = sub.toString('utf8');
+        } else {
+            throw new Error('Unsupported protobuf wire type ' + wire);
+        }
+    }
+    return { code, msg, data };
+}
+
+async function decodeWithHost(host, rawUrl, vodFrom) {
+    const body = buildDecodeRequestBody(rawUrl, vodFrom);
+    const u = new URL(host + '/api.php/web/decode/url');
+    const lib = u.protocol === 'https:' ? https : http;
+    const sig = {
+        'Content-Type': 'application/x-protobuf',
+        'Accept': 'application/x-protobuf',
+        'User-Agent': BUBU_UA,
+        'Content-Length': body.length,
+        'X-Client': '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
+        'web-sign': 'ddtvf65f3a83d8d9ad6f',
+        'Origin': host,
+        'Referer': host + '/'
+    };
+    const resp = await new Promise((resolve, reject) => {
+        let done = false;
+        const fin = (fn, arg) => { if (!done) { done = true; fn(arg); } };
+        const req = lib.request({
+            hostname: u.hostname,
+            port: u.port || (u.protocol === 'https:' ? 443 : 80),
+            path: u.pathname,
+            method: 'POST',
+            rejectUnauthorized: false,
+            timeout: 4500,
+            headers: sig
+        }, (res) => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('error', (e) => fin(reject, e));
+            res.on('end', () => fin(resolve, { status: res.statusCode, body: Buffer.concat(chunks) }));
+        });
+        req.on('timeout', () => { fin(reject, new Error('decode timeout')); req.destroy(); });
+        req.on('error', (e) => fin(reject, e));
+        req.write(body);
+        req.end();
+    });
+    if (resp.status !== 200) throw new Error('HTTP ' + resp.status);
+    return parseDecodeProtobuf(resp.body);
+}
+
+function checkStreamReachable(url, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+        let done = false;
+        const fin = (v) => { if (!done) { done = true; resolve(v); } };
+        try {
+            const u = new URL(url);
+            const lib = u.protocol === 'https:' ? https : http;
+            const req = lib.request({
+                hostname: u.hostname,
+                port: u.port || (u.protocol === 'https:' ? 443 : 80),
+                path: u.pathname + u.search,
+                method: 'HEAD',
+                rejectUnauthorized: false,
+                timeout: timeoutMs,
+                headers: { 'User-Agent': BUBU_UA, 'Referer': hostForRef(u) }
+            }, (res) => {
+                res.on('error', () => {});
+                res.resume();
+                fin(res.statusCode >= 200 && res.statusCode < 400);
+            });
+            req.on('error', () => fin(false));
+            req.on('timeout', () => { fin(false); req.destroy(); });
+            req.end();
+        } catch { fin(false); }
+    });
+}
+function hostForRef(u) { return u.protocol + '//' + u.host + '/'; }
+
+let DECODE_OK_HOST = "";
+const PREFERRED_DECODE_HOSTS = [
+    "https://323433ssdfd.top",
+    "https://duoduosdf12223234334.top",
+    "https://xds2435u23422342342u.top"
+];
+
 async function decodeEncryptedUrl(rawUrl, vodFrom) {
-    // 确保 WASM 模块已初始化
-    if (!wasmReady) {
-        const ok = await initWasm();
-        if (!ok) {
-            logError('WASM 模块未就绪', new Error('初始化失败'));
-            return null;
+    const ordered = [];
+    if (process.env.BUBU_HOST) ordered.push(normalizeHost(process.env.BUBU_HOST));
+    if (DECODE_OK_HOST) ordered.push(DECODE_OK_HOST);
+    for (const h of PREFERRED_DECODE_HOSTS) if (!ordered.includes(h)) ordered.push(h);
+    const candidates = ordered.filter(Boolean).slice(0, 5);
+
+    const tryOne = async (host) => {
+        try {
+            const result = await decodeWithHost(host, rawUrl, vodFrom);
+            const u2 = (result.data && result.data.startsWith('http')) ? result.data : ((result.msg && result.msg.startsWith('http')) ? result.msg : '');
+            if (u2) return { host, url: u2 };
+        } catch (_) {}
+        return null;
+    };
+
+    for (let i = 0; i < candidates.length; i += 3) {
+        const batch = candidates.slice(i, i + 3);
+        const winner = await new Promise((resolve) => {
+            let pending = batch.length, done = false;
+            const fin = (v) => { if (!done) { done = true; resolve(v); } };
+            batch.forEach(h => tryOne(h).then(r => {
+                if (r) fin(r);
+                else { pending--; if (pending <= 0) fin(null); }
+            }).catch(() => { pending--; if (pending <= 0) fin(null); }));
+            setTimeout(() => fin(null), 5200);
+        });
+        if (winner) {
+            DECODE_OK_HOST = winner.host;
+            ACTIVE_HOST = winner.host;
+            logInfo(`解码成功(${winner.host}): ${String(vodFrom).slice(0, 18)} -> ${winner.url.substring(0, 65)}`);
+            return winner.url;
         }
     }
-
-    try {
-        // 1. 创建解码请求数据
-        const reqData = wasmCreateDecodeRequest(rawUrl, vodFrom);
-
-        // 2. 获取签名请求头
-        const sigHeaders = wasmGetSignatureHeaders();
-
-        // 3. 发送 Protobuf 请求
-        const resp = await postProtobuf(
-            `${config.host}/api.php/web/decode/url`,
-            reqData,
-            sigHeaders
-        );
-
-        // 4. 检查响应状态
-        if (resp.status !== 200) {
-            logError('解码请求失败', new Error(`HTTP ${resp.status}`));
-            return null;
-        }
-
-        // 5. 解析响应数据
-        const result = wasmParseDecodeResponse(new Uint8Array(resp.body));
-
-        // 6. 验证解码结果
-        if (result.code === 1 && result.data && result.data.startsWith('http')) {
-            logInfo(`解码成功: ${vodFrom} -> ${result.data.substring(0, 80)}...`);
-            return result.data;
-        }
-
-        logError('解码失败', new Error(`code=${result.code}, msg=${result.msg}`));
-        return null;
-    } catch (e) {
-        logError('解码过程异常', e);
-        return null;
-    }
+    return null;
 }
 
 // ========== 刮削和弹幕辅助函数 ==========
@@ -1120,7 +1335,7 @@ async function home(params) {
 
         logInfo(`分类获取完成，共 ${classList.length} 个`);
 
-        logInfo(`首页响应：${JSON.stringify(list)}`);
+        logInfo(`首页视频数：${list.length}`);
 
         return {
             class: classList,
@@ -1244,8 +1459,7 @@ async function detail(params) {
         };
 
         rawShows.forEach((showCode, index) => {
-            const playerInfo = vodplayer.find(p => p.from === showCode);
-            if (!playerInfo) return;
+            const playerInfo = vodplayer.find(p => p.from === showCode) || { from: showCode, show: showCode, decode_status: 1 };
 
             const lineName = buildLineDisplayName(playerInfo.show, showCode);
 
@@ -1293,6 +1507,17 @@ async function detail(params) {
             logError('没有可用的播放线路', new Error('validLines is empty'));
             return { list: [] };
         }
+if (validLines.length === 0) {
+            logError('没有可用的播放线路', new Error('validLines is empty'));
+            return { list: [] };
+        }
+
+        const SHOW_CODE_PRIORITY = ['zijianm3u8', 'BBA', 'YYNB', 'JD4K', 'NBY', 'qsvip'];
+        validLines.sort((a, b) => {
+            const ca = String(a.showCode), cb = String(b.showCode);
+            const ia = SHOW_CODE_PRIORITY.indexOf(ca), ib = SHOW_CODE_PRIORITY.indexOf(cb);
+            return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+        });
 
         // 指定蓝光线路固定前置，其余线路保持原有顺序
         const priorityLineOrder = ["JD4K", "JD2K", "BBA", "YYNB", "NBY"];
@@ -1445,6 +1670,16 @@ async function detail(params) {
             renameCount,
             mappingMissPreview,
         });
+
+        // 直连蓝光/m3u8 线路排前，网盘/特殊解码线路靠后
+        const lineScore = (nm) => {
+            const s0 = String(nm || '');
+            if (/蓝光|BB|BBA|m3u8/i.test(s0) && !/PAN|站外/i.test(s0)) return 0;
+            if (/PAN|CO4K|qsvip|网盘/i.test(s0)) return 3;
+            if (/站外/i.test(s0)) return 2;
+            return 1;
+        };
+        playSources.sort((a, b) => lineScore(a.name) - lineScore(b.name));
 
         // 构建最终的播放源数据
         vod.vod_play_sources = playSources.map((source) => ({
@@ -1600,28 +1835,147 @@ async function play(params) {
         let parseFlag = 0;
         let playHeader = PLAY_HEADERS;
 
-        // 1. 如果已经是 HTTP URL
-        if (isHttpUrl(raw_url)) {
-            finalUrl = raw_url;
-            parseFlag = needsParser(raw_url) ? 1 : 0;
-            logInfo(`直连 URL: ${finalUrl.substring(0, 80)}...`);
-        }
-        // 2. 如果是加密 URL，使用 WASM 解码
-        else if (decode_status === '1' || !isHttpUrl(raw_url)) {
-            const decoded = await decodeEncryptedUrl(raw_url, play_from);
-            if (decoded && isHttpUrl(decoded)) {
-                finalUrl = decoded;
-                parseFlag = needsParser(decoded) ? 1 : 0;
-                logInfo(`解码成功: ${play_from} -> ${finalUrl.substring(0, 80)}...`);
-            } else {
-                logError('解码失败', new Error(`无法解码 ${play_from}: ${raw_url.substring(0, 40)}...`));
-                // 解码失败，返回空地址
-                return {
-                    urls: [{ name: "哔哔影视", url: "" }],
-                    parse: 0,
-                    header: PLAY_HEADERS
-                };
+
+
+        const looksLikeMedia = (u) => /^https?:\/\//i.test(u) && !/\.(html?|php)([?~#]|$)/i.test(u);
+        const validatePlayable = (url) => new Promise((resolve) => {
+            let settled = false;
+            const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+            const follow = (target, depth) => {
+                try {
+                    const uu = new URL(target);
+                    const lib = uu.protocol === 'https:' ? https : http;
+                    const req = lib.request({
+                        hostname: uu.hostname, port: uu.port || (uu.protocol === 'https:' ? 443 : 80),
+                        path: uu.pathname + uu.search, method: 'GET', rejectUnauthorized: false,
+                        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36', 'Range': 'bytes=0-4095', 'Referer': hostOf(target) + '/' }
+                    }, (res) => {
+                        const st = res.statusCode || 0;
+                        if (st >= 300 && st < 400 && res.headers.location && depth < 3) {
+                            res.resume();
+                            return follow(new URL(res.headers.location, uu).href, depth + 1);
+                        }
+                        const ct = String(res.headers['content-type'] || '').toLowerCase();
+                        let got = 0, checked = false, okFlag = ct.indexOf('mpegurl') >= 0 || ct.indexOf('video/') === 0 || ct.indexOf('audio/') >= 0;
+                        const allChunks = [];
+                        res.on('data', (c) => {
+                            if (!checked) allChunks.push(c);
+                            got += c.length;
+                            if (!checked && (got >= 64 || c.length >= 16)) {
+                                checked = true;
+                                const b0 = Buffer.concat(allChunks).subarray(0, 64);
+                                const s0 = b0.toString('latin1');
+                                if (s0.indexOf('#EXTM3U') >= 0 || (b0.length >= 8 && (b0[0] === 0x47 || (b0[4] === 0x66 && b0[5] === 0x74 && b0[6] === 0x79 && b0[7] === 0x70) || (b0[0] === 0x46 && b0[1] === 0x4c && b0[2] === 0x56)))) okFlag = true;
+                                else if (b0[0] === 0xFF && b0[1] === 0xD8) okFlag = false; // 真JPEG图
+                                else if (b0[0] === 0x89 && b0[1] === 0x50) okFlag = false; // PNG图
+                                else if (s0.indexOf('<html') >= 0 || s0.indexOf('<!DOCTYPE') >= 0 || s0.indexOf('<!doctype') >= 0) okFlag = false;
+                            }
+                            if (got >= 4096 || okFlag) { res.destroy(); finish(okFlag && st >= 200 && st < 400); }
+                        });
+                        res.on('end', () => finish(okFlag && st >= 200 && st < 400));
+                        res.on('error', () => finish(false));
+                    });
+                    req.setTimeout(4500, () => { req.destroy(); finish(false); });
+                    req.on('error', () => finish(false));
+                    req.end();
+                } catch (_) { finish(false); }
+            };
+            follow(url, 0);
+        });
+        const hostOf = (u) => { try { return new URL(u).origin; } catch (_) { return ''; } };
+        const tryResolveCandidate = async (raw, forceDecode, lineCode) => {
+            try {
+                let cand = raw;
+                if (forceDecode || !isHttpUrl(cand)) {
+                    cand = await decodeEncryptedUrl(raw, lineCode);
+                }
+                if (!looksLikeMedia(cand || '')) return null;
+                if (needsParser(cand)) return null;
+                const ok = await validatePlayable(cand);
+                if (ok) return { url: cand, parse: 0 };
+            } catch (_) {}
+            return null;
+        };
+        const firstSuccess = (promises, ms) => new Promise((resolve) => {
+            let pending = promises.length, done = false;
+            const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, ms);
+            if (!promises.length) { clearTimeout(timer); return resolve(null); }
+            promises.forEach(p => Promise.resolve(p).then(r => {
+                if (!done && r && r.url) { done = true; clearTimeout(timer); resolve(r); }
+            }).catch(() => {}).finally(() => {
+                if (--pending === 0 && !done) { done = true; clearTimeout(timer); resolve(null); }
+            }));
+        });
+
+        const parts0 = raw_url; // keep original
+        // 构建候选线路：优先当前线路，其次 m3u8 类直链线路，最后其它线路
+        let allFroms = [], allGroups = [];
+        try {
+            const dRes0 = await apiGet(`/api.php/web/vod/get_detail?vod_id=${params.vodId || playMeta.sid || ''}`);
+            const dObj0 = (dRes0 && dRes0.data && dRes0.data.data && dRes0.data.data[0]) || {};
+            allFroms = String(dObj0.vod_play_from || '').split('$$$').filter(Boolean);
+            allGroups = String(dObj0.vod_play_url || '').split('$$$');
+        } catch (_) {}
+        const epIdx = (() => { const m = String(playMeta.fid || '').match(/#(\d+)/); return m ? parseInt(m[1], 10) : -1; })();
+        const epKeyName = episodeName || params.episodeName || '';
+        const candidates = [];
+        const pushCand = (f, raw, isCur) => {
+            if (!raw) return;
+            let pri = 2;
+            if (isCur) pri = -1;
+            else if (/m3u8/i.test(f)) pri = 0;
+            else if (/PAN/i.test(f)) pri = 4;
+            else if (/^(BBA|qsvip)$/i.test(f)) pri = 3;
+            else if (/^(YYNB|NBY|zijianm3u8)$/i.test(f)) pri = 1;
+            candidates.push({ f, raw, pri });
+        };
+        pushCand(play_from, raw_url, true);
+        allFroms.forEach((f, idx) => {
+            if (f === play_from) return;
+            const items = (allGroups[idx] || '').split('#').filter(Boolean);
+            if (!items.length) return;
+            let chosen = items[0];
+            if (epIdx >= 0 && items[epIdx]) chosen = items[epIdx];
+            else if (epKeyName) {
+                const m1 = items.find(x => x.split('$')[0] === epKeyName);
+                if (m1) chosen = m1;
             }
+            const val = chosen.indexOf('$') >= 0 ? chosen.split('$').slice(1).join('$') : chosen;
+            pushCand(f, val, false);
+        });
+        candidates.sort((a, b) => a.pri - b.pri);
+
+        let best = null;
+        const tried = candidates.slice(0, 16);
+        for (let i = 0; i < tried.length && !best; i += 4) {
+            const batch = tried.slice(i, i + 4);
+            best = await firstSuccess(batch.map(c => tryResolveCandidate(c.raw, true, c.f)), 12000);
+        }
+        if (best && best.url) {
+            finalUrl = best.url;
+            parseFlag = best.parse;
+            playHeader = {};
+            logInfo(`优选可播线路成功: ${finalUrl.slice(0, 80)}`);
+        } else {
+            finalUrl = "";
+            logInfo('候选可播校验未命中，回退解码直链');
+            for (const c of tried) {
+                try {
+                    const u = await decodeEncryptedUrl(c.raw, c.f);
+                    if (!u || !looksLikeMedia(u) || !isHttpUrl(u)) continue;
+                    const ok = await validatePlayable(u);
+                    if (ok || (!/byteimg\.com/i.test(u) && /\.m3u8|\.mp4(\?|$)/i.test(u))) {
+                        finalUrl = u;
+                        parseFlag = /\.m3u8|\.mp4(\?|$)/i.test(u) ? 0 : 1;
+                        playHeader = {};
+                        break;
+                    }
+                } catch (_) {}
+            }
+        }
+
+        if (!finalUrl) {
+            return { url: "", urls: [{ name: "哔哔影视", url: "" }], parse: 0, header: PLAY_HEADERS };
         }
 
         // 3. 非直链尝试嗅探真实视频地址
@@ -1639,6 +1993,7 @@ async function play(params) {
 
         // 构建播放响应
         const playResponse = {
+            url: finalUrl,
             urls: [{ name: "哔哔影视", url: finalUrl }],
             parse: parseFlag,
             header: playHeader
